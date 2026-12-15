@@ -4094,7 +4094,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
             width,
             stylus || (savestate_notice && *savestate_notice) ||
                 (fps_counter && *fps_counter) || touch_buttons_wanted() ||
-                nds_close_prompt_active(),
+                nds_close_prompt_drawing(),
             &chat, &want_chat, &overlay, &buttons);
         const bool want_overlay = target.pixels != nullptr;
         if (want_overlay) {
@@ -4416,7 +4416,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         const DsTarget top_target =
             overlay_target(top_width,
                            touch_buttons_wanted() || top_stylus ||
-                               nds_close_prompt_active(),
+                               nds_close_prompt_drawing(),
                            &chat, &want_chat, &top_overlay, &buttons);
         const bool want_top_overlay = top_target.pixels != nullptr;
         if (top_stylus && want_top_overlay)

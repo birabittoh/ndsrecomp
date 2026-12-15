@@ -110,3 +110,22 @@ NdsCloseResult nds_close_prompt_result();
 void nds_close_prompt_ready();
 
 constexpr int kNdsClosePromptSaveTimeoutMs = 10000;
+
+// A save the title makes on its own while the game plays on (an autosave):
+// its saving animation alone (no panel) in the bottom-right corner of the
+// prompt's screen, with nothing dimmed and no input taken. A prompt, when one is up,
+// is drawn instead. Shown from nds_save_badge_show until nds_save_badge_hide,
+// and for at least kNdsSaveBadgeMinMs so a quick save does not just flicker.
+// Any thread.
+struct NdsSaveBadge {
+    std::vector<NdsCloseFrame> frames;  // as NdsClosePrompt's
+    int frame_w = 0, frame_h = 0, frame_scale = 1;
+};
+void nds_save_badge_show(const NdsSaveBadge& badge);
+void nds_save_badge_hide();
+
+constexpr int kNdsSaveBadgeMinMs = 1500;
+
+// Whether anything of this file draws this frame (a prompt, the save behind
+// one, or the badge): the frontend sets up its overlay for it then.
+bool nds_close_prompt_drawing();

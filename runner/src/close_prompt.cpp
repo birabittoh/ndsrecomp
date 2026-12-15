@@ -62,6 +62,25 @@ State& state() {
     return s;
 }
 
+// The badge of a save made while the game plays on (nds_save_badge_show).
+struct Badge {
+    std::mutex mutex;
+    NdsSaveBadge look;
+    bool on = false;
+    bool stopping = false;          // hidden once `stop_at` is past
+    Clock::time_point since{}, stop_at{};
+};
+
+Badge& badge() {
+    static Badge b;
+    return b;
+}
+
+// Whether the badge shows now; the caller holds its mutex.
+bool BadgeShown(const Badge& b) {
+    return b.on && !(b.stopping && Clock::now() >= b.stop_at);
+}
+
 std::atomic<NdsClosePrompter> g_prompter{nullptr};
 std::atomic<NdsCloseSaveHandler> g_save_handler{nullptr};
 std::atomic<bool> g_ready{false};
@@ -261,6 +280,36 @@ long long ms_since(const State& s) {
                Clock::now() - s.save_started).count();
 }
 
+// The frame of a looping animation `ms` after it started.
+const NdsCloseFrame* FrameAt(const std::vector<NdsCloseFrame>& frames, long long ms) {
+    long long total = 0;
+    for (const NdsCloseFrame& f : frames) total += std::max(f.ms, 1);
+    long long at = ms % std::max(total, 1LL);
+    for (const NdsCloseFrame& f : frames) {
+        if (at < std::max(f.ms, 1)) return &f;
+        at -= std::max(f.ms, 1);
+    }
+    return &frames.back();
+}
+
+// The badge: the animation alone in the bottom-right corner, the game left as
+// it is around it. Redrawn every frame, as it moves.
+constexpr int kBadgeMargin = 6;
+
+void LayoutBadge(const Badge& b, int width, std::vector<NdsClosePromptRect>* out) {
+    out->clear();
+    const NdsSaveBadge& look = b.look;
+    if (look.frames.empty() || look.frame_w <= 0 || look.frame_h <= 0) return;
+    const int scale = std::max(look.frame_scale, 1);
+    const int x = std::max(width - look.frame_w * scale - kBadgeMargin, 0);
+    const int y = std::max(kScreenHeight - look.frame_h * scale - kBadgeMargin, 0);
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now() - b.since).count();
+    const NdsCloseFrame* shown = FrameAt(look.frames, ms);
+    for (const NdsClosePromptRect& r : shown->rects)
+        out->push_back({x + r.x * scale, y + r.y * scale, r.w * scale, r.h * scale, r.argb});
+}
+
 void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* out) {
     const std::string label = s.prompt.saving.empty() ? "Saving..." : s.prompt.saving;
     const bool anim = !s.prompt.frames.empty() && s.prompt.frame_w > 0 && s.prompt.frame_h > 0;
@@ -282,14 +331,7 @@ void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* ou
         out->push_back({edge.x, edge.y, edge.w, edge.h, kEdge});
 
     if (anim) {
-        long long total = 0;
-        for (const NdsCloseFrame& f : s.prompt.frames) total += std::max(f.ms, 1);
-        long long at = ms_since(s) % total;
-        const NdsCloseFrame* shown = &s.prompt.frames.back();
-        for (const NdsCloseFrame& f : s.prompt.frames) {
-            if (at < std::max(f.ms, 1)) { shown = &f; break; }
-            at -= std::max(f.ms, 1);
-        }
+        const NdsCloseFrame* shown = FrameAt(s.prompt.frames, ms_since(s));
         const int ox = x + (panel_w - s.prompt.frame_w * scale) / 2, oy = y + kPad;
         for (const NdsClosePromptRect& r : shown->rects)
             out->push_back({ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale, r.argb});
@@ -372,7 +414,12 @@ void nds_close_prompt_rects(int width, std::vector<NdsClosePromptRect>* out) {
         LayoutSaving(s, width, out);
         return;
     }
-    if (s.phase != Phase::Showing) return;
+    if (s.phase != Phase::Showing) {
+        Badge& b = badge();
+        std::lock_guard<std::mutex> badge_lock(b.mutex);
+        if (BadgeShown(b)) LayoutBadge(b, width, out);
+        return;
+    }
     if (width != s.layout_width || s.dirty || s.rects.empty()) Layout(s, width);
     out->assign(s.rects.begin(), s.rects.end());
 }
@@ -493,4 +540,30 @@ NdsCloseResult nds_close_prompt_result() {
 
 void nds_close_prompt_ready() {
     g_ready.store(true, std::memory_order_release);
+}
+
+void nds_save_badge_show(const NdsSaveBadge& look) {
+    Badge& b = badge();
+    std::lock_guard<std::mutex> lock(b.mutex);
+    b.look = look;
+    if (!BadgeShown(b)) b.since = Clock::now();
+    b.on = true;
+    b.stopping = false;
+}
+
+void nds_save_badge_hide() {
+    Badge& b = badge();
+    std::lock_guard<std::mutex> lock(b.mutex);
+    if (!b.on || b.stopping) return;
+    b.stopping = true;
+    b.stop_at = std::max(Clock::now(),
+                         b.since + std::chrono::milliseconds(kNdsSaveBadgeMinMs));
+}
+
+bool nds_close_prompt_drawing() {
+    if (nds_close_prompt_active()) return true;
+    Badge& b = badge();
+    std::lock_guard<std::mutex> lock(b.mutex);
+    if (b.on && !BadgeShown(b)) b.on = false;
+    return b.on;
 }
