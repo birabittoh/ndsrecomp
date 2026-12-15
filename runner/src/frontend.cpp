@@ -1,5 +1,6 @@
 #include "frontend.h"
 #include "chat_overlay.h"
+#include "close_prompt.h"
 #include "touch_buttons.h"
 #include "host_profile.h"
 #include "frontend_window_size.h"
@@ -3429,6 +3430,23 @@ void draw_touch_buttons(const DsTarget& target,
     if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_NONE);
 }
 
+// The confirmation before a close (close_prompt.h), over one screen in DS
+// pixels: the same list of filled rectangles as the chat's and the buttons'.
+void draw_close_prompt(const DsTarget& target) {
+    if ((!target.renderer && !target.pixels)) return;
+    static std::vector<NdsClosePromptRect> rects;
+    rects.clear();
+    nds_close_prompt_rects(target.canvas.width, &rects);
+    if (rects.empty()) return;
+    DsTarget t = target;
+    if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_BLEND);
+    for (const NdsClosePromptRect& r : rects) {
+        t.set_argb(r.argb);
+        t.fill(r.x, r.y, r.w, r.h);
+    }
+    if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_NONE);
+}
+
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 // The presenter's overlay for one screen of `ds_width`: screen pixels, or
 // the chat's finer pixels while the chat shows and the presenter takes them.
@@ -3974,6 +3992,8 @@ void draw_separate_screen(FrontendPresentation& presentation, int screen,
         draw_chat_overlay(target);
         draw_touch_buttons(target, touch_button_frame(
             presentation, presentation.screen_widths[0]));
+        // The confirmation before a close, on the screen with the game's keys.
+        draw_close_prompt(target);
     }
     draw_savestate_notice(target, savestate_notice);
     draw_fps_counter(target, fps_counter);
@@ -4073,7 +4093,8 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
         const DsTarget target = overlay_target(
             width,
             stylus || (savestate_notice && *savestate_notice) ||
-                (fps_counter && *fps_counter) || touch_buttons_wanted(),
+                (fps_counter && *fps_counter) || touch_buttons_wanted() ||
+                nds_close_prompt_active(),
             &chat, &want_chat, &overlay, &buttons);
         const bool want_overlay = target.pixels != nullptr;
         if (want_overlay) {
@@ -4082,6 +4103,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
                                     virtual_stylus_y);
             if (want_chat) draw_chat_overlay(target, chat);
             draw_touch_buttons(target, buttons);
+            draw_close_prompt(target);
             draw_savestate_notice(target, savestate_notice);
             draw_fps_counter(target, fps_counter);
         }
@@ -4199,6 +4221,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
         draw_virtual_stylus(target, virtual_stylus_x, virtual_stylus_y);
     draw_chat_overlay(target);
     draw_touch_buttons(target, touch_button_frame(presentation, width));
+    draw_close_prompt(target);
     draw_savestate_notice(target, savestate_notice);
     draw_fps_counter(target, fps_counter);
     ticks.draw += SDL_GetPerformanceCounter() - start;
@@ -4391,7 +4414,9 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         NdsTouchButtonFrame buttons =
             touch_button_frame(presentation, top_width);
         const DsTarget top_target =
-            overlay_target(top_width, touch_buttons_wanted() || top_stylus,
+            overlay_target(top_width,
+                           touch_buttons_wanted() || top_stylus ||
+                               nds_close_prompt_active(),
                            &chat, &want_chat, &top_overlay, &buttons);
         const bool want_top_overlay = top_target.pixels != nullptr;
         if (top_stylus && want_top_overlay)
@@ -4399,6 +4424,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
                                 virtual_stylus_y);
         if (want_chat) draw_chat_overlay(top_target, chat);
         draw_touch_buttons(top_target, buttons);
+        draw_close_prompt(top_target);
         nds_compute_host_set_overlay(
             want_top_overlay ? top_overlay.data() : nullptr,
             static_cast<unsigned>(top_target.pixels_width),
@@ -4473,6 +4499,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         draw_chat_overlay(top_target);
         draw_touch_buttons(top_target, touch_button_frame(
             presentation, presentation.screen_widths[0]));
+        draw_close_prompt(top_target);
         const DsTarget target = sdl_ds_target(
             renderer, bottom_rect, presentation.screen_widths[1]);
         if (virtual_stylus_visible && g_virtual_stylus_screen == 1)
@@ -5966,14 +5993,184 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             case SDL_KEYUP:
             case SDL_CONTROLLERBUTTONUP:
             case SDL_MOUSEBUTTONDOWN:
-            case SDL_MOUSEBUTTONUP:
             case SDL_MOUSEMOTION:
+            case SDL_MOUSEBUTTONUP:
             case SDL_MOUSEWHEEL:
                 return true;
             default:
                 return false;
         }
     };
+
+    // ---- The confirmation before a close (close_prompt.h) -------------------
+    // Nothing of it reaches the guest: keys, pad buttons and taps are its own
+    // while it is up, so nothing stays held either.
+
+    // A close request (the window's close button, SDL_QUIT): either the title's
+    // confirmation goes up instead -- and the game carries on while it is
+    // answered, whatever that answer is -- or there is no prompt and it closes
+    // as it always did.
+    auto begin_close_prompt = [&]() {
+        if (!nds_close_prompt_begin()) {
+            running = false;
+            return;
+        }
+        // Whatever was held goes: the guest plays on without a key down.
+        keyboard_pressed = controller_pressed = mouse_pressed = 0;
+        stick_pressed = 0;
+        clear_tab_turbo();
+        release_touch_button();
+        release_touch_second();
+        if (touch_button_latched >= 0)
+            nds_touch_button_set_active(touch_button_latched, false);
+        touch_button_latched = -1;
+        touch_button_latched_pressed = 0;
+        touch_button_latch_frames = -1;
+        clear_mph_prime_controls();
+        clear_virtual_stylus();
+        release_relative_mouse();
+        publish_keys();
+    };
+
+    // The answer to a close request, whatever it was: none while the prompt is
+    // up, and a quick save may have run first. Cancelling carries on; closing
+    // ends the game as its window's close button would (pending saves written).
+    auto serve_close_prompt = [&]() {
+        switch (nds_close_prompt_result()) {
+            case NdsCloseResult::None:
+                break;
+            case NdsCloseResult::Cancel:
+                // The game carries on as it was.
+                break;
+            case NdsCloseResult::Close:
+                running = false;
+                break;
+        }
+    };
+
+    // Which of the prompt's inputs a DS button bit is (kNdsButtonMasks' order),
+    // or none when the bit is some other key.
+    auto prompt_input_from_mask = [](uint16_t bit) -> std::optional<NdsCloseInput> {
+        if (bit & (1u << 0)) return NdsCloseInput::Confirm;   // A
+        if (bit & (1u << 1)) return NdsCloseInput::Cancel;    // B
+        if (bit & (1u << 6)) return NdsCloseInput::Up;
+        if (bit & (1u << 7)) return NdsCloseInput::Down;
+        return std::nullopt;
+    };
+
+    // The row the prompt draws at `event`'s point, or -1: same screen and
+    // coordinates as the touch buttons'. Their rows are hit-tested where they
+    // are drawn, so a tap takes it as its own press.
+    auto prompt_row_at = [&](const SDL_Event& event) -> int {
+        const bool motion = event.type == SDL_MOUSEMOTION;
+        if (motion) {
+            if (event.motion.windowID != presentation.window_ids[0]) return -1;
+        } else if (event.type != SDL_MOUSEBUTTONDOWN ||
+                   event.button.button != SDL_BUTTON_LEFT ||
+                   event.button.windowID != presentation.window_ids[0]) {
+            return -1;
+        }
+        if (relative_mouse.captured() || virtual_stylus_active()) return -1;
+        if (presentation.single && presentation.shown_screen == 1) {
+            // Already the touchscreen's coordinates (-1 on the top inset), with
+            // the 256 native columns centred: back to the canvas's.
+            const int width = presentation.screen_widths[1];
+            return nds_close_prompt_row_at(
+                width, static_cast<int>(motion ? event.motion.x : event.button.x) +
+                    (width - kScreenWidth) / 2,
+                static_cast<int>(motion ? event.motion.y : event.button.y));
+        }
+        if (!g_top_logical_hit.valid) return -1;
+        const int left =
+            presentation.separate || presentation.single ? 0 : top_content_left;
+        const int width = presentation.screen_widths[0];
+        // The view's columns, from its own left edge, to the canvas's.
+        const int canvas_left = presentation.single
+                                    ? std::max(presentation.main_view_width - width, 0) / 2
+                                    : 0;
+        return nds_close_prompt_row_at(
+            width, static_cast<int>(g_top_logical_hit.x) - left - canvas_left,
+            static_cast<int>(g_top_logical_hit.y));
+    };
+
+    // The prompt's own input, from `event`: true when it was taken and goes no
+    // further. Keys follow their bindings, a pad button its binding, a tap the
+    // row under it; Escape and Back cancel, as the chat takes them.
+    auto close_prompt_event = [&](const SDL_Event& event) {
+        if (!nds_close_prompt_active()) return false;
+        switch (event.type) {
+            case SDL_KEYDOWN: {
+                const SDL_Scancode scancode = sdl_event_scancode(event);
+                if (scancode == SDL_SCANCODE_ESCAPE ||
+                    scancode == SDL_SCANCODE_AC_BACK) {
+                    nds_close_prompt_input(NdsCloseInput::Cancel);
+                    return true;
+                }
+                // The arrows, Tab and Enter work whatever the game's keys are bound to.
+                std::optional<NdsCloseInput> direct;
+                switch (scancode) {
+                    case SDL_SCANCODE_UP: case SDL_SCANCODE_LEFT:
+                        direct = NdsCloseInput::Up; break;
+                    case SDL_SCANCODE_DOWN: case SDL_SCANCODE_RIGHT:
+                    case SDL_SCANCODE_TAB:
+                        direct = NdsCloseInput::Down; break;
+                    case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER:
+                        direct = NdsCloseInput::Confirm; break;
+                    default: break;
+                }
+                if (direct) {
+                    nds_close_prompt_input(*direct);  // repeats move the highlight on
+                    return true;
+                }
+                if (event.key.repeat != 0) return true;
+                const std::optional<NdsCloseInput> input =
+                    prompt_input_from_mask(
+                        nds_binding_mask(options.keyboard_bindings, int(scancode)));
+                if (!input) return true;  // a key the prompt does not take
+                nds_close_prompt_input(*input);
+                return true;
+            }
+            case SDL_KEYUP:
+                return true;
+            case SDL_CONTROLLERBUTTONDOWN: {
+                const std::optional<NdsCloseInput> input =
+                    prompt_input_from_mask(gamepad_button_mask(
+                        options, static_cast<SDL_GameControllerButton>(
+                                     sdl_controller_button(event))));
+                if (!input) return true;  // a button the prompt does not take
+                nds_close_prompt_input(*input);
+                return true;
+            }
+            case SDL_CONTROLLERBUTTONUP:
+                return true;
+#if defined(NDS_HAVE_SDL3)
+            case SDL_EVENT_FINGER_DOWN:
+            case SDL_EVENT_FINGER_MOTION:
+            case SDL_EVENT_FINGER_UP:
+            case SDL_EVENT_FINGER_CANCELED:
+                return true;  // touches come through the mouse path below
+#endif
+            case SDL_MOUSEBUTTONDOWN: {
+                const int row = prompt_row_at(event);
+                if (row >= 0)
+                    nds_close_prompt_press(static_cast<NdsCloseRow>(row));
+                else
+                    nds_close_prompt_input(NdsCloseInput::Cancel);
+                return true;
+            }
+            case SDL_MOUSEMOTION: {
+                const int row = prompt_row_at(event);
+                if (row >= 0) nds_close_prompt_hover(static_cast<NdsCloseRow>(row));
+                return true;
+            }
+            case SDL_MOUSEBUTTONUP:
+            case SDL_MOUSEWHEEL:
+                return true;
+            default:
+                return false;
+        }
+    };
+
     // The on-screen button (touch_buttons.h) a left press (a finger's, a
     // mouse's) lands on, or -1. They are on the top screen, or the shown
     // one in the single layout.
@@ -6382,6 +6579,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // lets its keys go.
         nds_touch_buttons_update();
         check_chat_hold();
+        // A close request's answer: a quick save may have run first, and then
+        // the game closes (close_prompt.h).
+        serve_close_prompt();
         const bool chat_typing = chat_input.open || nds_chat_overlay_input().open;
         nds_touch_button_set_shown(nds_touch_button_chat(),
                                    !chat_typing && nds_netplay_chat_reachable());
@@ -6416,14 +6616,19 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
             convert_mouse_event_to_logical_coordinates(event, presentation);
+            // A close either asks the title first (close_prompt.h): it then shows
+            // its confirmation and the game carries on until it is answered.
             if (event.type == SDL_QUIT) {
                 release_relative_mouse();
-                running = false;
+                begin_close_prompt();
             }
             if (sdl_window_event_is(event, SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
                 release_relative_mouse();
-                running = false;
+                begin_close_prompt();
             }
+            // While the prompt is up it takes what would be input, and nothing
+            // else here is its own; the rest passes on.
+            if (close_prompt_event(event)) continue;
             if (sdl_window_event_is(event, SDL_EVENT_WINDOW_RESIZED) &&
                 !presentation.separate && presentation.windows[0] &&
                 event.window.windowID ==

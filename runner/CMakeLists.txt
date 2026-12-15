@@ -812,6 +812,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/title_dls.cpp
     src/discord_rpc.cpp
     src/title_save.cpp
+    src/close_prompt.cpp
     ${NDS_TIER3_SOURCE}
     src/coverage_manifest.cpp
     src/diagnostics.cpp

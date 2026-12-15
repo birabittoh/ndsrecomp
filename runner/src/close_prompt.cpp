@@ -1,0 +1,449 @@
+// close_prompt.h's implementation: what a close request is waiting on, and the
+// prompt drawn over one screen. Layout and bookkeeping only -- no SDL and no
+// input mapping, which stay in the frontend (it maps events to these calls).
+
+#include "close_prompt.h"
+#include "chat_overlay.h"  // nds_chat_glyph, for the prompt's text
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// A glyph's cell, as in chat_overlay.h (a 5 x 7 glyph in it), and the panel's
+// own room: its padding, a row's height and the gaps.
+constexpr int kCellWidth = 6;
+constexpr int kCellHeight = 9;
+constexpr int kPad = 5;
+constexpr int kRowHeight = 12;
+constexpr int kRowGap = 3;
+constexpr int kScreenHeight = 192;
+
+// Colours: the game dimmed behind, the panel and its edge, the text on it, and
+// the picked row.
+constexpr uint32_t kDim = 0x7F000000u;
+constexpr uint32_t kPanelBack = 0xF0182030u;
+constexpr uint32_t kRowBack = 0xF0242C44u;     // a row's own ground, picked below
+constexpr uint32_t kEdge = 0xFFB4C4DCu;
+constexpr uint32_t kText = 0xFFFFFFFFu;
+constexpr uint32_t kPickedBack = 0xFF4C7CB4u;
+constexpr uint32_t kPickedText = 0xFF101830u;
+
+// What a close request is waiting on: nothing (its answer is in), the title's
+// confirmation showing, or its quick save running behind one that was answered.
+enum class Phase : uint8_t { None = 0, Showing, Saving };
+
+// A title's prompt, which phase the request is in, and what was drawn last.
+struct State {
+    std::mutex mutex;
+    NdsClosePrompt prompt;
+    Phase phase = Phase::None;
+    int row = 0;  // the highlighted one, NdsCloseRow's order
+    NdsCloseResult pending = NdsCloseResult::None;  // an answer not yet taken
+
+    std::vector<NdsClosePromptRect> rects;  // what was drawn last frame
+    std::vector<std::pair<NdsCloseRow, NdsClosePromptRect>> bands;
+    int layout_width = -1;              // and against which width
+    bool dirty = false;                 // the highlight moved since
+    Clock::time_point save_started{};   // when the quick save was asked for
+};
+
+State& state() {
+    static State s;
+    return s;
+}
+
+std::atomic<NdsClosePrompter> g_prompter{nullptr};
+std::atomic<NdsCloseSaveHandler> g_save_handler{nullptr};
+std::atomic<bool> g_ready{false};
+
+// ---- layout -----------------------------------------------------------------
+
+// `text` (UTF-8) as codepoints, one per cell.
+std::vector<uint32_t> Decode(const std::string& text) {
+    std::vector<uint32_t> out;
+    for (size_t i = 0; i < text.size();) {
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        uint32_t cp = c;
+        size_t len = 1;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1Fu; len = 2; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0Fu; len = 3; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07u; len = 4; }
+        if (i + len > text.size()) { cp = c; len = 1; }
+        for (size_t k = 1; k < len; ++k)
+            cp = (cp << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3Fu);
+        out.push_back(cp);
+        i += len;
+    }
+    return out;
+}
+
+// The cells of `text`.
+int Cells(const std::string& text) { return static_cast<int>(Decode(text).size()); }
+
+// A piece of `text` of `cells` cells from cell `from`, as UTF-8.
+std::string Slice(const std::string& text, size_t from, size_t cells) {
+    size_t i = 0, cell = 0;
+    auto advance = [&](size_t at) {
+        const unsigned char c = static_cast<unsigned char>(text[at]);
+        size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+        return std::min(len, text.size() - at);
+    };
+    while (i < text.size() && cell < from) { i += advance(i); ++cell; }
+    const size_t begin = i;
+    while (i < text.size() && cell < from + cells) { i += advance(i); ++cell; }
+    return text.substr(begin, i - begin);
+}
+
+// Wraps `text` into pieces of at most `columns` cells, breaking at the last
+// space of a piece when there is one in its second half (as the chat does).
+void Wrap(const std::string& text, int columns, std::vector<std::string>* pieces) {
+    pieces->clear();
+    const std::vector<uint32_t> cps = Decode(text);
+    const size_t total = cps.size();
+    size_t start = 0;
+    while (start < total) {
+        size_t end = std::min(total, start + static_cast<size_t>(columns));
+        size_t next = end;
+        if (end < total) {
+            for (size_t k = end; k > start + static_cast<size_t>(columns) / 2; --k)
+                if (cps[k] == ' ') {
+                    end = k;
+                    next = k + 1;
+                    break;
+                }
+        }
+        pieces->push_back(Slice(text, start, end - start));
+        start = next;
+    }
+    if (pieces->empty()) pieces->emplace_back();
+}
+
+// The question's lines wrapped to at most `columns` cells each.
+void WrapAll(const std::vector<std::string>& lines, int columns,
+             std::vector<std::string>* out) {
+    out->clear();
+    for (const std::string& line : lines) {
+        std::vector<std::string> pieces;
+        Wrap(line, columns, &pieces);
+        for (std::string& piece : pieces) out->push_back(std::move(piece));
+    }
+    if (out->empty()) out->emplace_back();
+}
+
+int Longest(const std::vector<std::string>& lines) {
+    int length = 0;
+    for (const std::string& line : lines)
+        length = std::max(length, Cells(line));
+    return length;
+}
+
+// `text`'s pixels as rects: one per run of set pixels in a glyph row.
+void AppendText(const std::string& text, uint32_t color, int x, int y,
+                std::vector<NdsClosePromptRect>* out) {
+    const std::vector<uint32_t> cps = Decode(text);
+    for (size_t i = 0; i < cps.size(); ++i) {
+        uint8_t rows[8];
+        nds_chat_glyph(cps[i], rows);
+        const int gx = x + static_cast<int>(i) * kCellWidth;
+        for (int gy = 0; gy < 7; ++gy) {
+            for (int px = 0; px < 5;) {
+                if (!(rows[gy] & (0x10u >> px))) { ++px; continue; }
+                int run = 1;
+                while (px + run < 5 && (rows[gy] & (0x10u >> (px + run)))) ++run;
+                out->push_back({gx + px, y + gy, run, 1, color});
+                px += run;
+            }
+        }
+    }
+}
+
+struct Button {
+    NdsCloseRow row;
+    std::string label;
+};
+
+// The rows of buttons, top to bottom: cancel, the yes, and the save one when
+// there is one.
+std::vector<Button> Buttons(const State& s) {
+    std::vector<Button> buttons = {{NdsCloseRow::Cancel, s.prompt.cancel},
+                                   {NdsCloseRow::Confirm, s.prompt.confirm}};
+    if (s.prompt.offer_save && !s.prompt.save.empty())
+        buttons.push_back({NdsCloseRow::Save, s.prompt.save});
+    return buttons;
+}
+
+// Fills `s.rects` and `s.bands`: the screen behind the prompt, the panel and
+// its edge, the question, then its rows.
+void Layout(State& s, int width) {
+    const int room = std::max(width - 2 * kPad, kCellWidth * 8);
+
+    // The question's lines as wide as the screen allows, then as narrow as they
+    // need: what does not fit twice is wrapped again rather than run off it.
+    std::vector<std::string> lines;
+    WrapAll(s.prompt.lines, room / kCellWidth, &lines);
+    int content = Longest(lines) * kCellWidth + 2 * kPad;
+    const int limit = std::max(room - 2 * kPad, kCellWidth);
+    if (content > limit) {
+        WrapAll(s.prompt.lines, limit / kCellWidth, &lines);
+        content = std::min(Longest(lines) * kCellWidth + 2 * kPad, limit);
+    }
+
+    const std::vector<Button> buttons = Buttons(s);
+    const int text_height = static_cast<int>(lines.size()) * kCellHeight;
+    const int panel_width = content + 2 * kPad;
+    int height = kPad + text_height + kRowGap;
+    for (size_t i = 0; i < buttons.size(); ++i)
+        height += (i ? kRowGap : 0) + kRowHeight + kPad;
+
+    const int x = std::max((width - panel_width) / 2, 0);
+    const int y = std::max((kScreenHeight - height) / 2, 0);
+
+    s.rects.clear();
+    s.bands.clear();
+    s.layout_width = width;
+    s.dirty = false;
+    s.rects.push_back({0, 0, width, kScreenHeight, kDim});
+    s.rects.push_back({x, y, panel_width, height, kPanelBack});
+    for (const NdsClosePromptRect& edge : {NdsClosePromptRect{x, y, panel_width, 1},
+                                           {x, y + height - 1, panel_width, 1},
+                                           {x, y, 1, height},
+                                           {x + panel_width - 1, y, 1, height}})
+        s.rects.push_back({edge.x, edge.y, edge.w, edge.h, kEdge});
+
+    // The question, its wrapped lines in order.
+    int pen = y + kPad;
+    for (const std::string& line : lines) {
+        AppendText(line, kText, x + kPad, pen, &s.rects);
+        pen += kCellHeight;
+    }
+
+    int cursor = y + kPad + text_height + kRowGap;
+    for (size_t i = 0; i < buttons.size(); ++i) {
+        const bool picked = s.row == static_cast<int>(buttons[i].row);
+        const uint32_t back = picked ? kPickedBack : kRowBack;
+        const NdsClosePromptRect band{x + kPad, cursor, panel_width - 2 * kPad,
+                                      kRowHeight};
+        s.rects.push_back({band.x, band.y, band.w, band.h, back});
+        // The label centred on the row, as a menu's entries are.
+        const int pen = band.x + std::max((band.w - Cells(buttons[i].label) * kCellWidth) / 2, 1);
+        AppendText(buttons[i].label, picked ? kPickedText : kText,
+                   pen, cursor + (kRowHeight - 7) / 2, &s.rects);
+        s.bands.push_back({buttons[i].row, band});
+        cursor += kRowHeight + (i + 1 < buttons.size() ? kRowGap : 0);
+    }
+}
+
+// While the quick save runs: the screen dimmed, a small panel with a spinner
+// (eight squares round a ring, one bright with a tail) and the label. Redrawn
+// every frame, as it moves.
+void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* out) {
+    const std::string label = s.prompt.saving.empty() ? "Saving..." : s.prompt.saving;
+    const int text_w = Cells(label) * kCellWidth;
+    const int spinner = 20;
+    const int panel_w = std::max(text_w, spinner) + 4 * kPad;
+    const int panel_h = kPad * 3 + spinner + kCellHeight;
+    const int x = std::max((width - panel_w) / 2, 0);
+    const int y = std::max((kScreenHeight - panel_h) / 2, 0);
+    out->clear();
+    out->push_back({0, 0, width, kScreenHeight, kDim});
+    out->push_back({x, y, panel_w, panel_h, kPanelBack});
+    for (const NdsClosePromptRect& edge : {NdsClosePromptRect{x, y, panel_w, 1},
+                                           {x, y + panel_h - 1, panel_w, 1},
+                                           {x, y, 1, panel_h},
+                                           {x + panel_w - 1, y, 1, panel_h}})
+        out->push_back({edge.x, edge.y, edge.w, edge.h, kEdge});
+
+    static const int kDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+    static const int kDy[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now() - s.save_started).count();
+    const int head = static_cast<int>((ms / 90) % 8);
+    const int cx = x + panel_w / 2, cy = y + kPad + spinner / 2;
+    for (int i = 0; i < 8; ++i) {
+        const int behind = (head - i + 8) % 8;  // 0 = the head, then its tail
+        const uint32_t shade[4] = {0xFFFFFFFFu, 0xFFB4C4DCu, 0xFF6C84A8u, 0xFF3C4C6Cu};
+        const uint32_t color = behind < 3 ? shade[behind] : shade[3];
+        out->push_back({cx + kDx[i] * 7 - 2, cy + kDy[i] * 7 - 2, 4, 4, color});
+    }
+    AppendText(label, kText, x + (panel_w - text_w) / 2, y + panel_h - kPad - 7, out);
+}
+
+// Moves the highlight `delta` rows, wrapping (a list of one stays where it is).
+void Move(State& s, int delta, size_t count) {
+    if (!count) return;
+    const int n = static_cast<int>(count);
+    s.row = ((s.row + delta) % n + n) % n;
+}
+
+}  // namespace
+
+void nds_close_prompt_set(NdsClosePrompter prompter) {
+    g_prompter.store(prompter, std::memory_order_release);
+}
+
+void nds_close_prompt_set_save(NdsCloseSaveHandler save) {
+    g_save_handler.store(save, std::memory_order_release);
+}
+
+bool nds_close_prompt_begin() {
+    const NdsClosePrompter prompter =
+        g_prompter.load(std::memory_order_acquire);
+    if (!prompter) return false;
+
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::None) return true;  // one at a time
+    s.prompt = {};
+    s.row = 0;
+    if (!prompter(&s.prompt)) {
+        s.phase = Phase::None;
+        return false;
+    }
+    if (s.prompt.lines.empty()) s.prompt.lines.push_back("Quit the game?");
+    if (s.prompt.confirm.empty()) s.prompt.confirm = "Yes";
+    if (s.prompt.cancel.empty()) s.prompt.cancel = "No";
+    s.phase = Phase::Showing;
+    if (!s.prompt.lines.empty()) {
+        std::fprintf(stderr, "[close] asking: %s\n", s.prompt.lines[0].c_str());
+        for (size_t i = 1; i < s.prompt.lines.size(); ++i)
+            std::fprintf(stderr, "         %s\n", s.prompt.lines[i].c_str());
+    }
+    return true;
+}
+
+bool nds_close_prompt_active() {
+    const State& s = state();
+    return s.phase == Phase::Showing || s.phase == Phase::Saving;
+}
+
+void nds_close_prompt_rects(int width, std::vector<NdsClosePromptRect>* out) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase == Phase::Saving) {
+        LayoutSaving(s, width, out);
+        return;
+    }
+    if (s.phase != Phase::Showing) return;
+    if (width != s.layout_width || s.dirty || s.rects.empty()) Layout(s, width);
+    out->assign(s.rects.begin(), s.rects.end());
+}
+
+int nds_close_prompt_row_at(int width, int x, int y) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::Showing || width != s.layout_width) return -1;
+    for (const std::pair<NdsCloseRow, NdsClosePromptRect>& band : s.bands) {
+        const NdsClosePromptRect& r = band.second;
+        if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+            return static_cast<int>(band.first);
+    }
+    return -1;
+}
+
+// The answer to a close request, with its logging. `row` is what was chosen:
+// cancel turns it away, and the others close, after a quick save when there is
+// one to make (the phase then says so, and nothing else happens until
+// nds_close_prompt_ready or the timeout).
+namespace {
+void Take(State& s, NdsCloseRow row) {
+    if (row == NdsCloseRow::Cancel || (!s.prompt.offer_save && row == NdsCloseRow::Save)) {
+        s.phase = Phase::None;
+        std::fprintf(stderr, "[close] turned away\n");
+        return;  // the game carries on
+    }
+
+    if (row == NdsCloseRow::Save) {
+        // A save to make before closing: the title does it and says when. The
+        // phase keeps the prompt out of the way while that runs.
+        s.phase = Phase::Saving;
+        s.save_started = Clock::now();
+        g_ready.store(false, std::memory_order_release);
+        const NdsCloseSaveHandler save =
+            g_save_handler.load(std::memory_order_acquire);
+        if (!save) {
+            // Nothing was registered to quick save with: close anyway.
+            std::fprintf(stderr, "[close] no quick save registered\n");
+            s.phase = Phase::None;
+            s.pending = NdsCloseResult::Close;
+            return;
+        }
+        std::fprintf(stderr, "[close] quick saving before quitting\n");
+        save();
+        return;
+    }
+
+    s.phase = Phase::None;
+    std::fprintf(stderr, "[close] closing\n");
+    s.pending = NdsCloseResult::Close;
+}
+}  // namespace
+
+void nds_close_prompt_press(NdsCloseRow row) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::Showing) return;  // a tap while a save runs is nothing
+    Take(s, row);
+}
+
+void nds_close_prompt_hover(NdsCloseRow row) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::Showing || s.row == static_cast<int>(row)) return;
+    s.row = static_cast<int>(row);
+    s.dirty = true;
+}
+
+void nds_close_prompt_input(NdsCloseInput input) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::Showing) return;
+
+    switch (input) {
+        case NdsCloseInput::Up: Move(s, -1, Buttons(s).size()); s.dirty = true; break;
+        case NdsCloseInput::Down: Move(s, 1, Buttons(s).size()); s.dirty = true; break;
+        case NdsCloseInput::Cancel: Take(s, NdsCloseRow::Cancel); break;
+        case NdsCloseInput::Confirm: {
+            const std::vector<Button> buttons = Buttons(s);
+            if (buttons.empty()) return;
+            s.row = std::min(s.row, static_cast<int>(buttons.size() - 1));
+            Take(s, buttons[static_cast<size_t>(s.row)].row);
+            break;
+        }
+    }
+}
+
+NdsCloseResult nds_close_prompt_result() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase == Phase::None) {
+        const NdsCloseResult answer = s.pending;
+        s.pending = NdsCloseResult::None;
+        return answer;
+    }
+
+    if (s.phase == Phase::Showing) return NdsCloseResult::None;
+
+    // Saving: done when the title says so, or after its own time out.
+    const bool ready = g_ready.load(std::memory_order_acquire);
+    const bool timed_out = Clock::now() - s.save_started >=
+                           std::chrono::milliseconds(kNdsClosePromptSaveTimeoutMs);
+    if (!ready && !timed_out) return NdsCloseResult::None;
+    s.phase = Phase::None;
+    s.pending = NdsCloseResult::None;
+    if (!ready)
+        std::fprintf(stderr, "[close] quick save did not finish in time\n");
+    return NdsCloseResult::Close;
+}
+
+void nds_close_prompt_ready() {
+    g_ready.store(true, std::memory_order_release);
+}
