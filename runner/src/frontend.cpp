@@ -4542,6 +4542,11 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #endif
     // Gamepads keep driving the game while its window is not focused.
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#if defined(__ANDROID__) && defined(SDL_HINT_ANDROID_TRAP_BACK_BUTTON)
+    // Back (button or gesture) arrives as a key instead of finishing the
+    // activity, so the close confirmation can answer it.
+    SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+#endif
 #if defined(__ANDROID__)
     // Any orientation the sensor reports: the window follows the rotation,
     // and in portrait the single layout puts the second screen above the
@@ -6625,6 +6630,16 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             if (sdl_window_event_is(event, SDL_EVENT_WINDOW_CLOSE_REQUESTED)) {
                 release_relative_mouse();
                 begin_close_prompt();
+            }
+            // Android's Back asks to close, unless the chat has it to leave
+            // itself; with the prompt up it cancels (close_prompt_event).
+            if (event.type == SDL_KEYDOWN &&
+                sdl_event_scancode(event) == SDL_SCANCODE_AC_BACK &&
+                event.key.repeat == 0 && !nds_close_prompt_active() &&
+                !chat_input.open && !nds_chat_overlay_input().open) {
+                release_relative_mouse();
+                begin_close_prompt();
+                continue;
             }
             // While the prompt is up it takes what would be input, and nothing
             // else here is its own; the rest passes on.

@@ -52,6 +52,7 @@ struct State {
     std::vector<NdsClosePromptRect> rects;  // what was drawn last frame
     std::vector<std::pair<NdsCloseRow, NdsClosePromptRect>> bands;
     int layout_width = -1;              // and against which width
+    bool second = false;                // the "are you sure" prompt after Quit
     bool dirty = false;                 // the highlight moved since
     Clock::time_point save_started{};   // when the quick save was asked for
 };
@@ -174,11 +175,20 @@ struct Button {
 // The rows of buttons, top to bottom: cancel, the yes, and the save one when
 // there is one.
 std::vector<Button> Buttons(const State& s) {
+    // The second prompt swaps the two: the yes on top, the no below.
+    if (s.second)
+        return {{NdsCloseRow::Confirm, s.prompt.confirm},
+                {NdsCloseRow::Cancel, s.prompt.cancel}};
     std::vector<Button> buttons = {{NdsCloseRow::Cancel, s.prompt.cancel},
                                    {NdsCloseRow::Confirm, s.prompt.confirm}};
     if (s.prompt.offer_save && !s.prompt.save.empty())
         buttons.push_back({NdsCloseRow::Save, s.prompt.save});
     return buttons;
+}
+
+// The question being asked: the first prompt's, or the second's.
+const std::vector<std::string>& Asked(const State& s) {
+    return s.second && !s.prompt.again.empty() ? s.prompt.again : s.prompt.lines;
 }
 
 // Fills `s.rects` and `s.bands`: the screen behind the prompt, the panel and
@@ -189,11 +199,12 @@ void Layout(State& s, int width) {
     // The question's lines as wide as the screen allows, then as narrow as they
     // need: what does not fit twice is wrapped again rather than run off it.
     std::vector<std::string> lines;
-    WrapAll(s.prompt.lines, room / kCellWidth, &lines);
+    const std::vector<std::string>& asked = Asked(s);
+    WrapAll(asked, room / kCellWidth, &lines);
     int content = Longest(lines) * kCellWidth + 2 * kPad;
     const int limit = std::max(room - 2 * kPad, kCellWidth);
     if (content > limit) {
-        WrapAll(s.prompt.lines, limit / kCellWidth, &lines);
+        WrapAll(asked, limit / kCellWidth, &lines);
         content = std::min(Longest(lines) * kCellWidth + 2 * kPad, limit);
     }
 
@@ -228,7 +239,7 @@ void Layout(State& s, int width) {
 
     int cursor = y + kPad + text_height + kRowGap;
     for (size_t i = 0; i < buttons.size(); ++i) {
-        const bool picked = s.row == static_cast<int>(buttons[i].row);
+        const bool picked = s.row == static_cast<int>(buttons[i].row);  // a row's own value
         const uint32_t back = picked ? kPickedBack : kRowBack;
         const NdsClosePromptRect band{x + kPad, cursor, panel_width - 2 * kPad,
                                       kRowHeight};
@@ -278,10 +289,14 @@ void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* ou
 }
 
 // Moves the highlight `delta` rows, wrapping (a list of one stays where it is).
-void Move(State& s, int delta, size_t count) {
-    if (!count) return;
-    const int n = static_cast<int>(count);
-    s.row = ((s.row + delta) % n + n) % n;
+void Move(State& s, int delta) {
+    const std::vector<Button> buttons = Buttons(s);
+    if (buttons.empty()) return;
+    const int n = static_cast<int>(buttons.size());
+    int at = 0;
+    for (int i = 0; i < n; ++i)
+        if (static_cast<int>(buttons[static_cast<size_t>(i)].row) == s.row) at = i;
+    s.row = static_cast<int>(buttons[static_cast<size_t>(((at + delta) % n + n) % n)].row);
 }
 
 }  // namespace
@@ -304,6 +319,7 @@ bool nds_close_prompt_begin() {
     if (s.phase != Phase::None) return true;  // one at a time
     s.prompt = {};
     s.row = 0;
+    s.second = false;
     if (!prompter(&s.prompt)) {
         s.phase = Phase::None;
         return false;
@@ -361,6 +377,16 @@ void Take(State& s, NdsCloseRow row) {
         return;  // the game carries on
     }
 
+    // Quit, whether or not a save was offered: once more, with the options
+    // swapped, before everything is thrown away.
+    if (row == NdsCloseRow::Confirm && !s.second) {
+        s.second = true;
+        s.row = static_cast<int>(NdsCloseRow::Cancel);  // the safe one is picked
+        s.dirty = true;
+        std::fprintf(stderr, "[close] asking again\n");
+        return;
+    }
+
     if (row == NdsCloseRow::Save) {
         // A save to make before closing: the title does it and says when. The
         // phase keeps the prompt out of the way while that runs.
@@ -408,14 +434,11 @@ void nds_close_prompt_input(NdsCloseInput input) {
     if (s.phase != Phase::Showing) return;
 
     switch (input) {
-        case NdsCloseInput::Up: Move(s, -1, Buttons(s).size()); s.dirty = true; break;
-        case NdsCloseInput::Down: Move(s, 1, Buttons(s).size()); s.dirty = true; break;
+        case NdsCloseInput::Up: Move(s, -1); s.dirty = true; break;
+        case NdsCloseInput::Down: Move(s, 1); s.dirty = true; break;
         case NdsCloseInput::Cancel: Take(s, NdsCloseRow::Cancel); break;
         case NdsCloseInput::Confirm: {
-            const std::vector<Button> buttons = Buttons(s);
-            if (buttons.empty()) return;
-            s.row = std::min(s.row, static_cast<int>(buttons.size() - 1));
-            Take(s, buttons[static_cast<size_t>(s.row)].row);
+            Take(s, static_cast<NdsCloseRow>(s.row));
             break;
         }
     }

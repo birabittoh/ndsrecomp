@@ -39,6 +39,7 @@ struct NdsClosePrompt {
     std::string confirm;     // the row that answers yes
     std::string cancel;      // the row that answers no
     bool offer_save = false;  // a third row between them: save, then close
+    std::vector<std::string> again;  // the second question, after Quit when a save was offered
     std::string save;        // its label ("Quick save")
     std::string saving;      // shown with a spinner while it runs ("Saving...")
 };
