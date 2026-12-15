@@ -5,11 +5,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "battery_save.h"
@@ -1697,13 +1701,15 @@ void io_mem_write(uint32_t addr, uint32_t value, uint32_t width) {
 
 int active() { return (g_nds_active == NDS_ARM9) ? 0 : 1; }
 
+void queue_cartridge_save();  // below, with nds_io_flush_cartridge_save
+
 // The AUXSPI backup-chip protocol itself lives in cart_backup.cpp so it can be
 // pinned by cart_backup_test; this only adds the write-through to disk.
 uint8_t cart_sram_spi_write(uint8_t val, uint32_t pos, bool last) {
     const uint8_t result =
         nds_cart_backup_spi_write(g_cart_backup, val, pos, last);
     if (last && g_cart_backup.dirty && !g_cart_save_path.empty())
-        nds_io_flush_cartridge_save();
+        queue_cartridge_save();
     return result;
 }
 
@@ -2118,30 +2124,163 @@ void nds_io_set_cartridge_save_path(const char* path) {
     g_cart_save_path = path ? path : "";
 }
 
-bool nds_io_flush_cartridge_save() {
-    if (!g_cart_backup.dirty || g_cart_save_path.empty())
-        return true;
-    if (g_cart_persistence_detached) {
-        if (!g_cart_detached_warning_emitted) {
-            std::fprintf(stderr,
-                         "[save] historical savestate session is detached; "
-                         "canonical cartridge save was not replaced\n");
-            g_cart_detached_warning_emitted = true;
-        }
-        return true;
-    }
+// The battery file's writes. A game saving writes its backup chip a
+// transaction at a time (DQ9: some 40 for one save), and each transaction
+// that changed it would write the whole file and replace it, on the
+// emulation thread, a stall each time. They go to a writer thread instead,
+// which writes the newest image it was handed once the game is done saving
+// (save_writer_loop). The whole image each time, to a temporary file that
+// then replaces the old one: a crash leaves one save or the other, never
+// half of each. A flush asked for
+// by the host (closing, exporting, importing) still writes at once, and waits
+// for the writer, so the file is current when it returns.
+namespace {
+
+struct SaveWriter {
+    std::mutex queue_mutex;
+    std::condition_variable wake;   // a new image is pending
+    std::condition_variable idle;   // the writer finished one
+    std::vector<uint8_t> pending;
+    std::string pending_path;
+    uint64_t pending_seq = 0;
+    bool has_pending = false;
+    bool in_flight = false;         // the writer took one and is writing it
+    bool started = false;
+
+    std::mutex write_mutex;         // one write of the file at a time
+    uint64_t written_seq = 0;       // the newest image on disk
+    std::atomic<uint64_t> next_seq{0};
+};
+
+// Never destroyed: the thread is detached and may outlive static teardown.
+SaveWriter& save_writer() {
+    static SaveWriter* writer = new SaveWriter;
+    return *writer;
+}
+
+// Writes image `seq` unless a newer one is on disk already.
+bool write_cartridge_image(const std::string& path, const uint8_t* data,
+                           size_t size, uint64_t seq) {
+    SaveWriter& w = save_writer();
+    std::lock_guard<std::mutex> lock(w.write_mutex);
+    if (seq <= w.written_seq) return true;
     std::string error;
-    if (!nds_battery_save_write_atomic(
-            g_cart_save_path, g_cart_backup.sram.data(),
-            g_cart_backup.sram.size(), &error)) {
-        std::fprintf(stderr, "[save] flush failed for %s: %s\n",
-                     g_cart_save_path.c_str(), error.c_str());
+    if (!nds_battery_save_write_atomic(path, data, size, &error)) {
+        std::fprintf(stderr, "[save] flush failed for %s: %s\n", path.c_str(),
+                     error.c_str());
         return false;
     }
-    g_cart_backup.dirty = false;
-    std::fprintf(stderr, "[save] wrote %zu bytes to %s\n",
-                 g_cart_backup.sram.size(), g_cart_save_path.c_str());
+    w.written_seq = seq;
+    std::fprintf(stderr, "[save] wrote %zu bytes to %s\n", size, path.c_str());
     return true;
+}
+
+// A game saves in bursts of transactions a few frames apart (DQ9: one burst
+// per part of the save, some 1.3 s apart): the writer waits for the save to
+// be over (no new image for kSaveQuiet), so a save is about one write of the
+// file, not one per transaction; but never longer than kSaveMaxDelay after
+// the first, should a game keep writing. Closing flushes at once either way.
+constexpr auto kSaveQuiet = std::chrono::milliseconds(1500);
+constexpr auto kSaveMaxDelay = std::chrono::milliseconds(5000);
+
+void save_writer_loop() {
+    SaveWriter& w = save_writer();
+    std::unique_lock<std::mutex> lock(w.queue_mutex);
+    for (;;) {
+        w.wake.wait(lock, [&w] { return w.has_pending; });
+        const auto first = std::chrono::steady_clock::now();
+        for (;;) {
+            const uint64_t seen = w.pending_seq;
+            const auto deadline =
+                std::min(std::chrono::steady_clock::now() + kSaveQuiet,
+                         first + kSaveMaxDelay);
+            w.wake.wait_until(lock, deadline, [&w, seen] {
+                return !w.has_pending || w.pending_seq != seen;
+            });
+            if (!w.has_pending || w.pending_seq == seen ||
+                std::chrono::steady_clock::now() >= first + kSaveMaxDelay)
+                break;  // flushed meanwhile, quiet, or waited long enough
+        }
+        if (!w.has_pending) continue;  // a flush wrote it
+        std::vector<uint8_t> image = std::move(w.pending);
+        const std::string path = w.pending_path;
+        const uint64_t seq = w.pending_seq;
+        w.has_pending = false;
+        w.in_flight = true;
+        lock.unlock();
+        write_cartridge_image(path, image.data(), image.size(), seq);
+        lock.lock();
+        w.in_flight = false;
+        w.idle.notify_all();
+    }
+}
+
+// The backup is about to be written out: false (and the warning, once) while
+// this session is detached from the file.
+bool cartridge_save_attached() {
+    if (!g_cart_persistence_detached) return true;
+    if (!g_cart_detached_warning_emitted) {
+        std::fprintf(stderr,
+                     "[save] historical savestate session is detached; "
+                     "canonical cartridge save was not replaced\n");
+        g_cart_detached_warning_emitted = true;
+    }
+    return false;
+}
+
+// A transaction changed the backup: its image goes to the writer thread.
+void queue_cartridge_save() {
+    if (!g_cart_backup.dirty || g_cart_save_path.empty()) return;
+    if (!cartridge_save_attached()) return;
+    SaveWriter& w = save_writer();
+    {
+        std::lock_guard<std::mutex> lock(w.queue_mutex);
+        w.pending.assign(g_cart_backup.sram.begin(), g_cart_backup.sram.end());
+        w.pending_path = g_cart_save_path;
+        w.pending_seq = ++w.next_seq;
+        w.has_pending = true;
+        if (!w.started) {
+            w.started = true;
+            std::thread(save_writer_loop).detach();
+        }
+    }
+    w.wake.notify_one();
+    g_cart_backup.dirty = false;
+}
+
+}  // namespace
+
+bool nds_io_flush_cartridge_save() {
+    SaveWriter& w = save_writer();
+    // An image the writer has not taken yet: written here instead, unless
+    // the backup has changed since (then that is written).
+    std::vector<uint8_t> queued;
+    std::string queued_path;
+    uint64_t queued_seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(w.queue_mutex);
+        if (w.has_pending) {
+            queued = std::move(w.pending);
+            queued_path = w.pending_path;
+            queued_seq = w.pending_seq;
+            w.has_pending = false;
+        }
+    }
+    bool ok = true;
+    if (g_cart_backup.dirty && !g_cart_save_path.empty()) {
+        if (cartridge_save_attached()) {
+            ok = write_cartridge_image(g_cart_save_path, g_cart_backup.sram.data(),
+                                       g_cart_backup.sram.size(), ++w.next_seq);
+            if (ok) g_cart_backup.dirty = false;
+        }
+    } else if (queued_seq != 0) {
+        ok = write_cartridge_image(queued_path, queued.data(), queued.size(),
+                                   queued_seq);
+    }
+    // And the one the writer may be writing right now.
+    std::unique_lock<std::mutex> lock(w.queue_mutex);
+    w.idle.wait(lock, [&w] { return !w.in_flight; });
+    return ok;
 }
 
 const char* nds_io_cartridge_save_path() {
