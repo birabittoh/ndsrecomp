@@ -31,6 +31,13 @@ struct NdsClosePromptRect {
     uint32_t argb = 0;
 };
 
+// One frame of a title's own "saving" animation: filled rectangles in the
+// frame's own pixels (0, 0 = its top left), shown for `ms`.
+struct NdsCloseFrame {
+    int ms = 100;
+    std::vector<NdsClosePromptRect> rects;
+};
+
 // What a title answers with. The labels are English: a title translates them
 // (its own text, its language) before filling the prompt in. An empty one falls
 // back to the frontend's ("Quit the game?", "Yes", "No").
@@ -42,6 +49,10 @@ struct NdsClosePrompt {
     std::vector<std::string> again;  // the second question, after Quit when a save was offered
     std::string save;        // its label ("Quick save")
     std::string saving;      // shown with a spinner while it runs ("Saving...")
+    // Instead of the spinner: an animation of the title's, `frame_w` x
+    // `frame_h` pixels drawn `frame_scale` times as large, looping.
+    std::vector<NdsCloseFrame> frames;
+    int frame_w = 0, frame_h = 0, frame_scale = 1;
 };
 
 // A title's prompt: true to fill `prompt` and show it, false to close now.

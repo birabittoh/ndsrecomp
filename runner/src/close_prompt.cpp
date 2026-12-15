@@ -256,10 +256,18 @@ void Layout(State& s, int width) {
 // While the quick save runs: the screen dimmed, a small panel with a spinner
 // (eight squares round a ring, one bright with a tail) and the label. Redrawn
 // every frame, as it moves.
+long long ms_since(const State& s) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               Clock::now() - s.save_started).count();
+}
+
 void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* out) {
     const std::string label = s.prompt.saving.empty() ? "Saving..." : s.prompt.saving;
-    const int text_w = Cells(label) * kCellWidth;
-    const int spinner = 20;
+    const bool anim = !s.prompt.frames.empty() && s.prompt.frame_w > 0 && s.prompt.frame_h > 0;
+    const int scale = std::max(s.prompt.frame_scale, 1);
+    const int text_w = std::max(Cells(label) * kCellWidth,
+                                anim ? s.prompt.frame_w * scale : 0);
+    const int spinner = anim ? s.prompt.frame_h * scale : 20;
     const int panel_w = std::max(text_w, spinner) + 4 * kPad;
     const int panel_h = kPad * 3 + spinner + kCellHeight;
     const int x = std::max((width - panel_w) / 2, 0);
@@ -272,6 +280,22 @@ void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* ou
                                            {x, y, 1, panel_h},
                                            {x + panel_w - 1, y, 1, panel_h}})
         out->push_back({edge.x, edge.y, edge.w, edge.h, kEdge});
+
+    if (anim) {
+        long long total = 0;
+        for (const NdsCloseFrame& f : s.prompt.frames) total += std::max(f.ms, 1);
+        long long at = ms_since(s) % total;
+        const NdsCloseFrame* shown = &s.prompt.frames.back();
+        for (const NdsCloseFrame& f : s.prompt.frames) {
+            if (at < std::max(f.ms, 1)) { shown = &f; break; }
+            at -= std::max(f.ms, 1);
+        }
+        const int ox = x + (panel_w - s.prompt.frame_w * scale) / 2, oy = y + kPad;
+        for (const NdsClosePromptRect& r : shown->rects)
+            out->push_back({ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale, r.argb});
+        AppendText(label, kText, x + (panel_w - text_w) / 2, y + panel_h - kPad - 7, out);
+        return;
+    }
 
     static const int kDx[8] = {0, 1, 1, 1, 0, -1, -1, -1};
     static const int kDy[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
