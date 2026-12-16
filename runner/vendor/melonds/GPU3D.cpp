@@ -1211,15 +1211,15 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
 // an edge (a screen tint wider than the screen on one side) -- gets its edge
 // vertices on the widened frustum's edges and its fresh vertices beyond them
 // back at their unscaled position, still beyond; vertices inside (Y) keep
-// the scaled position.
-void GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) const noexcept
+// the scaled position. Returns whether the polygon is such a screen filler,
+// at any view size.
+bool GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) const noexcept
 {
-    const bool wide_x = !GuestWideProjection && RenderWidth > 256 &&
-        Viewport[0] == 0 && Viewport[4] == 256;
+    if (nverts < 3 || Viewport[0] != 0 || Viewport[4] != 256) return false;
+    const bool wide_x = !GuestWideProjection && RenderWidth > 256;
     const bool tall_y = RenderHeight > 192 && Viewport[3] == 0 && Viewport[5] == 192;
-    if ((!wide_x && !tall_y) || nverts < 3) return;
     const s32 w = verts[0].Position[3];
-    if (w <= 0) return;
+    if (w <= 0) return false;
     const s64 tol = (w >> 8) > 2 ? (w >> 8) : 2;
     // Side (-1/+1) of a coordinate on or beyond the native edge, or 0
     // inside; `on` when it sits on the edge. A shared strip vertex may
@@ -1243,14 +1243,15 @@ void GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) con
     int seen = 0;
     bool any_on = false;
     for (int i = 0; i < nverts; ++i) {
-        if (verts[i].Position[3] != w) return;
+        if (verts[i].Position[3] != w) return false;
         bool on;
         const int s = side(verts[i].Position[0], wide_x, RenderWidth, 256, on);
-        if (!s) return;
+        if (!s) return false;
         seen |= s < 0 ? 1 : 2;
         any_on |= on;
     }
-    if (seen != 3 || !any_on) return;
+    if (seen != 3 || !any_on) return false;
+    if (!wide_x && !tall_y) return true;
     for (int i = 0; i < nverts; ++i) {
         const bool fresh = i >= clipstart;
         bool on;
@@ -1272,6 +1273,7 @@ void GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) con
             }
         }
     }
+    return true;
 }
 
 void GPU3D::SubmitPolygon() noexcept
@@ -1386,7 +1388,7 @@ void GPU3D::SubmitPolygon() noexcept
 
     for (int i = clipstart; i < nverts; i++)
         clippedvertices[i] = TempVertexBuffer[i];
-    StretchBackdropPolygon(clippedvertices, nverts, clipstart);
+    const bool screen_filler = StretchBackdropPolygon(clippedvertices, nverts, clipstart);
 
     // detect lines, for the OpenGL renderer
 
@@ -1492,6 +1494,16 @@ void GPU3D::SubmitPolygon() noexcept
     poly->NumVertices = 0;
 
     poly->Attr = CurPolygonAttr;
+    // A translucent screen tint without fog would clear the fog flag of the
+    // whole screen while it is drawn (the flag ANDs over the pixel's
+    // polygons), so a fading flash shows the scene unfogged until it stops
+    // being drawn, then the fog snaps back. Such a tint leaves the flag as
+    // the scene set it.
+    if (screen_filler)
+    {
+        const u32 alpha = (CurPolygonAttr >> 16) & 0x1F;
+        if (alpha > 0 && alpha < 31) poly->Attr |= 1u << 15;
+    }
     poly->TexParam = TexParam;
     poly->TexPalette = TexPalette;
 
