@@ -1553,6 +1553,12 @@ target_sources(nds_runner PRIVATE
     src/update/archive.cpp
     vendor/miniz/miniz.c)
 if(WIN32)
+    # A GUI program, so that no console window opens with the game; main()
+    # stays the entry point (log_file.cpp reattaches a launching terminal).
+    set_target_properties(nds_runner PROPERTIES WIN32_EXECUTABLE ON)
+    if(MSVC OR CMAKE_C_SIMULATE_ID STREQUAL "MSVC")
+        target_link_options(nds_runner PRIVATE "LINKER:/ENTRY:mainCRTStartup")
+    endif()
     target_sources(nds_runner PRIVATE
         src/update/http_win.cpp
         src/update/self_update_win.cpp)

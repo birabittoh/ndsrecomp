@@ -54,6 +54,20 @@ int read_fd(int fd, char* data, unsigned size) {
 int write_fd(int fd, const char* data, unsigned size) {
     return _write(fd, data, size);
 }
+// The runner links as a GUI program, so that starting it from Explorer opens
+// no console window. A standard stream that nobody redirected is then closed
+// (fd -2): reopen it on the launching terminal, or on NUL.
+void open_missing_streams() {
+    if (_fileno(stderr) >= 0 && _fileno(stdout) >= 0) return;
+    const char* target =
+        AttachConsole(ATTACH_PARENT_PROCESS) ? "CONOUT$" : "NUL";
+    std::FILE* file = nullptr;
+    if (_fileno(stdout) < 0) freopen_s(&file, target, "w", stdout);
+    if (_fileno(stderr) < 0 && freopen_s(&file, target, "w", stderr) == 0)
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+}
+// Not always 2: a reopened stream takes the next free descriptor.
+int stderr_fd() { return _fileno(stderr); }
 #else
 constexpr std::string_view kEol = "\n";
 
@@ -71,6 +85,7 @@ int read_fd(int fd, char* data, unsigned size) {
 int write_fd(int fd, const char* data, unsigned size) {
     return static_cast<int>(write(fd, data, size));
 }
+int stderr_fd() { return 2; }
 #endif
 
 // Heap-allocated and never freed: the reader may outlive static destruction
@@ -263,12 +278,12 @@ void capture_end() {
 #if defined(_WIN32)
     SetStdHandle(STD_ERROR_HANDLE, state->saved_stderr_handle);
 #endif
-    // Point fd 2 back at the original stderr, which closes this process's
+    // Point stderr back at the original stderr, which closes this process's
     // write end of the pipe, and let the reader drain it.
     if (state->console_fd >= 0)
-        dup_fd_to(state->console_fd, 2);
+        dup_fd_to(state->console_fd, stderr_fd());
     else
-        close_fd(2);
+        close_fd(stderr_fd());
     std::unique_lock<std::mutex> lock(state->mutex);
     // Wait as long as the reader makes progress. Idle for a second means a
     // child process that inherited stderr still holds the pipe open.
@@ -298,12 +313,15 @@ void capture_end() {
 
 void nds_log_capture_begin() {
     if (g_state) return;
+#if defined(_WIN32)
+    open_missing_streams();
+#endif
     std::fflush(stderr);
     int fds[2];
     if (!make_pipe(fds)) return;
     auto* state = new LogState();
-    state->console_fd = dup_fd(2);
-    if (!dup_fd_to(fds[1], 2)) {
+    state->console_fd = dup_fd(stderr_fd());
+    if (!dup_fd_to(fds[1], stderr_fd())) {
         close_fd(fds[0]);
         close_fd(fds[1]);
         if (state->console_fd >= 0) close_fd(state->console_fd);
@@ -312,10 +330,10 @@ void nds_log_capture_begin() {
     }
     close_fd(fds[1]);
 #if defined(_WIN32)
-    // Native writers (SDL, drivers) use the Win32 handle, not fd 2.
+    // Native writers (SDL, drivers) use the Win32 handle, not the CRT's.
     state->saved_stderr_handle = GetStdHandle(STD_ERROR_HANDLE);
     SetStdHandle(STD_ERROR_HANDLE,
-                 reinterpret_cast<HANDLE>(_get_osfhandle(2)));
+                 reinterpret_cast<HANDLE>(_get_osfhandle(stderr_fd())));
 #endif
     state->reader = std::thread(reader_main, state, fds[0]);
     g_state = state;
