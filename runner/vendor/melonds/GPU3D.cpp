@@ -1206,10 +1206,13 @@ bool ClipCoordsEqual(Vertex* a, Vertex* b)
 // The widened view scales clip X (and Y for a taller view) of every
 // full-viewport vertex, so a polygon the guest places exactly on its frustum
 // edges to fill the screen (a sky gradient drawn at one depth) would cover
-// only the native band. Such a polygon -- one W, every vertex on the left or
-// right edge, both edges present -- gets its edge vertices on the widened
-// frustum's edges instead; vertices inside keep the scaled position.
-void GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts) const noexcept
+// only the native band. Such a polygon -- one W, every vertex on or beyond
+// the left or right edge, both sides present, at least one vertex exactly on
+// an edge (a screen tint wider than the screen on one side) -- gets its edge
+// vertices on the widened frustum's edges and its fresh vertices beyond them
+// back at their unscaled position, still beyond; vertices inside (Y) keep
+// the scaled position.
+void GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) const noexcept
 {
     const bool wide_x = !GuestWideProjection && RenderWidth > 256 &&
         Viewport[0] == 0 && Viewport[4] == 256;
@@ -1218,31 +1221,56 @@ void GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts) const noexcept
     const s32 w = verts[0].Position[3];
     if (w <= 0) return;
     const s64 tol = (w >> 8) > 2 ? (w >> 8) : 2;
-    // Edge sign (-1/+1) of a coordinate, or 0. A shared strip vertex may
+    // Side (-1/+1) of a coordinate on or beyond the native edge, or 0
+    // inside; `on` when it sits on the edge. A shared strip vertex may
     // already sit unscaled on the edge; a fresh one is scaled by den/num.
-    auto edge = [&](s32 v, bool scaled, u32 num, u32 den) -> int {
+    auto side = [&](s32 v, bool scaled, u32 num, u32 den, bool& on) -> int {
+        const s64 native = scaled ? static_cast<s64>(v) * num / den : v;
+        on = false;
         for (int sign = -1; sign <= 1; sign += 2) {
             const s64 target = sign * static_cast<s64>(w);
-            if (std::llabs(v - target) <= tol) return sign;
-            if (scaled && std::llabs(static_cast<s64>(v) * num / den - target) <= tol)
+            if (std::llabs(v - target) <= tol || std::llabs(native - target) <= tol) {
+                on = true;
                 return sign;
+            }
+            if (native * sign > w) return sign;
         }
         return 0;
     };
+    auto clamp32 = [](s64 v) -> s32 {
+        return static_cast<s32>(std::clamp<s64>(v, INT32_MIN, INT32_MAX));
+    };
     int seen = 0;
+    bool any_on = false;
     for (int i = 0; i < nverts; ++i) {
         if (verts[i].Position[3] != w) return;
-        const int s = edge(verts[i].Position[0], wide_x, RenderWidth, 256);
+        bool on;
+        const int s = side(verts[i].Position[0], wide_x, RenderWidth, 256, on);
         if (!s) return;
         seen |= s < 0 ? 1 : 2;
+        any_on |= on;
     }
-    if (seen != 3) return;
+    if (seen != 3 || !any_on) return;
     for (int i = 0; i < nverts; ++i) {
-        if (wide_x)
-            verts[i].Position[0] = edge(verts[i].Position[0], true, RenderWidth, 256) * w;
-        if (tall_y)
-            if (const int s = edge(verts[i].Position[1], true, RenderHeight, 192))
-                verts[i].Position[1] = s * w;
+        const bool fresh = i >= clipstart;
+        bool on;
+        if (wide_x) {
+            const s32 x = verts[i].Position[0];
+            const int s = side(x, true, RenderWidth, 256, on);
+            if (on)
+                verts[i].Position[0] = s * w;
+            else if (fresh)
+                verts[i].Position[0] = clamp32(static_cast<s64>(x) * RenderWidth / 256);
+        }
+        if (tall_y) {
+            const s32 y = verts[i].Position[1];
+            if (const int s = side(y, true, RenderHeight, 192, on)) {
+                if (on)
+                    verts[i].Position[1] = s * w;
+                else if (fresh)
+                    verts[i].Position[1] = clamp32(static_cast<s64>(y) * RenderHeight / 192);
+            }
+        }
     }
 }
 
@@ -1358,7 +1386,7 @@ void GPU3D::SubmitPolygon() noexcept
 
     for (int i = clipstart; i < nverts; i++)
         clippedvertices[i] = TempVertexBuffer[i];
-    StretchBackdropPolygon(clippedvertices, nverts);
+    StretchBackdropPolygon(clippedvertices, nverts, clipstart);
 
     // detect lines, for the OpenGL renderer
 
