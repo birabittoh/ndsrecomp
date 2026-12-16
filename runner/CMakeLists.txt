@@ -1025,6 +1025,25 @@ if(NDS_ONLINE)
     target_compile_definitions(nds_runner PRIVATE NDS_ONLINE=1)
     message(STATUS "Online lobbies: on (recomp-net ${NDS_RECOMP_NET_ROOT})")
 endif()
+# The companion app (src/companion.h): recomp-companion's rcomp client, a
+# pairing row in the runtime settings and its QR code over the game. The
+# checkout is a sibling of ndsrecomp (a title's ext/recomp-companion) or
+# NDS_RCOMP_ROOT; [companion] in the game config names the server.
+option(NDS_COMPANION "Companion app client (needs recomp-companion)" OFF)
+if(NDS_COMPANION)
+    set(NDS_RCOMP_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../recomp-companion"
+        CACHE PATH "Path to the recomp-companion checkout (NDS_COMPANION)")
+    if(NOT EXISTS "${NDS_RCOMP_ROOT}/client/include/rcomp/rcomp.h")
+        message(FATAL_ERROR "NDS_COMPANION needs recomp-companion at "
+            "NDS_RCOMP_ROOT (${NDS_RCOMP_ROOT})")
+    endif()
+    add_subdirectory("${NDS_RCOMP_ROOT}/client"
+                     "${CMAKE_BINARY_DIR}/recomp-companion" EXCLUDE_FROM_ALL)
+    target_sources(nds_runner PRIVATE src/companion.cpp)
+    target_link_libraries(nds_runner PRIVATE rcomp::rcomp)
+    target_compile_definitions(nds_runner PRIVATE NDS_COMPANION=1)
+    message(STATUS "Companion app: on (recomp-companion ${NDS_RCOMP_ROOT})")
+endif()
 ndsrecomp_limit_link(nds_runner)
 if(NDS_CORE_IPO)
     # Do not enable global IPO: imported banks, the native SDK and slirp keep

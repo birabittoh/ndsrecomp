@@ -424,6 +424,14 @@ void nds_compute_host_set_cache_directory(const char*)
     // The GL program binary cache has its own location (OpenGLSupport).
 }
 
+void nds_compute_host_request_capture() {}
+
+bool nds_compute_host_take_capture(std::vector<uint8_t>&, std::vector<uint8_t>&,
+                                   unsigned&, unsigned&)
+{
+    return false;
+}
+
 bool nds_compute_host_read_presented(std::vector<uint32_t>& pixels,
                                       unsigned& width, unsigned& height)
 {

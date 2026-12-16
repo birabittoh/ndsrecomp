@@ -59,6 +59,16 @@ void nds_compute_host_set_cache_directory(const char* directory);
 // ordinary presentation, capture hardware or performance measurements.
 bool nds_compute_host_read_presented(std::vector<uint32_t>& pixels,
                                       unsigned& width, unsigned& height);
+// A screenshot of the main view as presented, at its size in the window:
+// the next frame is also drawn apart into the game (without the 2D in front
+// of the 3D) and the UI (that 2D, the inset, the fixed-size layer and the
+// overlay, straight alpha), and read back; take_capture hands them over once (RGBA8, top-down) and is
+// false until then. Hosts that cannot (or a frame without HD) never answer:
+// the caller falls back after a few frames. Any thread.
+void nds_compute_host_request_capture();
+bool nds_compute_host_take_capture(std::vector<uint8_t>& game,
+                                   std::vector<uint8_t>& ui,
+                                   unsigned& width, unsigned& height);
 // Presentation geometry for the visible GL window, from [display]
 // window_mode / scaling. Takes effect on the next present.
 void nds_compute_host_set_present_mode(NdsWindowMode mode,

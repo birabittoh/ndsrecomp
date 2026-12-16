@@ -246,6 +246,9 @@ void observe_top_black_bands(const uint32_t* pixels, uint64_t frame,
 #include <SDL.h>
 #endif
 #include "runtime_menu_item.h"
+#if NDS_COMPANION
+#include "companion.h"
+#endif
 #if NDS_ONLINE
 #include "netplay_menu.h"
 #endif
@@ -1723,6 +1726,10 @@ int runtime_menu_run_action(RuntimeMenuState* state, const NdsMenuItem* item) {
 #if NDS_ONLINE
     if (nds_netplay_menu_owns(item)) return nds_netplay_menu_run_action(item);
 #endif
+#if NDS_COMPANION
+    if (nds_companion_menu_owns(item))
+        return nds_companion_menu_run_action(item);
+#endif
     return 0;
 }
 
@@ -1731,6 +1738,10 @@ int runtime_menu_is_enabled(const RuntimeMenuState* state,
     if (!state || !state->options || !item) return 0;
 #if NDS_ONLINE
     if (nds_netplay_menu_owns(item)) return nds_netplay_menu_is_enabled(item);
+#endif
+#if NDS_COMPANION
+    if (nds_companion_menu_owns(item))
+        return nds_companion_menu_is_enabled(item);
 #endif
     if (std::strcmp(item->key, kRuntimeGamepadLayoutKey) == 0)
         return state->options->custom_gamepad_bindings ? 0 : 1;
@@ -2066,6 +2077,9 @@ void runtime_menu_serve_title(RuntimeMenuState* state,
                               const std::vector<NdsMenuItem>& items) {
 #if NDS_ONLINE
     nds_netplay_menu_tick();
+#endif
+#if NDS_COMPANION
+    nds_companion_menu_tick();
 #endif
     bool changed = false;
     for (const NdsTitleMenuRequest& request : nds_title_menu_take_requests()) {
@@ -3447,6 +3461,33 @@ void draw_close_prompt(const DsTarget& target) {
     if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_NONE);
 }
 
+// The companion app's pairing code (companion.h), drawn like the close
+// prompt. Nothing in a build without it.
+bool companion_qr_drawing() {
+#if NDS_COMPANION
+    return nds_companion_qr_drawing();
+#else
+    return false;
+#endif
+}
+
+void draw_companion_qr(const DsTarget& target) {
+#if NDS_COMPANION
+    if (!target.renderer && !target.pixels) return;
+    static std::vector<NdsCompanionRect> rects;
+    rects.clear();
+    nds_companion_qr_rects(target.canvas.width, target.canvas.height, &rects);
+    if (rects.empty()) return;
+    DsTarget t = target;
+    for (const NdsCompanionRect& r : rects) {
+        t.set_argb(r.argb);
+        t.fill(r.x, r.y, r.w, r.h);
+    }
+#else
+    (void)target;
+#endif
+}
+
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 // The presenter's overlay for one screen of `ds_width`: screen pixels, or
 // the chat's finer pixels while the chat shows and the presenter takes them.
@@ -3994,6 +4035,7 @@ void draw_separate_screen(FrontendPresentation& presentation, int screen,
             presentation, presentation.screen_widths[0]));
         // The confirmation before a close, on the screen with the game's keys.
         draw_close_prompt(target);
+        draw_companion_qr(target);
     }
     draw_savestate_notice(target, savestate_notice);
     draw_fps_counter(target, fps_counter);
@@ -4094,7 +4136,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
             width,
             stylus || (savestate_notice && *savestate_notice) ||
                 (fps_counter && *fps_counter) || touch_buttons_wanted() ||
-                nds_close_prompt_drawing(),
+                nds_close_prompt_drawing() || companion_qr_drawing(),
             &chat, &want_chat, &overlay, &buttons);
         const bool want_overlay = target.pixels != nullptr;
         if (want_overlay) {
@@ -4104,6 +4146,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
             if (want_chat) draw_chat_overlay(target, chat);
             draw_touch_buttons(target, buttons);
             draw_close_prompt(target);
+            draw_companion_qr(target);
             draw_savestate_notice(target, savestate_notice);
             draw_fps_counter(target, fps_counter);
         }
@@ -4222,6 +4265,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
     draw_chat_overlay(target);
     draw_touch_buttons(target, touch_button_frame(presentation, width));
     draw_close_prompt(target);
+    draw_companion_qr(target);
     draw_savestate_notice(target, savestate_notice);
     draw_fps_counter(target, fps_counter);
     ticks.draw += SDL_GetPerformanceCounter() - start;
@@ -4416,7 +4460,8 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         const DsTarget top_target =
             overlay_target(top_width,
                            touch_buttons_wanted() || top_stylus ||
-                               nds_close_prompt_drawing(),
+                               nds_close_prompt_drawing() ||
+                               companion_qr_drawing(),
                            &chat, &want_chat, &top_overlay, &buttons);
         const bool want_top_overlay = top_target.pixels != nullptr;
         if (top_stylus && want_top_overlay)
@@ -4425,6 +4470,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         if (want_chat) draw_chat_overlay(top_target, chat);
         draw_touch_buttons(top_target, buttons);
         draw_close_prompt(top_target);
+        draw_companion_qr(top_target);
         nds_compute_host_set_overlay(
             want_top_overlay ? top_overlay.data() : nullptr,
             static_cast<unsigned>(top_target.pixels_width),
@@ -4500,6 +4546,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         draw_touch_buttons(top_target, touch_button_frame(
             presentation, presentation.screen_widths[0]));
         draw_close_prompt(top_target);
+        draw_companion_qr(top_target);
         const DsTarget target = sdl_ds_target(
             renderer, bottom_rect, presentation.screen_widths[1]);
         if (virtual_stylus_visible && g_virtual_stylus_screen == 1)
@@ -5174,6 +5221,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #if NDS_ONLINE
     if (nds_netplay_menu_available())
         nds_netplay_menu_append_items(&runtime_menu_list);
+#endif
+#if NDS_COMPANION
+    nds_companion_menu_append_items(&runtime_menu_list);
 #endif
     bool compute_failed = false;
     bool mouse_down = false;
@@ -6837,6 +6887,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             }
             if (event.type == SDL_KEYDOWN && !event.key.repeat) {
                 const SDL_Scancode scancode = sdl_event_scancode(event);
+#if NDS_COMPANION
+                if (scancode == SDL_SCANCODE_PRINTSCREEN) {
+                    nds_companion_screenshot(0, "manual", "");
+                    continue;
+                }
+#endif
                 NdsSavestateSlotCommand state_command{};
                 const unsigned function_key = savestate_function_key(scancode);
                 const bool state_shortcut = nds_savestate_slot_shortcut(

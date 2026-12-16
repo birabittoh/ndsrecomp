@@ -25,6 +25,7 @@
 #include "gpu3d.h"
 #include "spu.h"
 #include "title_patches.h"
+#include "title_save.h"
 #include "vram.h"
 #include "emu_profile.h"
 
@@ -2040,6 +2041,8 @@ bool nds_io_load_cartridge(const uint8_t* rom, uint32_t rom_size,
                                  "[save] loaded %zu bytes from %s\n",
                                  g_cart_backup.sram.size(),
                                  g_cart_save_path.c_str());
+                    nds_title_save_observe(g_cart_backup.sram.data(),
+                                           g_cart_backup.sram.size());
                     break;
                 case NdsBatterySaveLoadResult::Missing:
                     std::fprintf(stderr,
@@ -2172,6 +2175,7 @@ bool write_cartridge_image(const std::string& path, const uint8_t* data,
     }
     w.written_seq = seq;
     std::fprintf(stderr, "[save] wrote %zu bytes to %s\n", size, path.c_str());
+    nds_title_save_observe(data, size);
     return true;
 }
 

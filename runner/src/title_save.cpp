@@ -70,3 +70,16 @@ void nds_title_request_reset() {
 bool nds_title_take_reset_request() {
     return g_reset_requested.exchange(false);
 }
+
+namespace {
+std::atomic<NdsTitleSaveObserver> g_save_observer{nullptr};
+}  // namespace
+
+void nds_title_set_save_observer(NdsTitleSaveObserver observer) {
+    g_save_observer.store(observer);
+}
+
+void nds_title_save_observe(const uint8_t* image, size_t size) {
+    if (const NdsTitleSaveObserver observer = g_save_observer.load())
+        observer(image, size);
+}

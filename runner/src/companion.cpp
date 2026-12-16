@@ -1,0 +1,430 @@
+// companion.cpp -- see companion.h.
+
+#include "companion.h"
+
+#include <rcomp/rcomp.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <mutex>
+
+#if defined(NDS_HAVE_SDL3)
+#include <SDL3/SDL.h>
+#elif defined(NDS_HAVE_SDL2)
+#include <SDL.h>
+#endif
+
+#include "gpu2d.h"
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+#include "melonds_compute/ComputeHost.h"
+#endif
+
+#if !defined(_WIN32)
+#include "update/http.h"
+#endif
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr const char* kSection = "Companion";
+constexpr const char* kAccountKey = "companion.account";
+// Unpairing takes a second press within this time.
+constexpr auto kConfirmTime = std::chrono::seconds(3);
+// The code shows at most this long, so a pairing left alone does not keep
+// covering the game.
+constexpr auto kQrTime = std::chrono::minutes(5);
+// The pairing link is short (the server's URL and a code): version 10 is
+// plenty.
+constexpr int kQrMax = 57;
+// The phone browses on the same device: there is nothing to scan.
+#if defined(__ANDROID__)
+constexpr bool kOpenHere = true;
+#else
+constexpr bool kOpenHere = false;
+#endif
+
+struct State {
+    std::mutex mutex;
+    bool started = false;
+    rcomp_pair_info pair{};
+    bool paired = false;
+    std::array<char, 96> label{};
+    Clock::time_point confirm_until{};
+    Clock::time_point qr_since{};
+    bool qr_hidden = true;
+    bool opened = false;  // the link went to the browser
+    std::string qr_text;
+    std::vector<uint8_t> qr;
+    int qr_size = 0;
+};
+
+State& state() {
+    static State s;
+    return s;
+}
+
+bool is(const NdsMenuItem* item, const char* key) {
+    return item && item->key && std::strcmp(item->key, key) == 0;
+}
+
+std::string fit(const std::string& text, size_t width) {
+    if (text.size() <= width) return text;
+    return text.substr(0, width - 1) + "~";
+}
+
+const char* platform() {
+#if defined(__ANDROID__)
+    return "android-arm64";
+#elif defined(_WIN32)
+    return "win-amd64";
+#elif defined(__APPLE__)
+#if defined(__aarch64__)
+    return "macos-arm64";
+#else
+    return "macos-amd64";
+#endif
+#elif defined(__aarch64__)
+    return "linux-arm64";
+#else
+    return "linux-amd64";
+#endif
+}
+
+void log_line(void*, int level, const char* message) {
+    if (level < RCOMP_LOG_INFO) return;
+    std::fprintf(stderr, "[companion] %s\n", message);
+}
+
+void open_url(const std::string& url) {
+#if defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
+    if (SDL_OpenURL(url.c_str())) return;
+#endif
+    std::fprintf(stderr, "[companion] could not open a browser; visit %s\n",
+                 url.c_str());
+}
+
+#if !defined(_WIN32)
+// Where rcomp has no transport of its own (Android: no libcurl), the
+// updater's HTTPS client carries the requests.
+int post_json(void*, const char* url, const char* body, size_t len,
+              char** out_body, size_t* out_len) {
+    const nds::net::HttpResponse r =
+        nds::net::HttpPostJson(url, std::string_view(body, len));
+    *out_body = nullptr;
+    *out_len = 0;
+    if (!r.error.empty()) return 0;
+    char* copy = static_cast<char*>(std::malloc(r.body.size() + 1));
+    if (copy) {
+        std::memcpy(copy, r.body.data(), r.body.size());
+        copy[r.body.size()] = 0;
+        *out_body = copy;
+        *out_len = r.body.size();
+    }
+    return static_cast<int>(r.status);
+}
+
+void free_body(void*, char* body) { std::free(body); }
+
+const rcomp_transport kHttpTransport = {post_json, free_body, nullptr};
+#endif
+
+std::atomic<NdsCompanionTick> g_tick{nullptr};
+
+bool confirming(const State& s) {
+    return s.paired && Clock::now() < s.confirm_until;
+}
+
+void refresh(State& s) {
+    rcomp_pair_get(&s.pair);
+    s.paired = s.pair.state == RCOMP_PAIR_PAIRED;
+    const bool waiting = s.pair.state == RCOMP_PAIR_PENDING;
+    if (waiting && s.pair.url[0] && s.qr_text != s.pair.url) {
+        s.qr_text = s.pair.url;
+        s.qr.assign(size_t(kQrMax) * kQrMax, 0);
+        if (rcomp_qr_encode(s.pair.url, s.qr.data(), kQrMax, &s.qr_size) !=
+            RCOMP_OK)
+            s.qr_size = 0;
+        if (kOpenHere && !s.opened) {
+            s.opened = true;
+            open_url(s.pair.url);
+        }
+    }
+    if (!waiting) s.qr_hidden = true;
+    std::string label;
+    if (confirming(s))
+        label = "Press again to unpair";
+    else if (s.paired)
+        label = "Unpair (" + fit(s.pair.user_name, 18) + ")";
+    else if (waiting && !s.pair.url[0])
+        label = "Pairing: asking the server";
+    else if (waiting)
+        label = kOpenHere ? "Pairing: see the browser"
+                          : "Scan the code, or press to pair here";
+    else if (s.pair.state == RCOMP_PAIR_EXPIRED ||
+             s.pair.state == RCOMP_PAIR_ERROR)
+        label = "Pairing failed: press to try again";
+    else
+        label = "Pair with the companion app";
+    std::snprintf(s.label.data(), s.label.size(), "%s", label.c_str());
+}
+
+// ---- Screenshots ----------------------------------------------------------
+
+// A shot waiting for its pixels: the HD presenter's split capture, or after
+// kShotWait frames without one (1x, the GL host), both native screens.
+struct PendingShot {
+    bool active = false;
+    int kind = 0, frames = 0;
+    std::string trigger, caption, variant;
+};
+constexpr int kShotWait = 30;
+
+void submit_native(const PendingShot& p) {
+    // Both screens, top over bottom, as the DS shows them.
+    static std::vector<uint8_t> rgba(256u * 384u * 4u);
+    for (int screen = 0; screen < 2; ++screen) {
+        const uint32_t* fb = nds_gpu2d_framebuffer(screen);
+        if (!fb) return;
+        uint8_t* out = rgba.data() + size_t(screen) * 256u * 192u * 4u;
+        for (size_t i = 0; i < 256u * 192u; ++i) {
+            out[4 * i] = static_cast<uint8_t>(fb[i] >> 16);
+            out[4 * i + 1] = static_cast<uint8_t>(fb[i] >> 8);
+            out[4 * i + 2] = static_cast<uint8_t>(fb[i]);
+            out[4 * i + 3] = 255;
+        }
+    }
+    const int rc = rcomp_submit_screenshot_rgba_ex(
+        rgba.data(), 256, 384, 256 * 4, p.kind, p.trigger.c_str(),
+        p.caption.c_str(), p.variant.empty() ? nullptr : p.variant.c_str());
+    std::fprintf(stderr, "[companion] screenshot %s, native (%d)\n",
+                 p.trigger.c_str(), rc);
+}
+
+// Frontend thread, once per host frame.
+void serve_shots() {
+    static PendingShot pending;
+    if (!pending.active) {
+        int kind = 0;
+        char trigger[128], caption[256], variant[32];
+        if (rcomp_poll_capture_request_ex(&kind, trigger, sizeof trigger,
+                                          caption, sizeof caption, variant,
+                                          sizeof variant) != 1)
+            return;
+        pending = {true, kind, 0, trigger, caption, variant};
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        nds_compute_host_request_capture();
+#endif
+        return;
+    }
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    std::vector<uint8_t> game, ui;
+    unsigned w = 0, h = 0;
+    if (nds_compute_host_take_capture(game, ui, w, h) && w && h) {
+        // A frame without a UI of its own (no HD 3D to split, nothing in
+        // front of it) goes as one picture: no layer to show or hide.
+        bool has_ui = false;
+        for (size_t i = 3; i < ui.size() && !has_ui; i += 4) has_ui = ui[i] != 0;
+        if (!has_ui) {
+            const int rc = rcomp_submit_screenshot_rgba_ex(
+                game.data(), int(w), int(h), int(w) * 4, pending.kind,
+                pending.trigger.c_str(), pending.caption.c_str(),
+                pending.variant.empty() ? nullptr : pending.variant.c_str());
+            std::fprintf(stderr, "[companion] screenshot %s, %ux%u, no UI (%d)\n",
+                         pending.trigger.c_str(), w, h, rc);
+            pending.active = false;
+            return;
+        }
+        const int rc = rcomp_submit_screenshot_layers(
+            game.data(), int(w) * 4, ui.data(), int(w) * 4, int(w), int(h),
+            pending.kind, pending.trigger.c_str(), pending.caption.c_str(),
+            pending.variant.empty() ? nullptr : pending.variant.c_str());
+        std::fprintf(stderr, "[companion] screenshot %s, %ux%u with UI (%d)\n",
+                     pending.trigger.c_str(), w, h, rc);
+        pending.active = false;
+        return;
+    }
+#endif
+    if (++pending.frames < kShotWait) return;
+    submit_native(pending);
+    pending.active = false;
+}
+
+}  // namespace
+
+void nds_companion_start(const NdsCompanionConfig& config) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.started) return;
+    if (config.server_url.empty() || config.game_id.empty()) {
+        std::fprintf(stderr, "[companion] off: no [companion] server_url and "
+                             "game_id\n");
+        return;
+    }
+    const std::filesystem::path dir =
+        std::filesystem::path(config.data_dir) / "companion";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string data_dir = dir.string();
+    rcomp_config c{};
+    c.struct_size = sizeof c;
+    c.server_url = config.server_url.c_str();
+    c.game_id = config.game_id.c_str();
+    c.game_version = config.game_version.empty() ? "dev"
+                                                 : config.game_version.c_str();
+    c.platform = platform();
+    c.data_dir = data_dir.c_str();
+    c.log = log_line;
+#if !defined(_WIN32)
+    if (!rcomp_builtin_transport()) c.transport = &kHttpTransport;
+#endif
+    const int rc = rcomp_init(&c);
+    if (rc != RCOMP_OK) {
+        std::fprintf(stderr, "[companion] could not start (%d)\n", rc);
+        return;
+    }
+    s.started = true;
+    refresh(s);
+    std::fprintf(stderr, "[companion] %s, game %s, %s\n",
+                 config.server_url.c_str(), config.game_id.c_str(),
+                 s.paired ? "paired" : "not paired");
+}
+
+void nds_companion_stop() {
+    State& s = state();
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.started) return;
+        s.started = false;
+    }
+    rcomp_shutdown();
+}
+
+bool nds_companion_available() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.started;
+}
+
+void nds_companion_menu_append_items(std::vector<NdsMenuItem>* items) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.started) return;
+    refresh(s);
+    NdsMenuItem account{};
+    account.key = kAccountKey;
+    account.section = kSection;
+    account.label = s.label.data();
+    account.description =
+        "Your progress and where you are, on your phone. Nothing is sent "
+        "before pairing.";
+    account.type = NdsMenuItemType::Action;
+    items->push_back(account);
+}
+
+bool nds_companion_menu_owns(const NdsMenuItem* item) {
+    return item && item->key && std::strncmp(item->key, "companion.", 10) == 0;
+}
+
+int nds_companion_menu_run_action(const NdsMenuItem* item) {
+    if (!is(item, kAccountKey)) return 0;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.started) return 0;
+    refresh(s);
+    if (s.paired) {
+        if (!confirming(s)) {
+            s.confirm_until = Clock::now() + kConfirmTime;
+        } else {
+            s.confirm_until = {};
+            rcomp_unpair();
+            std::fprintf(stderr, "[companion] unpaired\n");
+        }
+    } else if (s.pair.state == RCOMP_PAIR_PENDING) {
+        // The code is on screen: a second press pairs from this device's
+        // own browser instead, and takes the code away.
+        if (s.pair.url[0]) {
+            s.qr_hidden = true;
+            s.opened = true;
+            open_url(s.pair.url);
+        }
+    } else {
+        s.opened = false;
+        s.qr_hidden = kOpenHere;
+        s.qr_since = Clock::now();
+        const int rc = rcomp_pair_begin();
+        std::fprintf(stderr, "[companion] pairing (%d)\n", rc);
+    }
+    refresh(s);
+    return 0;
+}
+
+int nds_companion_menu_is_enabled(const NdsMenuItem* item) {
+    return is(item, kAccountKey) && nds_companion_available() ? 1 : 0;
+}
+
+void nds_companion_menu_tick() {
+    State& s = state();
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.started) return;
+        refresh(s);
+    }
+    if (const NdsCompanionTick tick = g_tick.load()) tick();
+    serve_shots();
+}
+
+void nds_companion_screenshot(int kind, const char* trigger,
+                              const char* caption) {
+    const int rc = rcomp_request_screenshot(kind, trigger, caption);
+    if (rc != RCOMP_OK)
+        std::fprintf(stderr, "[companion] screenshot refused (%d)\n", rc);
+}
+
+void nds_companion_set_tick(NdsCompanionTick tick) { g_tick.store(tick); }
+
+bool nds_companion_qr_drawing() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.started && !s.qr_hidden && s.qr_size > 0 &&
+           s.pair.state == RCOMP_PAIR_PENDING &&
+           Clock::now() - s.qr_since < kQrTime;
+}
+
+void nds_companion_qr_rects(int width, int height,
+                            std::vector<NdsCompanionRect>* out) {
+    if (!nds_companion_qr_drawing()) return;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const int n = s.qr_size;
+    const int quiet = 3;  // modules of white around the code
+    const int span = n + 2 * quiet;
+    int m = (height - 16) / span;
+    if (m > 4) m = 4;
+    if (m < 1) m = 1;
+    const int size = span * m;
+    const int x0 = width - size - 8 > 0 ? width - size - 8 : 0;
+    const int y0 = (height - size) / 2 > 0 ? (height - size) / 2 : 0;
+    out->push_back({x0 - 1, y0 - 1, size + 2, size + 2, 0xFF000000u});
+    out->push_back({x0, y0, size, size, 0xFFFFFFFFu});
+    const int ox = x0 + quiet * m, oy = y0 + quiet * m;
+    for (int y = 0; y < n; ++y) {
+        int x = 0;
+        while (x < n) {
+            if (!s.qr[size_t(y) * n + x]) {
+                ++x;
+                continue;
+            }
+            int end = x;
+            while (end < n && s.qr[size_t(y) * n + end]) ++end;
+            out->push_back({ox + x * m, oy + y * m, (end - x) * m, m,
+                            0xFF000000u});
+            x = end;
+        }
+    }
+}

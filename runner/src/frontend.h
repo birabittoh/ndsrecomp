@@ -421,6 +421,12 @@ struct NdsFrontendOptions {
     std::string discord_application_id;
     std::string discord_large_image;
     bool discord_activity = true;
+    // [companion]: the companion app (companion.h), in builds with
+    // NDS_COMPANION. server_url and game_id (game.toml) name the server and
+    // the title there; either empty = off. enabled is the player's switch.
+    std::string companion_server_url;
+    std::string companion_game_id;
+    bool companion_enabled = true;
     // [system] check_for_updates (--no-update-check): false keeps the
     // self-updater (title_update.h) from contacting the release host.
     bool check_for_updates = true;

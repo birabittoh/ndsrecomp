@@ -33,6 +33,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -120,6 +121,7 @@ struct ComposeConstants {
     uint32_t backdrop;
     uint32_t backdrop_meta;
     uint32_t output_view_width;
+    uint32_t capture;  // 0 the frame, 1 the game only, 2 the UI only
 };
 
 // The HD surfaces (NdsGpu2dHdFrame), both in one RGBA32UI texture: top
@@ -355,8 +357,9 @@ RenderDescriptorSetDesc compose_set_desc() {
     static const RenderDescriptorRange ranges[] = {
         RenderDescriptorRange(RenderDescriptorRangeType::TEXTURE, 0, 1),
         RenderDescriptorRange(RenderDescriptorRangeType::TEXTURE, 1, 1),
+        RenderDescriptorRange(RenderDescriptorRangeType::TEXTURE, 2, 1),
     };
-    return RenderDescriptorSetDesc(ranges, 2);
+    return RenderDescriptorSetDesc(ranges, 3);
 }
 
 RenderDescriptorSetDesc image_set_desc() {
@@ -1033,13 +1036,18 @@ bool ensure_compose_target(FrameSlot& slot, uint32_t width, uint32_t height) {
 // The HD compose draw under whatever framebuffer, viewport and scissor are
 // set: the output pixel grid is the viewport, whatever its size.
 void record_compose(FrameSlot& slot, RenderTexture* raster, const NdsGpu2dHdFrame& hd,
-                    int width) {
+                    int width, uint32_t capture = 0,
+                    RenderDescriptorSet* own_set = nullptr,
+                    RenderTexture* world = nullptr) {
     RenderCommandList& commands = *slot.commands;
-    slot.compose_set->setTexture(0, raster, RenderTextureLayout::SHADER_READ);
-    slot.compose_set->setTexture(1, slot.hd_layers.get(), RenderTextureLayout::SHADER_READ);
+    // A draw with another raster in the same command list needs its own set.
+    RenderDescriptorSet* set = own_set ? own_set : slot.compose_set.get();
+    set->setTexture(0, raster, RenderTextureLayout::SHADER_READ);
+    set->setTexture(1, slot.hd_layers.get(), RenderTextureLayout::SHADER_READ);
+    set->setTexture(2, world ? world : raster, RenderTextureLayout::SHADER_READ);
     commands.setGraphicsPipelineLayout(g_backend.compose_layout.get());
     commands.setPipeline(g_backend.compose_pipeline.get());
-    commands.setGraphicsDescriptorSet(slot.compose_set.get(), 0);
+    commands.setGraphicsDescriptorSet(set, 0);
     ComposeConstants constants{};
     constants.output_width = uint32_t(width);
     constants.render_xpos = hd.render_xpos;
@@ -1054,6 +1062,7 @@ void record_compose(FrameSlot& slot, RenderTexture* raster, const NdsGpu2dHdFram
     constants.output_view_width = hd.view_width;
     constants.backdrop = hd.backdrop;
     constants.backdrop_meta = hd.backdrop_meta;
+    constants.capture = capture;
     commands.setGraphicsPushConstants(0, &constants, 0, sizeof(constants));
     commands.drawInstanced(3, 1, 0, 0);
 }
@@ -1076,6 +1085,266 @@ void record_compose_offscreen(FrameSlot& slot, RenderTexture* raster,
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(target, RenderTextureLayout::SHADER_READ));
     slot.compose.set->setTexture(0, target, RenderTextureLayout::SHADER_READ);
+}
+
+// What the game draws over its main screen besides the screen itself: the
+// second screen as an inset over it, a title's fixed-size UI layer and the
+// host's overlay. Drawn
+// into the window, and into a screenshot's UI (dx, dy: where the target's
+// origin is in the window).
+struct UiImages {
+    NdsSingleLayout layout;
+    NdsPresentRect rect, band;
+    int view_w, view_h, width;
+    bool inset, layer, overlay, bilinear;
+    // The second screen apart from the main one (beside, below): a screenshot
+    // keeps it in its game image, not its UI.
+    bool inset_apart;
+};
+
+bool rects_meet(const NdsPresentRect& a, const NdsPresentRect& b) {
+    return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+void record_ui_images(FrameSlot& slot, const UiImages& u, int dx, int dy,
+                      uint32_t fb_width, uint32_t fb_height, bool with_inset = true) {
+    const NdsSingleLayout& layout = u.layout;
+    const NdsPresentRect& rect = u.rect;
+    const NdsPresentRect& band = u.band;
+    const int view_w = u.view_w, view_h = u.view_h, width = u.width;
+    const bool inset = u.inset, layer = u.layer, bilinear = u.bilinear;
+    const auto shift = [dx, dy](NdsPresentRect r) {
+        r.x -= dx;
+        r.y -= dy;
+        return r;
+    };
+    if (with_inset && inset && layout.inset.w > 0 && layout.inset.h > 0) {
+        // Point sampling a shrunk inset drops whole rows of text.
+        const bool linear = bilinear || layout.inset.w < int(g_inset_width);
+        // Over the main screen its alpha is how solid each pixel is.
+        const bool over =
+            nds_inset_overlay_flag().load(std::memory_order_relaxed) > 0;
+        const NdsInsetPieces& pieces = nds_inset_pieces();
+        if (over && pieces.count > 0) {
+            // Each piece: the whole image placed so that the piece's part
+            // lands on its rect, cut to that rect.
+            for (int i = 0; i < pieces.count; ++i) {
+                NdsPresentRect clip{}, view{};
+                if (!nds_inset_piece_rects(rect, view_w, view_h,
+                                           int(g_inset_width), int(kHeight),
+                                           pieces.piece[i], &clip, &view))
+                    continue;
+                const NdsPresentRect clip_at = shift(clip);
+                record_blit(slot, kInset, shift(view),
+                            bilinear || view.w < int(g_inset_width),
+                            kBlitKeepAlpha, fb_width, fb_height, &clip_at);
+            }
+        } else {
+            record_blit(slot, kInset, shift(layout.inset), linear,
+                        over ? kBlitKeepAlpha : 0u, fb_width, fb_height);
+        }
+    }
+    // The fixed-size UI goes over the inset too, so it is never hidden by it.
+    if (layer) {
+        // Size and position each rounded to whole drawable pixels, so a
+        // layer drawn at an integer magnification stays pixel exact
+        // wherever it sits.
+        const auto pixels = [](int size, float fraction) {
+            return int(std::lround(double(size) * fraction));
+        };
+        // The layer's native 256 columns, centred in a wider image.
+        const int native_x = int(int64_t(band.w) * ((width - int(kNativeWidth)) / 2) / width);
+        const NdsPresentRect native{band.x + native_x, band.y,
+                                    std::max(int(int64_t(band.w) * kNativeWidth / width), 1),
+                                    band.h};
+        const NdsPresentRect layer_rect{
+            native.x + pixels(native.w, g_layer_rect[0]),
+            native.y + pixels(native.h, g_layer_rect[1]),
+            std::max(pixels(native.w, g_layer_rect[2]), 1),
+            std::max(pixels(native.h, g_layer_rect[3]), 1)};
+        // The main filter, on a premultiplied image. No box resolve.
+        record_blit(slot, kLayer, shift(layer_rect), bilinear,
+                    kBlitKeepAlpha | kBlitPremultiplied, fb_width, fb_height);
+    }
+    // The host's own overlay (stylus, notices, chat, buttons) over it all,
+    // grown by its margin rows out into the window's bars.
+    if (u.overlay) {
+        NdsPresentRect grown = band;
+        const int rows = int(g_overlay_height - g_overlay_margin_up -
+                             g_overlay_margin_down);
+        if (rows > 0 && (g_overlay_margin_up || g_overlay_margin_down)) {
+            const int up = int((int64_t(g_overlay_margin_up) * band.h +
+                                rows / 2) / rows);
+            const int down = int((int64_t(g_overlay_margin_down) * band.h +
+                                  rows / 2) / rows);
+            grown.y = band.y - up;
+            grown.h = band.h + up + down;
+        }
+        record_blit(slot, kOverlay, shift(grown), bilinear, kBlitKeepAlpha,
+                    fb_width, fb_height);
+    }
+}
+
+// A screenshot (nds_compute_host_request_capture): the main view as the
+// window shows it, at its size there, in two images. The game: the HD
+// composite without the 2D in front of the 3D (compose.hlsl's capture 1), or
+// the CPU composite whole. The UI, premultiplied while drawn: that 2D
+// (capture 2), then the inset, the fixed-size layer and the host's overlay,
+// as in the window. Copied to a
+// readback buffer the presenting thread reads once the frame's fence has
+// signalled.
+struct Capture {
+    std::mutex mutex;
+    bool requested = false;
+    bool ready = false;
+    std::vector<uint8_t> game, ui;  // RGBA8, top-down
+    unsigned width = 0, height = 0;
+    // GPU side, presenting thread only.
+    std::unique_ptr<RenderTexture> textures[2];
+    std::unique_ptr<RenderFramebuffer> framebuffers[2];
+    std::unique_ptr<RenderBuffer> readback;
+    std::unique_ptr<RenderDescriptorSet> sets[2];  // compose with the 3D apart
+    uint32_t target_w = 0, target_h = 0, row_pitch = 0;
+};
+Capture g_capture;
+
+bool capture_requested() {
+    std::lock_guard<std::mutex> lock(g_capture.mutex);
+    return g_capture.requested;
+}
+
+void capture_taken() {
+    std::lock_guard<std::mutex> lock(g_capture.mutex);
+    g_capture.requested = false;
+}
+
+bool ensure_capture_targets(uint32_t width, uint32_t height) {
+    Capture& c = g_capture;
+    for (auto& set : c.sets)
+        if (!set && !(set = g_backend.device->createDescriptorSet(compose_set_desc())))
+            return false;
+    if (c.readback && c.target_w == width && c.target_h == height) return true;
+    c.readback.reset();
+    for (int i = 0; i < 2; ++i) {
+        c.framebuffers[i].reset();
+        c.textures[i] = g_backend.device->createTexture(
+            RenderTextureDesc::ColorTarget(width, height, kSwapChainFormat));
+        if (!c.textures[i]) return false;
+        const RenderTexture* color = c.textures[i].get();
+        RenderFramebufferDesc desc;
+        desc.colorAttachments = &color;
+        desc.colorAttachmentsCount = 1;
+        c.framebuffers[i] = g_backend.device->createFramebuffer(desc);
+        if (!c.framebuffers[i]) return false;
+    }
+    c.row_pitch = (width * 4u + kRowAlignment - 1u) / kRowAlignment * kRowAlignment;
+    c.readback = g_backend.device->createBuffer(
+        RenderBufferDesc::ReadbackBuffer(uint64_t(c.row_pitch) * height * 2u));
+    if (!c.readback) return false;
+    c.target_w = width;
+    c.target_h = height;
+    return true;
+}
+
+// raster3d: the 3D drawn without, then with only, its pixel-space polygons
+// (nds_plume3d_capture_outputs), for the game and the UI.
+// area: what the shot covers, in the window: the main view, and the second
+// screen too when it is apart from it.
+void record_capture(FrameSlot& slot, RenderTexture* const raster3d[2],
+                    const NdsGpu2dHdFrame& hd, bool hd_active, const UiImages& ui,
+                    const NdsPresentRect& area) {
+    Capture& c = g_capture;
+    RenderCommandList& commands = *slot.commands;
+    const auto shift = [&area](NdsPresentRect r) {
+        r.x -= area.x;
+        r.y -= area.y;
+        return r;
+    };
+    const NdsPresentRect main = shift(ui.rect);
+    for (uint32_t i = 0; i < 2; ++i) {
+        RenderTexture* target = c.textures[i].get();
+        commands.barriers(RenderBarrierStage::GRAPHICS,
+                          RenderTextureBarrier(target, RenderTextureLayout::COLOR_WRITE));
+        commands.setFramebuffer(c.framebuffers[i].get());
+        commands.setViewports(RenderViewport(0.0f, 0.0f, float(c.target_w),
+                                             float(c.target_h)));
+        commands.setScissors(RenderRect(0, 0, int32_t(c.target_w), int32_t(c.target_h)));
+        commands.clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, i == 0 ? 1.0f : 0.0f));
+        if (hd_active) {
+            commands.setViewports(RenderViewport(float(main.x), float(main.y),
+                                                 float(main.w), float(main.h)));
+            commands.setScissors(RenderRect(main.x, main.y, main.x + main.w, main.y + main.h));
+            record_compose(slot, raster3d[i], hd, ui.width, i + 1u, c.sets[i].get(),
+                           raster3d[0]);
+            commands.setViewports(RenderViewport(0.0f, 0.0f, float(c.target_w),
+                                                 float(c.target_h)));
+            commands.setScissors(RenderRect(0, 0, int32_t(c.target_w), int32_t(c.target_h)));
+        } else if (i == 0) {
+            // The CPU composite, filtered as in the window.
+            const NdsPresentRect band = shift(ui.band);
+            const bool supersampled = ui.width > band.w || int(kHeight) > band.h;
+            const bool box_resolve =
+                (g_scaling == NdsScalingFilter::Integer && supersampled) ||
+                (g_scaling == NdsScalingFilter::Nearest && ui.width >= 2 * band.w &&
+                 int(kHeight) >= 2 * band.h);
+            record_blit(slot, kMain, band, ui.bilinear && !box_resolve,
+                        box_resolve ? kBlitBoxResolve : 0u, c.target_w, c.target_h);
+        }
+        if (i == 0 && ui.inset_apart) {
+            // The second screen, a screen of the game like the main one.
+            record_blit(slot, kInset, shift(ui.layout.inset),
+                        ui.bilinear || ui.layout.inset.w < int(g_inset_width), 0u,
+                        c.target_w, c.target_h);
+        }
+        if (i == 1)
+            record_ui_images(slot, ui, area.x, area.y, c.target_w, c.target_h,
+                             !ui.inset_apart);
+        commands.barriers(RenderBarrierStage::COPY,
+                          RenderTextureBarrier(target, RenderTextureLayout::COPY_SOURCE));
+        commands.copyTextureRegion(
+            RenderTextureCopyLocation::PlacedFootprint(
+                c.readback.get(), kSwapChainFormat, c.target_w, c.target_h, 1,
+                c.row_pitch / 4u, uint64_t(c.row_pitch) * c.target_h * i),
+            RenderTextureCopyLocation::Subresource(target));
+    }
+}
+
+// After the capture frame's fence: the pixels, as RGBA8.
+void finish_capture() {
+    Capture& c = g_capture;
+    const auto* bytes = static_cast<const uint8_t*>(c.readback->map());
+    if (!bytes) return;
+    std::vector<uint8_t> out[2];
+    const bool bgra = kSwapChainFormat == RenderFormat::B8G8R8A8_UNORM;
+    for (int i = 0; i < 2; ++i) {
+        out[i].resize(size_t(c.target_w) * c.target_h * 4u);
+        for (uint32_t y = 0; y < c.target_h; ++y) {
+            const uint8_t* row = bytes + uint64_t(c.row_pitch) * (c.target_h * i + y);
+            uint8_t* dst = out[i].data() + size_t(y) * c.target_w * 4u;
+            for (uint32_t x = 0; x < c.target_w; ++x) {
+                const uint8_t* p = row + 4u * x;
+                uint32_t r = bgra ? p[2] : p[0], g = p[1], b = bgra ? p[0] : p[2];
+                const uint32_t a = i == 0 ? 255u : p[3];
+                // The UI is premultiplied: back to straight alpha.
+                if (i == 1 && a != 0u && a != 255u) {
+                    r = std::min(255u, (r * 255u + a / 2u) / a);
+                    g = std::min(255u, (g * 255u + a / 2u) / a);
+                    b = std::min(255u, (b * 255u + a / 2u) / a);
+                }
+                dst[4 * x + 0] = uint8_t(r);
+                dst[4 * x + 1] = uint8_t(g);
+                dst[4 * x + 2] = uint8_t(b);
+                dst[4 * x + 3] = uint8_t(a);
+            }
+        }
+    }
+    c.readback->unmap();
+    std::lock_guard<std::mutex> lock(c.mutex);
+    c.game = std::move(out[0]);
+    c.ui = std::move(out[1]);
+    c.width = c.target_w;
+    c.height = c.target_h;
+    c.ready = true;
 }
 
 // The HD composite into the window's rect, its framebuffer set: composed
@@ -1228,6 +1497,30 @@ void nds_compute_host_set_raster_request(unsigned percent, unsigned fixed_scale)
 {
     g_raster_percent = percent;
     g_raster_fixed = std::max(fixed_scale, 1u);
+}
+
+void nds_compute_host_request_capture()
+{
+    {
+        std::lock_guard<std::mutex> lock(g_capture.mutex);
+        g_capture.requested = true;
+        g_capture.ready = false;
+    }
+    nds_plume3d_request_capture();
+}
+
+bool nds_compute_host_take_capture(std::vector<uint8_t>& game,
+                                   std::vector<uint8_t>& ui,
+                                   unsigned& width, unsigned& height)
+{
+    std::lock_guard<std::mutex> lock(g_capture.mutex);
+    if (!g_capture.ready) return false;
+    g_capture.ready = false;
+    game = std::move(g_capture.game);
+    ui = std::move(g_capture.ui);
+    width = g_capture.width;
+    height = g_capture.height;
+    return true;
 }
 
 bool nds_compute_host_read_presented(std::vector<uint32_t>& pixels,
@@ -1431,6 +1724,32 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     if (hd_active) record_hd_upload(slot);
     if (compose_offscreen)
         record_compose_offscreen(slot, raster, hd, width, raster_w, raster_h);
+    const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
+    const bool inset_apart = inset && layout.inset.w > 0 && layout.inset.h > 0 &&
+                             !rects_meet(layout.inset, rect);
+    const UiImages ui{layout, rect, band, view_w, view_h, width, inset, layer,
+                      overlay, bilinear, inset_apart};
+    // The shot covers the main view, and the second screen when it is apart.
+    NdsPresentRect area = rect;
+    if (inset_apart) {
+        const int x0 = std::min(rect.x, layout.inset.x), y0 = std::min(rect.y, layout.inset.y);
+        const int x1 = std::max(rect.x + rect.w, layout.inset.x + layout.inset.w);
+        const int y1 = std::max(rect.y + rect.h, layout.inset.y + layout.inset.h);
+        area = {x0, y0, x1 - x0, y1 - y0};
+    }
+    // A screenshot first, into its own targets.
+    // With HD, once the 3D renderer has drawn the world and the UI apart.
+    RenderTexture* raster3d[2] = {};
+    const bool capturing =
+        rect.w > 0 && rect.h > 0 && capture_requested() &&
+        (!hd_active || nds_plume3d_capture_outputs(&raster3d[0], &raster3d[1])) &&
+        ensure_capture_targets(uint32_t(area.w), uint32_t(area.h));
+    if (capturing) {
+        capture_taken();
+        // A shot without HD leaves the 3D renderer's split unused: drop it.
+        if (!hd_active) nds_plume3d_cancel_capture();
+        record_capture(slot, raster3d, hd, hd_active, ui, area);
+    }
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(backbuffer, RenderTextureLayout::COLOR_WRITE));
     commands.setFramebuffer(g_backend.framebuffers[image_index].get());
@@ -1438,7 +1757,6 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     commands.setScissors(RenderRect(0, 0, int32_t(fb_width), int32_t(fb_height)));
     commands.clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
-    const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
     if (hd_active) {
         record_hd_into_rect(slot, raster, hd, width, rect, compose_direct,
                             raster_w, raster_h, bilinear, fb_width, fb_height);
@@ -1457,68 +1775,7 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
         record_blit(slot, kMain, band, bilinear && !box_resolve,
                     box_resolve ? kBlitBoxResolve : 0u, fb_width, fb_height);
     }
-    if (inset && layout.inset.w > 0 && layout.inset.h > 0) {
-        // Point sampling a shrunk inset drops whole rows of text.
-        const bool linear = bilinear || layout.inset.w < int(g_inset_width);
-        // Over the main screen its alpha is how solid each pixel is.
-        const bool over =
-            nds_inset_overlay_flag().load(std::memory_order_relaxed) > 0;
-        const NdsInsetPieces& pieces = nds_inset_pieces();
-        if (over && pieces.count > 0) {
-            // Each piece: the whole image placed so that the piece's part
-            // lands on its rect, cut to that rect.
-            for (int i = 0; i < pieces.count; ++i) {
-                NdsPresentRect clip{}, view{};
-                if (nds_inset_piece_rects(rect, view_w, view_h,
-                                          int(g_inset_width), int(kHeight),
-                                          pieces.piece[i], &clip, &view))
-                    record_blit(slot, kInset, view,
-                                bilinear || view.w < int(g_inset_width),
-                                kBlitKeepAlpha, fb_width, fb_height, &clip);
-            }
-        } else {
-            record_blit(slot, kInset, layout.inset, linear,
-                        over ? kBlitKeepAlpha : 0u, fb_width, fb_height);
-        }
-    }
-    // The fixed-size UI goes over the inset too, so it is never hidden by it.
-    if (layer) {
-        // Size and position each rounded to whole drawable pixels, so a
-        // layer drawn at an integer magnification stays pixel exact
-        // wherever it sits.
-        const auto pixels = [](int size, float fraction) {
-            return int(std::lround(double(size) * fraction));
-        };
-        // The layer's native 256 columns, centred in a wider image.
-        const int native_x = int(int64_t(band.w) * ((width - int(kNativeWidth)) / 2) / width);
-        const NdsPresentRect native{band.x + native_x, band.y,
-                                    std::max(int(int64_t(band.w) * kNativeWidth / width), 1),
-                                    band.h};
-        const NdsPresentRect layer_rect{
-            native.x + pixels(native.w, g_layer_rect[0]),
-            native.y + pixels(native.h, g_layer_rect[1]),
-            std::max(pixels(native.w, g_layer_rect[2]), 1),
-            std::max(pixels(native.h, g_layer_rect[3]), 1)};
-        // The main filter, on a premultiplied image. No box resolve.
-        record_blit(slot, kLayer, layer_rect, bilinear,
-                    kBlitKeepAlpha | kBlitPremultiplied, fb_width, fb_height);
-    }
-    if (overlay) {
-        // Grown by its margin rows, out into the window's bars.
-        NdsPresentRect grown = band;
-        const int rows = int(g_overlay_height - g_overlay_margin_up -
-                             g_overlay_margin_down);
-        if (rows > 0 && (g_overlay_margin_up || g_overlay_margin_down)) {
-            const int up = int((int64_t(g_overlay_margin_up) * band.h +
-                                rows / 2) / rows);
-            const int down = int((int64_t(g_overlay_margin_down) * band.h +
-                                  rows / 2) / rows);
-            grown.y = band.y - up;
-            grown.h = band.h + up + down;
-        }
-        record_blit(slot, kOverlay, grown, bilinear, kBlitKeepAlpha, fb_width,
-                    fb_height);
-    }
+    record_ui_images(slot, ui, 0, 0, fb_width, fb_height);
     commands.barriers(RenderBarrierStage::NONE,
                       RenderTextureBarrier(backbuffer, RenderTextureLayout::PRESENT));
     commands.end();
@@ -1538,6 +1795,11 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
             std::fprintf(stderr, "[plume] present failed (0x%llx); the swap chain "
                                  "may be out of date\n",
                          static_cast<unsigned long long>(chain.getLastError()));
+    }
+    // A screenshot waits for its own frame, once.
+    if (capturing) {
+        wait_slot(slot);
+        finish_capture();
     }
     // Frames in flight: the next slot's last frame has had a whole frame of
     // CPU time to finish, and only it is waited on.

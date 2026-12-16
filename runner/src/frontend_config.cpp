@@ -1437,6 +1437,21 @@ static bool apply_frontend_config(toml::table& root,
         if (const auto value = (*discord)["activity"].value<bool>())
             options->discord_activity = *value;
     }
+    if (const toml::table* companion = root["companion"].as_table()) {
+        if (const auto value = (*companion)["server_url"].value<std::string>()) {
+            if (!value->empty() && value->rfind("https://", 0) != 0 &&
+                value->rfind("http://", 0) != 0) {
+                if (error)
+                    *error = "companion.server_url must be an http(s):// URL";
+                return false;
+            }
+            options->companion_server_url = *value;
+        }
+        if (const auto value = (*companion)["game_id"].value<std::string>())
+            options->companion_game_id = *value;
+        if (const auto value = (*companion)["enabled"].value<bool>())
+            options->companion_enabled = *value;
+    }
     if (const toml::table* online = root["online"].as_table()) {
         NdsOnlineOptions& o = options->local_wireless.online;
         if (const auto value = (*online)["enabled"].value<bool>())

@@ -46,3 +46,14 @@ void nds_title_save_finish();
 void nds_title_request_reset();
 // For the frontend: whether a reset was asked for since the last call.
 bool nds_title_take_reset_request();
+
+// A title can watch the cartridge save as the player has it: the observer is
+// handed the whole image once it is loaded at start and each time a save is
+// written to disk (after the game's burst of writes settles). It runs on the
+// thread that loads or writes the file, never the title thread, and must
+// only copy what it needs. Call from a static initializer; nullptr removes
+// it.
+using NdsTitleSaveObserver = void (*)(const uint8_t* image, size_t size);
+void nds_title_set_save_observer(NdsTitleSaveObserver observer);
+// For the runner.
+void nds_title_save_observe(const uint8_t* image, size_t size);

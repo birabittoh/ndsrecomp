@@ -314,6 +314,14 @@ PSOutput Opaque(VSOutput input, float depth, bool decoded) {
     output.attr = float4(float((input.attr.x >> 24) & 0x3Fu) / 63.0, outline ? 1.0 : 0.0,
                          float((input.attr.x >> 15) & 1u), 1.0);
     output.depth = depth;
+    // A hole (bit 0, a screenshot's UI pass): nothing shows, but the pixel
+    // still hides what is behind it and keeps its polygon ID for the edges
+    // of what is in front; no edge or fog of its own.
+    if ((input.attr.x & 1u) != 0u) {
+        output.color = float4(0.0, 0.0, 0.0, 0.0);
+        output.attr.g = 0.0;
+        output.attr.b = 0.0;
+    }
     return output;
 }
 

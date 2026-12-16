@@ -16,6 +16,16 @@
 // below; the raster covers the whole view. A view wider than the surfaces
 // (outputViewWidth, its 3D lines squeezed) has them in its middle columns
 // the same way.
+//
+// A screenshot splits the frame in two (capture): the game, with the 2D
+// layers in front of the 3D layer left out (1), and those layers alone over
+// transparency (2). On a DS screen with 3D, what is in front of it is the UI:
+// menus, text boxes, the HUD. The host hands tex3d over as the 3D drawn
+// without its pixel-space (orthographic) polygons for 1, and with only those
+// for 2: a game that draws its text boxes with the 3D engine draws them so.
+// For 2 texWorld is the first one, so a UI layer blended over the world (a
+// translucent sky band, a fade) comes out at its own weight, not solid. The
+// UI comes out premultiplied, as the host stacks more UI over it.
 
 struct VSOutput {
     float4 position : SV_POSITION;
@@ -26,6 +36,9 @@ struct VSOutput {
 // Both HD layer surfaces in one RGBA32UI texture: top in xy, below in zw
 // (Plume maps no RG32UI format on Vulkan).
 [[vk::binding(1, 0)]] Texture2D<uint4> texLayers : register(t1);
+// A screenshot's UI (capture 2): the 3D without its pixel-space polygons.
+// Otherwise tex3d again.
+[[vk::binding(2, 0)]] Texture2D<float4> texWorld : register(t2);
 
 [[vk::push_constant]]
 struct Constants {
@@ -42,6 +55,7 @@ struct Constants {
     uint backdrop;       // the backdrop as a surface texel, for the rows
     uint backdropMeta;   // above and below them
     uint outputViewWidth; // the view's columns; 0 or the surfaces' = theirs
+    uint capture;         // 0 the frame, 1 the game only, 2 the UI only
 } constants;
 
 uint3 Blend16(uint3 a, uint3 b, uint ca, uint cb) {
@@ -154,9 +168,18 @@ float4 PSMain(VSOutput input) : SV_TARGET {
     const uint2 topTexel = layers.xy;
     Layer top = UnpackLayer(topTexel);
     Layer below = UnpackLayer(layers.zw);
+    // Capture 2: whether the 3D here is the UI's (tex3d) or the world's.
+    bool ui3d = false;
     if (!off && (topTexel.y & 64u) == 0u) {
-        const float4 hi = tex3d.Load(int3(sx, dstHi.y, 0));
-        const uint a5 = uint(round(hi.a * 31.0));
+        float4 hi = tex3d.Load(int3(sx, dstHi.y, 0));
+        uint a5 = uint(round(hi.a * 31.0));
+        if (constants.capture == 2u) {
+            ui3d = a5 != 0u;
+            if (!ui3d) {
+                hi = texWorld.Load(int3(sx, dstHi.y, 0));
+                a5 = uint(round(hi.a * 31.0));
+            }
+        }
         if (a5 != 0u) {
             Layer l3;
             l3.color = uint3(round(hi.rgb * 63.0));
@@ -172,10 +195,62 @@ float4 PSMain(VSOutput input) : SV_TARGET {
             else if (Ahead(l3, below)) { below = l3; }
         }
     }
-    uint3 c = ComposeLayers(top, below);
+    float alpha = 1.0;
+    float scale = 1.0;   // the colour's weight against its coverage
+    uint3 c;
+    if (constants.capture == 0u) {
+        c = ComposeLayers(top, below);
+    } else {
+        // A 2D layer (not the 3D, alpha5 0) ahead of the 3D layer's place.
+        Layer place = (Layer)0;
+        place.priority = constants.priority3d;
+        place.order = constants.order3d;
+        const bool topUi = top.alpha5 == 0u ? Ahead(top, place) : ui3d;
+        const bool belowUi = below.alpha5 == 0u ? Ahead(below, place) : ui3d;
+        if (constants.capture == 1u) {
+            Layer back = UnpackLayer(uint2(constants.backdrop, constants.backdropMeta));
+            if (topUi && belowUi) { top = back; below = back; }
+            else if (topUi) { top = below; below = back; }
+            else if (belowUi) { below = back; }
+            c = ComposeLayers(top, below);
+        } else if (!topUi) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        } else if (belowUi) {
+            c = ComposeLayers(top, below);
+        } else if (top.alpha5 != 0u) {
+            // The 3D's pixel-space polygons (the game's text boxes and HUD)
+            // over the game, at their own coverage.
+            c = top.color;
+            alpha = float(top.alpha5) / 31.0;
+        } else {
+            // A 2D layer over the game, blended with it or not.
+            const uint target2 = below.target << 8;
+            const uint bldcnt = constants.bldcnt;
+            uint eva1 = 16u, evb1 = 0u;
+            if (top.alpha != 0u && (bldcnt & target2) != 0u) {
+                eva1 = top.alpha == 255u ? constants.eva : top.alpha;
+                evb1 = top.alpha == 255u ? constants.evb : 16u - eva1;
+            } else if (top.effects && (bldcnt & top.target) != 0u &&
+                       ((bldcnt >> 6) & 3u) == 1u && (bldcnt & target2) != 0u) {
+                eva1 = constants.eva;
+                evb1 = constants.evb;
+            }
+            if (evb1 == 0u) {
+                c = ComposeLayers(top, below);
+            } else {
+                // top * eva + game * evb, as premultiplied colour over the
+                // game: coverage 1 - evb, colour scaled to eva.
+                c = top.color;
+                alpha = 1.0 - min(float(evb1), 16.0) / 16.0;
+                scale = alpha > 0.0 ? min(float(min(eva1, 16u)) / 16.0 / alpha, 1.0) : 0.0;
+            }
+        }
+    }
     const uint bm = constants.masterBright >> 14;
     const uint bf = min(constants.masterBright & 31u, 16u);
     if (bm == 1u) c = Brighten(c, bf, 0u);
     else if (bm == 2u) c = Darken(c, bf, 15u);
-    return float4(float3(c) / 63.0, 1.0);
+    // The UI is drawn premultiplied (the host turns it back to straight).
+    alpha = min(alpha, 1.0);
+    return float4(float3(c) / 63.0 * alpha * scale, alpha);
 }

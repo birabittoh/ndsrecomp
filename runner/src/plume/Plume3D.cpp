@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -250,6 +251,11 @@ struct Slot {
 struct Targets {
     std::unique_ptr<RenderTexture> color, attr, depth_copy, depth, output;
     std::unique_ptr<RenderFramebuffer> main, final;
+    // A screenshot's two extra outputs (nds_plume3d_request_capture), made
+    // on first use: the scene without the pixel-space polygons, and those
+    // alone over a transparent clear.
+    std::unique_ptr<RenderTexture> capture[2];
+    std::unique_ptr<RenderFramebuffer> capture_final[2];
     uint32_t width = 0, height = 0;
 
     // The framebuffers hold views of the textures, so they go first
@@ -257,13 +263,26 @@ struct Targets {
     void release() {
         main.reset();
         final.reset();
+        capture_final[0].reset();
+        capture_final[1].reset();
         *this = Targets{};
     }
 };
 
+// Screenshots: 0 none, 1 asked for, 2 the capture outputs hold the last
+// frame drawn.
+std::atomic<int> g_capture_state{0};
+
+// Which polygons a pass draws.
+enum PassFilter { kAllPolygons, kWorldPolygons, kScreenPolygons };
+
 struct Renderer {
     bool ready = false;
     bool debug_textures = false;
+    // The UI pass of a screenshot: world polygons are drawn as holes (bit 0
+    // of the shaders' polygon attribute word), so pixel-space polygons
+    // behind the world, such as a backdrop, stay hidden as in the frame.
+    bool hole_world = false;
     // Bound where a draw has no decoded texture (debug textures).
     std::unique_ptr<RenderTexture> blank;
     bool blank_uploaded = false;
@@ -570,10 +589,32 @@ void setup_polygon(RendererPolygon* rp, const Polygon* polygon) {
     }
 }
 
+// Whether a polygon is part of the game's UI, for a screenshot's split:
+// pixel-space polygons (an orthographic projection: the clip matrix has no w
+// column), which is how a game draws its text boxes and HUD with the 3D
+// engine. Except a backdrop: an opaque one across the whole screen width,
+// 48 lines or more, which can only be behind the world (a battle's sky
+// gradient), or it would hide it.
+bool is_ui_polygon(const Polygon* poly) {
+    if (poly->PerspectiveProjection) return false;
+    if (poly->Translucent || poly->IsShadowMask || poly->NumVertices == 0) return true;
+    int32_t x0 = INT32_MAX, x1 = INT32_MIN, y0 = INT32_MAX, y1 = INT32_MIN;
+    for (uint32_t i = 0; i < poly->NumVertices; ++i) {
+        const int32_t x = poly->Vertices[i]->FinalPosition[0];
+        const int32_t y = poly->Vertices[i]->FinalPosition[1];
+        x0 = std::min(x0, x);
+        x1 = std::max(x1, x);
+        y0 = std::min(y0, y);
+        y1 = std::max(y1, y);
+    }
+    return !(x0 <= 0 && x1 >= 255 && y1 - y0 >= 48);
+}
+
 // The polygon attribute word the shaders get (VSInput words.z): blending,
 // depth-equal, fog, all six polygon ID bits and the texture page.
-uint32_t vertex_attr(const Polygon* poly) {
+uint32_t vertex_attr(const Polygon* poly, bool hole_world) {
     uint32_t attr = poly->Attr & (0x3F00C8F0u | melonDS::kTexPageAttrMask);
+    if (hole_world && !is_ui_polygon(poly)) attr |= 1u;
     if (poly->FacingView) attr |= 1u << 8;
     if (poly->WBuffer) attr |= 1u << 9;
     return attr;
@@ -621,7 +662,7 @@ void build_polygons(Renderer& r, Scale scale) {
         rp.indices_offset = iidx;
         rp.num_indices = 0;
         const uint32_t first = vidx;
-        const uint32_t vtxattr = vertex_attr(poly);
+        const uint32_t vtxattr = vertex_attr(poly, r.hole_world);
 
         if (poly->Type == 1) {
             // A line: its first two distinct vertices, as a quad one DS pixel
@@ -1219,7 +1260,7 @@ Texel decode_texel(const TexMemory& m, int32_t texparam, int32_t paladdr, int32_
 uint64_t texture_key(const Polygon* poly, uint32_t disp_cnt) {
     if (((poly->TexParam >> 26) & 0x7) == 0 || (disp_cnt & 1u) == 0) return 0;
     return uint64_t(poly->TexParam & 0x3FF0FFFFu) | (uint64_t(poly->TexPalette & 0x1FFFu) << 32) |
-           (uint64_t(melonDS::TexPageOfAttr(vertex_attr(poly))) << 48);
+           (uint64_t(melonDS::TexPageOfAttr(vertex_attr(poly, false))) << 48);
 }
 
 std::string texture_name(uint64_t key) {
@@ -1445,6 +1486,28 @@ bool nds_plume3d_drawn() {
     return g_renderer && g_renderer->valid && g_renderer->targets.output;
 }
 
+void nds_plume3d_request_capture() {
+    // A new request wants the next frame, whatever an older one left.
+    g_capture_state.store(1);
+}
+
+void nds_plume3d_cancel_capture() {
+    g_capture_state.store(0);
+}
+
+bool nds_plume3d_capture_outputs(RenderTexture** world, RenderTexture** screen) {
+    if (g_capture_state.load() != 2 || !g_renderer || !g_renderer->valid) return false;
+    *world = g_renderer->targets.capture[0].get();
+    *screen = g_renderer->targets.capture[1].get();
+    if (!*world || !*screen) {
+        // The raster was resized since (its targets made anew): draw again.
+        g_capture_state.store(1);
+        return false;
+    }
+    g_capture_state.store(0);
+    return true;
+}
+
 RenderTexture* nds_plume3d_output(uint32_t* width, uint32_t* height) {
     if (!g_renderer || !g_renderer->valid || !g_renderer->targets.output) return nullptr;
     if (width) *width = g_renderer->targets.width;
@@ -1452,38 +1515,12 @@ RenderTexture* nds_plume3d_output(uint32_t* width, uint32_t* height) {
     return g_renderer->targets.output.get();
 }
 
-void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygons, uint32_t count,
-                        uint64_t texture_generation) {
-    if (!g_renderer) return;
-    Renderer& r = *g_renderer;
+// One pass over the render list into `output` (through `final_fb`), in the
+// next slot. True when a pipeline failed.
+bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* polygons,
+               uint32_t count, uint64_t texture_generation, PassFilter filter,
+               RenderFramebuffer* final_fb, RenderTexture* output) {
     const melonDS::GPU3D& g3 = gpu.GPU3D;
-    // Clear-bitmap mode is not implemented by the polygon passes (melonDS GL
-    // falls back to software for it too); the CPU composite carries it.
-    if (g3.RenderDispCnt & (1u << 14)) { r.valid = false; return; }
-    if (r.want_width == 0 || r.want_height == 0) return;
-    const auto frame_start = Clock::now();
-    r.built_this_frame = 0;
-    r.edge_pixels = r.want_edge_pixels;
-    bool resized = false;
-    if (r.targets.width != r.want_width || r.targets.height != r.want_height) {
-        // The first raster is made at once; later sizes wait until the
-        // request settles, the presenter resampling the old one meanwhile.
-        if (r.pending_width != r.want_width || r.pending_height != r.want_height) {
-            r.pending_width = r.want_width;
-            r.pending_height = r.want_height;
-            r.pending_frames = 0;
-        }
-        resized = r.targets.width == 0 || ++r.pending_frames >= kResizeSettleFrames;
-    }
-    if (resized) {
-        if (!resize_targets(r, r.want_width, r.want_height)) {
-            std::fprintf(stderr, "[plume3d] %ux%u raster allocation failed\n",
-                         r.want_width, r.want_height);
-            r.want_width = r.want_height = 0;
-            return;
-        }
-    }
-
     Slot& slot = r.slots[r.slot];
     wait_slot(slot);
     const Targets& t = r.targets;
@@ -1495,13 +1532,20 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
     for (uint32_t i = 0; i < count && i < melonDS::kMaxPolygons; ++i) {
         const melonDS::Polygon* poly = polygons[i];
         if (poly->Degenerate) continue;
+        const bool ui = is_ui_polygon(poly);
+        if (filter == kWorldPolygons && ui) continue;
+        // The UI pass keeps the world's opaque polygons, as holes; its
+        // translucent ones would only tint what is behind them.
+        if (filter == kScreenPolygons && !ui && poly->Translucent) continue;
         setup_polygon(&r.polygons[r.num_polys], poly);
         if (r.num_opaque_polys < 0 && poly->Translucent) r.num_opaque_polys = r.num_polys;
         ++r.num_polys;
     }
     const Scale scale{float(t.width) / float(render_width) / 16.0f,
                       float(t.height) / 192.0f / 16.0f};
+    r.hole_world = filter == kScreenPolygons;
     build_polygons(r, scale);
+    r.hole_world = false;
     if (r.debug_textures) prepare_decoded(r, slot, gpu, texture_generation);
 
     if (void* p = slot.vertices->map()) {
@@ -1608,12 +1652,17 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
         const float cr = float(a1 & 0x1F) / 31.0f;
         const float cg = float((a1 >> 5) & 0x1F) / 31.0f;
         const float cb = float((a1 >> 10) & 0x1F) / 31.0f;
-        const float ca = float((a1 >> 16) & 0x1F) / 31.0f;
+        // The UI pass clears to nothing, so only its polygons show.
+        const float ca = filter == kScreenPolygons ? 0.0f
+                                                    : float((a1 >> 16) & 0x1F) / 31.0f;
         const float fog = float((a1 >> 15) & 1);
         const float polyid = float((a1 >> 24) & 0x3F) / 63.0f;
         const float depth = float(config.clear_depth) / 16777216.0f;
-        commands.clearColor(0, RenderColor(cr, cg, cb, ca));
-        commands.clearColor(1, RenderColor(polyid, 0.0f, fog, 1.0f));
+        commands.clearColor(0, filter == kScreenPolygons ? RenderColor(0.0f, 0.0f, 0.0f, 0.0f)
+                                                          : RenderColor(cr, cg, cb, ca));
+        // Nor any fog over that nothing.
+        commands.clearColor(1, RenderColor(polyid, 0.0f, filter == kScreenPolygons ? 0.0f : fog,
+                                           1.0f));
         commands.clearColor(2, RenderColor(depth, 0.0f, 0.0f, 0.0f));
         commands.clearDepthStencil(true, true, depth, 0xFF);
     }
@@ -1641,10 +1690,10 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
         RenderTextureBarrier(t.color.get(), RenderTextureLayout::SHADER_READ),
         RenderTextureBarrier(t.attr.get(), RenderTextureLayout::SHADER_READ),
         RenderTextureBarrier(t.depth_copy.get(), RenderTextureLayout::SHADER_READ),
-        RenderTextureBarrier(t.output.get(), RenderTextureLayout::COLOR_WRITE),
+        RenderTextureBarrier(output, RenderTextureLayout::COLOR_WRITE),
     };
     commands.barriers(RenderBarrierStage::GRAPHICS, to_final, uint32_t(std::size(to_final)));
-    commands.setFramebuffer(t.final.get());
+    commands.setFramebuffer(final_fb);
     commands.setViewports(RenderViewport(0.0f, 0.0f, float(t.width), float(t.height)));
     commands.setScissors(RenderRect(0, 0, int32_t(t.width), int32_t(t.height)));
     commands.setGraphicsPipelineLayout(r.final_layout.get());
@@ -1652,7 +1701,7 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
     commands.setPipeline(r.final_pipeline.get());
     commands.drawInstanced(3, 1, 0, 0);
     commands.barriers(RenderBarrierStage::GRAPHICS,
-                      RenderTextureBarrier(t.output.get(), RenderTextureLayout::SHADER_READ));
+                      RenderTextureBarrier(output, RenderTextureLayout::SHADER_READ));
     commands.end();
 
     const RenderCommandList* submit = slot.commands.get();
@@ -1660,6 +1709,87 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
                                                     slot.fence.get());
     slot.submitted = true;
     r.slot = (r.slot + 1u) % kSlots;
+    return failed;
+}
+
+// The capture outputs at the raster's size.
+bool ensure_capture_outputs(Renderer& r) {
+    Targets& t = r.targets;
+    for (int i = 0; i < 2; ++i) {
+        if (t.capture[i]) continue;
+        t.capture[i] = device().createTexture(
+            RenderTextureDesc::ColorTarget(t.width, t.height, kOutputFormat));
+        if (!t.capture[i]) return false;
+        const RenderTexture* colors[] = {t.capture[i].get()};
+        t.capture_final[i] = device().createFramebuffer(RenderFramebufferDesc(colors, 1));
+        if (!t.capture_final[i]) {
+            t.capture[i].reset();
+            return false;
+        }
+    }
+    return true;
+}
+
+void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygons, uint32_t count,
+                        uint64_t texture_generation) {
+    if (!g_renderer) return;
+    Renderer& r = *g_renderer;
+    const melonDS::GPU3D& g3 = gpu.GPU3D;
+    // Clear-bitmap mode is not implemented by the polygon passes (melonDS GL
+    // falls back to software for it too); the CPU composite carries it.
+    if (g3.RenderDispCnt & (1u << 14)) { r.valid = false; return; }
+    if (r.want_width == 0 || r.want_height == 0) return;
+    const auto frame_start = Clock::now();
+    r.built_this_frame = 0;
+    r.edge_pixels = r.want_edge_pixels;
+    bool resized = false;
+    if (r.targets.width != r.want_width || r.targets.height != r.want_height) {
+        // The first raster is made at once; later sizes wait until the
+        // request settles, the presenter resampling the old one meanwhile.
+        if (r.pending_width != r.want_width || r.pending_height != r.want_height) {
+            r.pending_width = r.want_width;
+            r.pending_height = r.want_height;
+            r.pending_frames = 0;
+        }
+        resized = r.targets.width == 0 || ++r.pending_frames >= kResizeSettleFrames;
+    }
+    if (resized) {
+        if (!resize_targets(r, r.want_width, r.want_height)) {
+            std::fprintf(stderr, "[plume3d] %ux%u raster allocation failed\n",
+                         r.want_width, r.want_height);
+            r.want_width = r.want_height = 0;
+            return;
+        }
+    }
+
+    bool failed = draw_pass(r, gpu, polygons, count, texture_generation, kAllPolygons,
+                            r.targets.final.get(), r.targets.output.get());
+    // A screenshot: the same frame twice more, the world and the UI apart.
+    if (g_capture_state.load() == 1 && ensure_capture_outputs(r)) {
+        // What went where, for checking the split against the shot.
+        int ui = 0, backdrops = 0;
+        for (uint32_t i = 0; i < count && i < melonDS::kMaxPolygons; ++i) {
+            const melonDS::Polygon* poly = polygons[i];
+            if (poly->Degenerate || poly->PerspectiveProjection) continue;
+            if (is_ui_polygon(poly)) { ++ui; continue; }
+            ++backdrops;
+            int32_t y0 = INT32_MAX, y1 = INT32_MIN;
+            for (uint32_t j = 0; j < poly->NumVertices; ++j) {
+                y0 = std::min(y0, poly->Vertices[j]->FinalPosition[1]);
+                y1 = std::max(y1, poly->Vertices[j]->FinalPosition[1]);
+            }
+            std::fprintf(stderr, "[plume3d] capture: backdrop lines %d-%d, z %d\n", int(y0),
+                         int(y1), int(poly->FinalZ[0]));
+        }
+        std::fprintf(stderr, "[plume3d] capture: %d pixel-space polygons as UI, %d as backdrop\n",
+                     ui, backdrops);
+        for (int i = 0; i < 2; ++i)
+            failed |= draw_pass(r, gpu, polygons, count, texture_generation,
+                                i == 0 ? kWorldPolygons : kScreenPolygons,
+                                r.targets.capture_final[i].get(),
+                                r.targets.capture[i].get());
+        g_capture_state.store(2);
+    }
     r.valid = !failed;
     size_t pipelines;
     {

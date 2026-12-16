@@ -35,3 +35,11 @@ std::unique_ptr<plume::RenderShader> nds_plume_create_shader(
 // 31, RGBA order) in SHADER_READ layout, or null when the last frame has no
 // raster the presenter may use (none drawn yet, aborted, clear bitmap).
 plume::RenderTexture* nds_plume3d_output(uint32_t* width, uint32_t* height);
+// Screenshots: the next frame drawn is also drawn without its pixel-space
+// (orthographic) polygons and with only those, over a transparent clear,
+// into two outputs at the raster's size. capture_outputs hands them over
+// once that frame is drawn (false until then).
+void nds_plume3d_request_capture();
+// Drops a request the presenter will not use (a shot without HD).
+void nds_plume3d_cancel_capture();
+bool nds_plume3d_capture_outputs(plume::RenderTexture** world, plume::RenderTexture** screen);

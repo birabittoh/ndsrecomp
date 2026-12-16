@@ -72,6 +72,10 @@
 #include "rom_folder.h"
 #include "release_recipe.h"
 #include "title_patches.h"
+#if NDS_COMPANION
+#include "companion.h"
+#include "title_update.h"
+#endif
 #if NDS_ONLINE
 #include "net/ice_link.h"
 #include "net/online_lobby.h"
@@ -2201,6 +2205,20 @@ int main(int argc, char** argv) {
                          "local wireless stays on the LAN\n");
 #endif
     }
+#if NDS_COMPANION
+    if (interactive && !rom.empty() && frontend_options.companion_enabled) {
+        NdsCompanionConfig config;
+        config.server_url = frontend_options.companion_server_url;
+        config.game_id = frontend_options.companion_game_id;
+        config.game_version = nds_title_update_status().current_version;
+        config.data_dir = (player_data_dir.empty()
+                               ? exe_dir_from_argv(argv[0])
+                               : std::filesystem::path(player_data_dir))
+                              .string();
+        nds_companion_start(config);
+        std::atexit(nds_companion_stop);
+    }
+#endif
     nds_arm9_native_prepare_initialize(rom_sha1);
 #if defined(NDS_MPH_SUBMIT_HLE)
     if (mph_submit::initialize(rom_sha1.c_str()))
