@@ -20,6 +20,8 @@
 #endif
 
 #include "gpu2d.h"
+#include "io.h"
+#include "title_save.h"
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 #include "melonds_compute/ComputeHost.h"
 #endif
@@ -34,6 +36,7 @@ using Clock = std::chrono::steady_clock;
 
 constexpr const char* kSection = "Companion";
 constexpr const char* kAccountKey = "companion.account";
+constexpr const char* kCloudKey = "companion.cloud";
 // Unpairing takes a second press within this time.
 constexpr auto kConfirmTime = std::chrono::seconds(3);
 // The code shows at most this long, so a pairing left alone does not keep
@@ -255,6 +258,109 @@ void serve_shots() {
     pending.active = false;
 }
 
+
+// ---- Cloud save --------------------------------------------------------------
+
+struct Cloud {
+    std::mutex mutex;
+    bool enabled = false;
+    std::vector<uint8_t> image;  // the save file as last loaded or written
+    uint64_t seq = 0, pushed = 0;
+    bool reported = false;       // the client was told what is here
+    std::array<char, 96> label{};
+    Clock::time_point confirm_until{};
+    bool install_req = false;
+    rcomp_save_status status{};
+};
+
+Cloud& cloud() {
+    static Cloud c;
+    return c;
+}
+
+std::atomic<NdsCompanionSaveGate> g_save_gate{nullptr};
+
+// When the save file was written, Unix seconds; 0 when unknown.
+int64_t save_file_time() {
+    const char* path = nds_io_cartridge_save_path();
+    std::error_code ec;
+    if (!path || !*path) return 0;
+    const auto t = std::filesystem::last_write_time(path, ec);
+    if (ec) return 0;
+    const auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+        t - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+    return std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
+}
+
+std::string fill(const char* pattern, const char* name) {
+    std::string text = pattern;
+    const size_t at = text.find("{}");
+    if (at != std::string::npos) text.replace(at, 2, fit(name && *name ? name : "another device", 18));
+    return text;
+}
+
+void cloud_label(Cloud& c) {
+    std::string label;
+    const rcomp_save_status& st = c.status;
+    switch (st.state) {
+    case RCOMP_SAVE_CHECKING: label = "Cloud save: checking"; break;
+    case RCOMP_SAVE_SYNCED: label = "Cloud save: up to date"; break;
+    case RCOMP_SAVE_UPLOADING: label = "Cloud save: waiting to upload"; break;
+    case RCOMP_SAVE_NEWER:
+        label = Clock::now() < c.confirm_until ? std::string("Press again: unsaved play is lost")
+                                               : fill("Load the newer save ({})", st.device_name);
+        break;
+    case RCOMP_SAVE_ELSEWHERE: label = fill("Cloud save: playing on {}", st.device_name); break;
+    case RCOMP_SAVE_LOCKED: label = "Cloud save: off, the game is open twice"; break;
+    case RCOMP_SAVE_UNAVAILABLE: label = "Cloud save: not on this server"; break;
+    default: label = "Cloud save: after pairing"; break;
+    }
+    std::snprintf(c.label.data(), c.label.size(), "%s", label.c_str());
+}
+
+// Writes the server's save as the cartridge save and resets the console, so
+// the game boots with it. Frontend thread, like an imported save.
+void cloud_install() {
+    size_t len = 0;
+    if (rcomp_save_take(nullptr, 0, &len) != RCOMP_ERR_LIMIT || !len) return;
+    std::vector<uint8_t> data(len);
+    if (rcomp_save_take(data.data(), data.size(), &len) != 1) return;
+    std::string error;
+    if (!nds_io_replace_cartridge_save(data.data(), static_cast<uint32_t>(len), &error)) {
+        std::fprintf(stderr, "[companion] cloud save not installed: %s\n", error.c_str());
+        return;
+    }
+    std::fprintf(stderr, "[companion] installed the cloud save (%zu bytes), resetting\n", len);
+    nds_title_request_reset();
+}
+
+// Once per host frame, frontend thread.
+void cloud_tick() {
+    Cloud& c = cloud();
+    bool install = false;
+    {
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (!c.enabled) return;
+        // The file is loaded before the first frame: none seen by then is none.
+        if (!c.reported) {
+            if (c.seq == 0 && rcomp_save_set_local(nullptr, 0, 0) == RCOMP_OK) c.reported = true;
+            else if (c.seq) c.pushed = 0;
+        }
+        if (c.seq && c.pushed != c.seq &&
+            rcomp_save_set_local(c.image.data(), c.image.size(), save_file_time()) == RCOMP_OK) {
+            c.pushed = c.seq;
+            c.reported = true;
+        }
+        rcomp_save_get_status(&c.status);
+        if (c.status.state == RCOMP_SAVE_NEWER) {
+            const NdsCompanionSaveGate gate = g_save_gate.load();
+            install = c.install_req || (gate && gate());
+        }
+        c.install_req = false;
+        cloud_label(c);
+    }
+    if (install) cloud_install();
+}
 }  // namespace
 
 void nds_companion_start(const NdsCompanionConfig& config) {
@@ -289,6 +395,12 @@ void nds_companion_start(const NdsCompanionConfig& config) {
         return;
     }
     s.started = true;
+    {
+        Cloud& c = cloud();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        c.enabled = config.cloud_save;
+        cloud_label(c);
+    }
     refresh(s);
     std::fprintf(stderr, "[companion] %s, game %s, %s\n",
                  config.server_url.c_str(), config.game_id.c_str(),
@@ -301,6 +413,14 @@ void nds_companion_stop() {
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!s.started) return;
         s.started = false;
+    }
+    {
+        // A save not handed over yet goes up in the client's final flush.
+        Cloud& c = cloud();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (c.enabled && c.reported && c.seq && c.pushed != c.seq &&
+            rcomp_save_set_local(c.image.data(), c.image.size(), save_file_time()) == RCOMP_OK)
+            c.pushed = c.seq;
     }
     rcomp_shutdown();
 }
@@ -325,6 +445,18 @@ void nds_companion_menu_append_items(std::vector<NdsMenuItem>* items) {
         "before pairing.";
     account.type = NdsMenuItemType::Action;
     items->push_back(account);
+    Cloud& c = cloud();
+    std::lock_guard<std::mutex> cloud_lock(c.mutex);
+    if (!c.enabled) return;
+    NdsMenuItem save{};
+    save.key = kCloudKey;
+    save.section = kSection;
+    save.label = c.label.data();
+    save.description =
+        "Your save on the companion server: the game starts from the latest "
+        "one, whichever device made it.";
+    save.type = NdsMenuItemType::Action;
+    items->push_back(save);
 }
 
 bool nds_companion_menu_owns(const NdsMenuItem* item) {
@@ -332,6 +464,20 @@ bool nds_companion_menu_owns(const NdsMenuItem* item) {
 }
 
 int nds_companion_menu_run_action(const NdsMenuItem* item) {
+    if (is(item, kCloudKey)) {
+        Cloud& c = cloud();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (c.status.state != RCOMP_SAVE_NEWER) return 0;
+        // Installing resets the game: a second press, as unpairing.
+        if (Clock::now() < c.confirm_until) {
+            c.confirm_until = {};
+            c.install_req = true;
+        } else {
+            c.confirm_until = Clock::now() + kConfirmTime;
+        }
+        cloud_label(c);
+        return 0;
+    }
     if (!is(item, kAccountKey)) return 0;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -365,6 +511,11 @@ int nds_companion_menu_run_action(const NdsMenuItem* item) {
 }
 
 int nds_companion_menu_is_enabled(const NdsMenuItem* item) {
+    if (is(item, kCloudKey)) {
+        Cloud& c = cloud();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        return c.enabled && c.status.state == RCOMP_SAVE_NEWER ? 1 : 0;
+    }
     return is(item, kAccountKey) && nds_companion_available() ? 1 : 0;
 }
 
@@ -376,7 +527,28 @@ void nds_companion_menu_tick() {
         refresh(s);
     }
     if (const NdsCompanionTick tick = g_tick.load()) tick();
+    cloud_tick();
     serve_shots();
+}
+
+// Handed to the client at once once it knows what is here: a save written
+// as the game closes (the close prompt's quick save) has no frame after it.
+void nds_companion_save_observe(const uint8_t* image, size_t size) {
+    Cloud& c = cloud();
+    std::lock_guard<std::mutex> lock(c.mutex);
+    c.image.assign(image, image + size);
+    ++c.seq;
+    if (c.enabled && c.reported &&
+        rcomp_save_set_local(c.image.data(), c.image.size(), save_file_time()) == RCOMP_OK)
+        c.pushed = c.seq;
+}
+
+void nds_companion_set_save_gate(NdsCompanionSaveGate gate) { g_save_gate.store(gate); }
+
+void nds_companion_save_in_play() {
+    if (!nds_companion_available()) return;
+    const int rc = rcomp_save_claim();
+    std::fprintf(stderr, "[companion] save in play (%d)\n", rc);
 }
 
 void nds_companion_screenshot(int kind, const char* trigger,

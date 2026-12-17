@@ -2211,6 +2211,8 @@ int main(int argc, char** argv) {
         config.server_url = frontend_options.companion_server_url;
         config.game_id = frontend_options.companion_game_id;
         config.game_version = nds_title_update_status().current_version;
+        // An --instance N > 0 plays a save of its own (player_launch.h).
+        config.cloud_save = frontend_options.instance_index == 0;
         config.data_dir = (player_data_dir.empty()
                                ? exe_dir_from_argv(argv[0])
                                : std::filesystem::path(player_data_dir))

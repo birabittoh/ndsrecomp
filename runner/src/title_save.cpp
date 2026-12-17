@@ -1,5 +1,9 @@
 #include "title_save.h"
 
+#if NDS_COMPANION
+#include "companion.h"
+#endif
+
 #include <atomic>
 #include <cstdio>
 #include <mutex>
@@ -80,6 +84,9 @@ void nds_title_set_save_observer(NdsTitleSaveObserver observer) {
 }
 
 void nds_title_save_observe(const uint8_t* image, size_t size) {
+#if NDS_COMPANION
+    nds_companion_save_observe(image, size);
+#endif
     if (const NdsTitleSaveObserver observer = g_save_observer.load())
         observer(image, size);
 }

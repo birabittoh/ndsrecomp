@@ -26,6 +26,9 @@ struct NdsCompanionConfig {
     std::string game_id;      // the server's id for the title
     std::string game_version;
     std::string data_dir;     // where companion/ goes
+    // Keep the cartridge save on the server (the pack's cloud_save): off for
+    // an --instance N > 0, which plays a save of its own.
+    bool cloud_save = true;
 };
 
 // Main thread. Logs and does nothing without a server URL or a game id.
@@ -59,6 +62,19 @@ void nds_companion_screenshot(int kind, const char* trigger,
 // Call from a static initializer; nullptr removes it.
 using NdsCompanionTick = void (*)();
 void nds_companion_set_tick(NdsCompanionTick tick);
+
+// Cloud save (rcomp_save_*): the runner reports the cartridge save file to
+// the client when it is loaded and each time it is written
+// (nds_title_save_observe calls nds_companion_save_observe), and installs a
+// newer save from the server (writing the file and resetting the console, as
+// an imported save) when the title's gate says nothing would be lost, or when
+// the player picks the "companion.cloud" row. Without a gate only the row
+// installs one. The title says when the game loads the save into play, which
+// makes this device the one playing it.
+void nds_companion_save_observe(const uint8_t* image, size_t size);
+using NdsCompanionSaveGate = bool (*)();
+void nds_companion_set_save_gate(NdsCompanionSaveGate gate);  // static init
+void nds_companion_save_in_play();  // any thread
 
 // The QR code over one screen, in its DS pixels: filled rectangles like the
 // close prompt's. Empty while no pairing waits.
