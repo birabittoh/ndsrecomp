@@ -2056,3 +2056,18 @@ bool nds_gpu3d_texture_page_capture(uint32_t page, uint32_t tex_lo, uint32_t tex
     nds_vram_copy_texpal(palette);
     return g3.SetTexPage(page, tex_lo, tex_size, pal_lo, pal_size, texture, palette);
 }
+
+bool nds_gpu3d_texture_page_set(uint32_t page, uint32_t tex_lo, const uint8_t* tex,
+                                uint32_t tex_size, uint32_t pal_lo, const uint8_t* pal,
+                                uint32_t pal_size) {
+    static uint8_t texture[512 * 1024];
+    static uint8_t palette[128 * 1024];
+    if (tex_lo > sizeof texture || tex_size > sizeof texture - tex_lo ||
+        pal_lo > sizeof palette || pal_size > sizeof palette - pal_lo)
+        return false;
+    if (tex_size) std::memcpy(texture + tex_lo, tex, tex_size);
+    if (pal_size) std::memcpy(palette + pal_lo, pal, pal_size);
+    if (!tex_size && !pal_size) return nds_gpu3d_texture_page_capture(page, 0, 0, 0, 0);
+    return g_nds.GPU.GPU3D.SetTexPage(page, tex_lo, tex_size, pal_lo, pal_size, texture,
+                                      palette);
+}

@@ -144,6 +144,12 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width);
 // of live texture VRAM. Sizes 0 clear the page. False when they do not fit.
 bool nds_gpu3d_texture_page_capture(uint32_t page, uint32_t tex_lo, uint32_t tex_size,
                                     uint32_t pal_lo, uint32_t pal_size);
+// Texture page `page` := `tex_size` bytes at `tex` for the texture range
+// starting at tex_lo and `pal_size` bytes at `pal` for the palette range
+// starting at pal_lo, instead of what live VRAM holds there.
+bool nds_gpu3d_texture_page_set(uint32_t page, uint32_t tex_lo, const uint8_t* tex,
+                                uint32_t tex_size, uint32_t pal_lo, const uint8_t* pal,
+                                uint32_t pal_size);
 // Build-selected MPH geometry stream: one page-bounded scheduler slice of
 // contiguous Main RAM. Returns consumed words, stopping on real FIFO stall.
 uint32_t nds_gpu3d_command_batch(uint32_t source, uint32_t words,
