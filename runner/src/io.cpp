@@ -2323,6 +2323,8 @@ bool nds_io_cartridge_save_patch(uint32_t offset, const uint8_t* data,
     return true;
 }
 
+void nds_io_cartridge_save_commit() { queue_cartridge_save(); }
+
 bool nds_io_cartridge_save_snapshot(const uint8_t** data, uint32_t* size,
                                     bool* dirty) {
     if (!data || !size || !dirty || g_cart_backup.sram.empty())

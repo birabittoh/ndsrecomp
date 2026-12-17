@@ -402,6 +402,9 @@ bool     nds_io_cartridge_save_snapshot(const uint8_t** data, uint32_t* size,
 // of range. Emulation thread only.
 bool     nds_io_cartridge_save_patch(uint32_t offset, const uint8_t* data,
                                      uint32_t size);
+// Hands the save to the writer thread now when patches changed it, as the
+// end of a guest transaction does. Emulation thread only.
+void     nds_io_cartridge_save_commit();
 // The battery file's path ("" when persistence is off).
 const char* nds_io_cartridge_save_path();
 // Installs `data` as the cartridge save (it must be the backup's size) and
