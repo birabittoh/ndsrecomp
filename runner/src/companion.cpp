@@ -166,9 +166,10 @@ void refresh(State& s) {
         label = "Unpair (" + fit(s.pair.user_name, 18) + ")";
     else if (waiting && !s.pair.url[0])
         label = "Pairing: asking the server";
+    else if (waiting && kOpenHere)
+        label = "Pairing: see the browser";
     else if (waiting)
-        label = kOpenHere ? "Pairing: see the browser"
-                          : "Scan the code, or press to pair here";
+        label = std::string("Pair here (") + s.pair.code + ")";
     else if (s.pair.state == RCOMP_PAIR_EXPIRED ||
              s.pair.state == RCOMP_PAIR_ERROR)
         label = "Pairing failed: press to try again";
@@ -566,6 +567,12 @@ bool nds_companion_qr_drawing() {
     return s.started && !s.qr_hidden && s.qr_size > 0 &&
            s.pair.state == RCOMP_PAIR_PENDING &&
            Clock::now() - s.qr_since < kQrTime;
+}
+
+void nds_companion_qr_hide() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.qr_hidden = true;
 }
 
 void nds_companion_qr_rects(int width, int height,

@@ -85,3 +85,6 @@ struct NdsCompanionRect {
 bool nds_companion_qr_drawing();
 void nds_companion_qr_rects(int width, int height,
                             std::vector<NdsCompanionRect>* out);
+// Takes the code off the screen (the page that shows the pairing row was
+// left). The pairing goes on; the code is not shown again by itself.
+void nds_companion_qr_hide();
