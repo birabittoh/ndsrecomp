@@ -372,6 +372,8 @@ bool write_default_settings(const fs::path& path,
            "(10..100).\n"
         << "second_screen_size = "
         << static_cast<unsigned>(options.second_screen_size) << "\n"
+        << "second_display = " << (options.second_display ? "true" : "false")
+        << "   # dual-screen Android devices: bottom screen on the second one\n"
         << "show_fps = " << (options.show_fps ? "true" : "false")
         << "   # 3D frame rate in the corner of the screen\n"
         << "smooth_3d = " << (options.smooth_3d ? "true" : "false")

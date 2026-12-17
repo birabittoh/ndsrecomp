@@ -10,6 +10,7 @@
 #include "android_second_display.h"
 
 #include <SDL3/SDL_system.h>
+#include <atomic>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -40,6 +41,7 @@ std::vector<Retired> g_retired;
 std::deque<NdsSecondDisplayTouch> g_touches;
 constexpr size_t kMaxTouches = 256;
 bool g_started = false;
+std::atomic<bool> g_present{false};
 
 void release_retired_locked(uint64_t up_to) {
     for (auto it = g_retired.begin(); it != g_retired.end();) {
@@ -103,22 +105,33 @@ void JNICALL native_touch(JNIEnv*, jclass, jint action, jfloat x, jfloat y,
     g_touches.push_back(touch);
 }
 
+void JNICALL native_present(JNIEnv*, jclass, jboolean present) {
+    const bool now = present == JNI_TRUE;
+    if (g_present.exchange(now) != now)
+        std::fprintf(stderr, "[second-display] a second display is %s\n",
+                     now ? "there" : "gone");
+}
+
 bool clear_exception(JNIEnv* env) {
     if (!env->ExceptionCheck()) return false;
     env->ExceptionClear();
     return true;
 }
 
-// Calls a no-argument void method of the activity; false if it has none.
-bool call_activity(const char* name) {
+// Calls a void method of the activity taking nothing, or the boolean `arg`
+// when `with_arg`; false if it has none.
+bool call_activity(const char* name, bool with_arg = false, bool arg = false) {
     auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
     auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
     if (!env || !activity) return false;
     jclass cls = env->GetObjectClass(activity);
-    jmethodID method = env->GetMethodID(cls, name, "()V");
+    jmethodID method = env->GetMethodID(cls, name, with_arg ? "(Z)V" : "()V");
     bool ok = false;
     if (!clear_exception(env) && method) {
-        env->CallVoidMethod(activity, method);
+        if (with_arg)
+            env->CallVoidMethod(activity, method, arg ? JNI_TRUE : JNI_FALSE);
+        else
+            env->CallVoidMethod(activity, method);
         ok = !clear_exception(env);
     }
     env->DeleteLocalRef(cls);
@@ -128,7 +141,7 @@ bool call_activity(const char* name) {
 
 }  // namespace
 
-bool nds_second_display_start() {
+bool nds_second_display_start(bool enabled) {
     if (g_started) return true;
     auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
     auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
@@ -141,9 +154,11 @@ bool nds_second_display_start() {
          reinterpret_cast<void*>(native_surface)},
         {"nativeSecondDisplayTouch", "(IFFII)V",
          reinterpret_cast<void*>(native_touch)},
+        {"nativeSecondDisplayPresent", "(Z)V",
+         reinterpret_cast<void*>(native_present)},
     };
     jclass cls = env->GetObjectClass(activity);
-    const jint registered = env->RegisterNatives(cls, methods, 2);
+    const jint registered = env->RegisterNatives(cls, methods, 3);
     const bool failed = clear_exception(env) || registered != JNI_OK;
     env->DeleteLocalRef(cls);
     env->DeleteLocalRef(activity);
@@ -156,9 +171,10 @@ bool nds_second_display_start() {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_attached = true;
     }
-    if (!call_activity("startSecondDisplay")) {
+    if (!call_activity("startSecondDisplay", true, enabled)) {
         std::fprintf(stderr, "[second-display] the activity has no "
-                             "startSecondDisplay(); single display only\n");
+                             "startSecondDisplay(boolean); single display "
+                             "only\n");
         std::lock_guard<std::mutex> lock(g_mutex);
         g_attached = false;
         return false;
@@ -179,6 +195,18 @@ void nds_second_display_stop() {
     }
     g_released_cv.notify_all();
     call_activity("stopSecondDisplay");
+    g_present.store(false);
+}
+
+void nds_second_display_set_enabled(bool enabled) {
+    if (!g_started) return;
+    std::fprintf(stderr, "[second-display] %s\n",
+                 enabled ? "on" : "off: one screen only");
+    call_activity("setSecondDisplayEnabled", true, enabled);
+}
+
+bool nds_second_display_present() {
+    return g_present.load();
 }
 
 ANativeWindow* nds_second_display_surface(uint64_t* generation) {

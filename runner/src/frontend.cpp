@@ -1406,6 +1406,7 @@ constexpr const char* kRuntimeResolutionScaleKey = "display.resolution_scale";
 constexpr int kResolutionScaleChoiceValues[] = {0, 25, 50, 75, 100, 150, 200};
 constexpr const char* kRuntimeSecondScreenKey = "display.second_screen_size";
 constexpr const char* kRuntimeShowFpsKey = "display.show_fps";
+constexpr const char* kRuntimeSecondDisplayKey = "display.second_display";
 constexpr const char* kRuntimeFullscreenKey = "display.fullscreen";
 constexpr const char* kRuntimeSmooth3dKey = "display.smooth_3d";
 constexpr const char* kRuntimeVolumeKey = "audio.volume";
@@ -1599,6 +1600,10 @@ int runtime_menu_get_value(RuntimeMenuState* state, const NdsMenuItem* item,
         *value_out = state->options->show_fps ? 1 : 0;
         return 1;
     }
+    if (std::strcmp(item->key, kRuntimeSecondDisplayKey) == 0) {
+        *value_out = state->options->second_display ? 1 : 0;
+        return 1;
+    }
     if (std::strcmp(item->key, kRuntimeFullscreenKey) == 0) {
         *value_out = state->options->fullscreen != NdsFullscreenMode::Off;
         return 1;
@@ -1674,6 +1679,12 @@ int runtime_menu_set_value(RuntimeMenuState* state, const NdsMenuItem* item,
     if (std::strcmp(item->key, kRuntimeShowFpsKey) == 0) {
         if (value < 0 || value > 1) return 0;
         state->options->show_fps = value != 0;
+        return 1;
+    }
+    if (std::strcmp(item->key, kRuntimeSecondDisplayKey) == 0) {
+        // The frame loop hands it to the activity.
+        if (value < 0 || value > 1) return 0;
+        state->options->second_display = value != 0;
         return 1;
     }
     if (std::strcmp(item->key, kRuntimeFullscreenKey) == 0) {
@@ -1756,6 +1767,14 @@ int runtime_menu_is_enabled(const RuntimeMenuState* state,
     if (std::strcmp(item->key, kRuntimeSecondScreenKey) == 0)
         return state->options->screen_layout == NdsScreenLayout::Single
             ? 1 : 0;
+    // Only on a device with a second built-in display to turn off.
+    if (std::strcmp(item->key, kRuntimeSecondDisplayKey) == 0) {
+#if defined(NDS_SECOND_DISPLAY)
+        return nds_second_display_present() ? 1 : 0;
+#else
+        return 0;
+#endif
+    }
     // Volume stays enabled while muted or with no device (see set_value);
     // only Mute needs a device to act on.
     if (std::strcmp(item->key, kRuntimeMuteKey) == 0)
@@ -1792,6 +1811,8 @@ void runtime_menu_save(const RuntimeMenuState* state) {
         {"display", "second_screen_size",
          std::to_string(options.second_screen_size)},
         {"display", "show_fps", options.show_fps ? "true" : "false"},
+        {"display", "second_display",
+         options.second_display ? "true" : "false"},
         {"display", "smooth_3d", options.smooth_3d ? "true" : "false"},
         {"audio", "volume", std::to_string(options.audio_volume)},
         {"audio", "mute", options.audio_muted ? "true" : "false"},
@@ -4752,9 +4773,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // Plume window only); the frame loop picks its surface up when it comes.
     uint64_t second_display_generation = 0;
     bool second_display_touch_held = false;
+    bool second_display_enabled = options.second_display;
     if (presentation.single && presentation.gl_top &&
         nds_compute_host_active())
-        nds_second_display_start();
+        nds_second_display_start(options.second_display);
     else
         std::fprintf(stderr, "[second-display] off: needs the single layout on "
                              "the Plume presenter\n");
@@ -5128,6 +5150,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
          "The other screen beside the main one, as a percent of its size.",
          NdsMenuItemType::Int, kNdsMinSecondScreenSize,
          kNdsMaxSecondScreenSize, 10, nullptr, 0, nullptr},
+        {kRuntimeSecondDisplayKey, "Display", "Second display",
+         "The touchscreen on the device's second display. Off keeps the "
+         "game on this one.",
+         NdsMenuItemType::Bool, 0, 1, 1, nullptr, 0, nullptr},
         {kRuntimeShowFpsKey, "Display", "Show FPS",
          "New 3D images per second in the corner of the screen, updated "
          "once a second. Reads 0 when nothing 3D is moving.",
@@ -8088,6 +8114,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         };
 #if defined(NDS_SECOND_DISPLAY)
         const auto update_second_display = [&] {
+            // The setting, to the activity: turned off, it takes the
+            // Presentation down, and the surface goes below.
+            if (options.second_display != second_display_enabled) {
+                second_display_enabled = options.second_display;
+                nds_second_display_set_enabled(second_display_enabled);
+            }
             // The second display's surface, picked up or let go of between
             // frames: the layout switches with it, the windows stay as they are.
             {

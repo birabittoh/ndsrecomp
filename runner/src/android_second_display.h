@@ -7,8 +7,10 @@
 // The activity opts in by declaring, as static natives,
 //   nativeSecondDisplaySurface(android.view.Surface surface, int w, int h)
 //   nativeSecondDisplayTouch(int action, float x, float y, int w, int h)
+//   nativeSecondDisplayPresent(boolean present)
 // (registered by nds_second_display_start) and the instance methods
-// startSecondDisplay() / stopSecondDisplay(). Without them nothing happens.
+// startSecondDisplay(boolean enabled) / stopSecondDisplay() /
+// setSecondDisplayEnabled(boolean enabled). Without them nothing happens.
 #pragma once
 
 #if defined(__ANDROID__)
@@ -25,8 +27,15 @@ struct NdsSecondDisplayTouch {
 };
 
 // Registers the natives on the activity's class and asks it to look for a
-// second display. False (logged) when the activity has no such hooks.
-bool nds_second_display_start();
+// second display, used for the bottom screen while `enabled`. False (logged)
+// when the activity has no such hooks.
+bool nds_second_display_start(bool enabled);
+// Whether the activity takes a second display it finds (a display found while
+// off stays free, and the game keeps to one screen).
+void nds_second_display_set_enabled(bool enabled);
+// Whether the device has a second built-in display to use, whether or not it
+// is in use: what a setting turning it off needs to be worth showing.
+bool nds_second_display_present();
 // Asks the activity to take the Presentation down and stops waiting on the
 // render thread: after it, the activity's surface callbacks never block.
 // The caller has let go of every surface first.

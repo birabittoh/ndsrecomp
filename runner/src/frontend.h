@@ -409,6 +409,9 @@ struct NdsFrontendOptions {
     // Single-screen layout: the other LCD beside the main one, as a percent
     // of its size, kNdsMinSecondScreenSize..kNdsMaxSecondScreenSize.
     uint8_t second_screen_size = 30;
+    // Android dual-screen handhelds: the bottom LCD on the device's second
+    // built-in display (android_second_display.h); off keeps the game on one.
+    bool second_display = true;
     // On-screen frame rate, in the top-left of the shown screen.
     bool show_fps = false;
     // Blends 3D images for games drawing below the DS frame rate, at the cost

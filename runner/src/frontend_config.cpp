@@ -1268,6 +1268,8 @@ static bool apply_frontend_config(toml::table& root,
         }
         if (const auto value = (*display)["show_fps"].value<bool>())
             options->show_fps = *value;
+        if (const auto value = (*display)["second_display"].value<bool>())
+            options->second_display = *value;
         if (const auto value = (*display)["smooth_3d"].value<bool>())
             options->smooth_3d = *value;
     }
