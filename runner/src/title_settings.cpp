@@ -141,6 +141,21 @@ bool nds_title_stacked_layout_wanted() {
 }
 
 namespace {
+std::atomic<NdsTitleMainScreenQuery> g_main_screen_query{nullptr};
+}  // namespace
+
+void nds_title_set_main_screen_query(NdsTitleMainScreenQuery query) {
+    g_main_screen_query.store(query, std::memory_order_relaxed);
+}
+
+int nds_title_main_screen() {
+    const NdsTitleMainScreenQuery query =
+        g_main_screen_query.load(std::memory_order_relaxed);
+    const int screen = query ? query() : -1;
+    return screen == 0 || screen == 1 ? screen : -1;
+}
+
+namespace {
 std::atomic<NdsTitleStackedGapQuery> g_stacked_gap_query{nullptr};
 }  // namespace
 

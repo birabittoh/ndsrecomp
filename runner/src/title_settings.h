@@ -217,6 +217,14 @@ typedef int (*NdsTitleStackedGapQuery)();
 void nds_title_set_stacked_gap_query(NdsTitleStackedGapQuery query);
 int nds_title_stacked_gap();
 
+// Single-screen layout: the LCD a game mode wants as the main screen, 0 the
+// top one, 1 the bottom one, or -1 to follow engine A (the default, and with
+// no query). The screen-swap hotkey still shows the other one. Same rules as
+// the stacked query.
+typedef int (*NdsTitleMainScreenQuery)();
+void nds_title_set_main_screen_query(NdsTitleMainScreenQuery query);
+int nds_title_main_screen();
+
 // display.second_screen_size (10..100, the inset beside the main screen as
 // a percent of it), for a title that sizes its own inset over the main
 // screen by it. The frontend sets it as the option changes, any thread reads

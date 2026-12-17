@@ -8060,10 +8060,11 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     std::memory_order_relaxed);
                 nds_inset_below_flag().store(nds_title_inset_below_wanted(),
                                              std::memory_order_relaxed);
+                const int forced_main = nds_title_main_screen();
                 const int shown = presentation.stacked || presentation.dual
                     ? 0
                     : nds_single_shown_screen(
-                          main_screen.main,
+                          forced_main >= 0 ? forced_main : main_screen.main,
                           screen_toggled != screen_swap_pad_held,
                           mph_prime_virtual_stylus ||
                               (generic_virtual_stylus &&
