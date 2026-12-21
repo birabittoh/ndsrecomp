@@ -581,6 +581,31 @@ bool cache_validation_pages(CachedStaticLookup& slot,
         });
 }
 
+// Watch again every block `validation` reads on the snapshot's pages. A bump
+// drops a page's watched blocks (bus_code_store), so a snapshot refreshed in
+// place must call this before it reads the new generations.
+template <typename Snapshot>
+void watch_validation_blocks(const NdsStaticValidation* validation,
+                             const Snapshot& snapshot) {
+    for_each_validation_range(
+        validation, [&](const NdsStaticValidationRange& range) {
+            if (range.size == 0u) return true;
+            const uint64_t end = uint64_t{range.addr} + range.size;
+            if (end > 0x1'0000'0000ull) return true;
+            const uint32_t last = static_cast<uint32_t>(end - 1u);
+            g_code_diag_watch_addr = range.addr;
+            g_code_diag_watch_size = range.size;
+            for (uint32_t i = 0; i < snapshot.page_count; ++i) {
+                const uint32_t page = snapshot.page_addr[i];
+                if (!snapshot.generation_ptr[i] || last < page ||
+                    range.addr > (page | 0xFFFu))
+                    continue;
+                bus_code_watch(page, range_page_blocks(range.addr, last, page));
+            }
+            return true;
+        });
+}
+
 // A cached hit's selection also depends on the other candidates of its
 // (pc, thumb) run: a newer variant that becomes live wins. A store to one of
 // their bytes on a page the slot snapshots must still invalidate the slot,
@@ -596,25 +621,8 @@ void watch_candidate_run(const CpuCtx& c, uint32_t pc, bool thumb,
         });
     for (; it != c.dispatch_index.end() &&
            nds_dispatch_entry_key(*it) == wanted; ++it) {
-        for_each_validation_range(
-            (*it)->validation, [&](const NdsStaticValidationRange& range) {
-                if (range.size == 0u) return true;
-                const uint64_t end = uint64_t{range.addr} + range.size;
-                if (end > 0x1'0000'0000ull) return true;
-                const uint32_t last = static_cast<uint32_t>(end - 1u);
-                g_code_diag_watch_pc = pc | 0x80000000u;  // run candidate
-                g_code_diag_watch_addr = range.addr;
-                g_code_diag_watch_size = range.size;
-                for (uint32_t i = 0; i < slot.page_count; ++i) {
-                    const uint32_t page = slot.page_addr[i];
-                    if (!slot.generation_ptr[i] || last < page ||
-                        range.addr > (page | 0xFFFu))
-                        continue;
-                    bus_code_watch(page,
-                                   range_page_blocks(range.addr, last, page));
-                }
-                return true;
-            });
+        g_code_diag_watch_pc = pc | 0x80000000u;  // run candidate
+        watch_validation_blocks((*it)->validation, slot);
     }
 }
 
@@ -746,6 +754,8 @@ const CachedStaticLookup* lookup_static_cached_impl(const CpuCtx& c,
             dispatch_validation_live, nullptr);
         if (again.selected == slot.entry) {
             ++g_nds_dispatch_stats[g_nds_active].cache_slow_gen_refresh;
+            // The run holds the selected entry too.
+            watch_candidate_run(c, pc, thumb, slot);
             for (uint32_t i = 0; i < slot.page_count; ++i) {
                 slot.generation[i] = slot.generation_ptr[i]
                     ? *slot.generation_ptr[i]
@@ -1000,6 +1010,7 @@ bool write_may_change_guard(const StaticExecutionGuard& guard,
 bool refresh_guard_after_generation_change(StaticExecutionGuard& guard) {
     if (!guard.validation) return true;
     if (!validation_identity_live(guard.validation)) return false;
+    watch_validation_blocks(guard.validation, guard);
     for (uint32_t i = 0; i < guard.page_count; ++i) {
         guard.generation[i] = guard.generation_ptr[i]
             ? *guard.generation_ptr[i]
@@ -1120,7 +1131,7 @@ struct StaticGuardScope {
 // Stable addresses: a slot stores a raw pointer to one of these. Cleared
 // whenever the link epoch bumps, at which point no slot can reach one.
 std::deque<LinkGuard> g_link_guards;
-constexpr std::size_t kLinkGuardCap = 1u << 16u;
+constexpr std::size_t kLinkGuardCap = 1u << 18u;
 uint32_t g_link_epoch = 1u;
 uint64_t g_link_hits[2]{};
 uint64_t g_link_resolves[2]{};
@@ -1208,23 +1219,33 @@ inline bool link_guard_live(const LinkGuard* guard) {
 // Publish a resolved lookup into a slot. Mirrors the exact snapshot the
 // dispatch cache would have held, so the two paths cannot disagree.
 void link_slot_fill(NdsLinkSlot* slot, const CachedStaticLookup* hit) {
+    // A record belongs to its slot until the link epoch moves, and a refill
+    // reuses it: a target whose pages keep being written re-resolves all
+    // session long, and a fresh record each time would fill the pool. Nobody
+    // else holds it (prepare_linked copies), and slot->fn == nullptr alone
+    // keeps the slot from being admitted.
+    LinkGuard* record = ((slot->key ^ link_key()) >> 1u) == 0u
+        ? static_cast<LinkGuard*>(const_cast<void*>(slot->guard))
+        : nullptr;
     slot->fn = nullptr;
-    slot->guard = nullptr;
-    slot->key = 0u;
+    if (!record) {
+        slot->guard = nullptr;
+        slot->key = 0u;
+    }
     if (!hit || !hit->fn) return;
     if (hit->validation) {
         // Only the complete snapshot is linkable. A cache entry that could
         // not record its pages falls back to the dispatcher forever, which
         // is correct and rare.
         if (hit->page_count == 0u || hit->page_count > 4u) return;
-        // A validated target re-resolves every time the guest writes its
-        // backing pages, and each resolve wants a fresh snapshot. Cap the
-        // pool so a churning overlay cannot grow it without bound between
-        // epoch bumps; past the cap validated targets simply stay on the
-        // dispatcher until the next bank event clears the pool.
-        if (g_link_guards.size() >= kLinkGuardCap) return;
-        g_link_guards.emplace_back();
-        LinkGuard& guard = g_link_guards.back();
+        // One record per callsite that has run since the last epoch bump.
+        // Past the cap, new validated callsites stay on the dispatcher until
+        // the next bank event clears the pool.
+        if (!record) {
+            if (g_link_guards.size() >= kLinkGuardCap) return;
+            record = &g_link_guards.emplace_back();
+        }
+        LinkGuard& guard = *record;
         guard.validation = hit->validation;
         guard.serial = hit->live_bank_serial;
         guard.page_count = hit->page_count;
@@ -1234,6 +1255,8 @@ void link_slot_fill(NdsLinkSlot* slot, const CachedStaticLookup* hit) {
             guard.generation_ptr[i] = hit->generation_ptr[i];
         }
         slot->guard = &guard;
+    } else if (record) {
+        *record = LinkGuard{};  // immutable target: an empty guard
     }
     slot->fn = hit->fn;
     slot->key = link_key();
@@ -2491,14 +2514,21 @@ extern "C" void runtime_dispatch_miss(uint32_t target_pc) {
 // ── Call-return stack (verbatim) ────────────────────────────────────────
 namespace {
 constexpr uint32_t kCRS = NDS_RUNTIME_CALL_STACK_CAPACITY;
+// Entries actually kept. Guest thread switches strand entries that no return
+// ever matches, so over a session the stack always fills to its limit; every
+// unmatched return then scans all of it and every CPU switch copies it
+// (scheduler.cpp). Live chains are far shorter than this, and dropping an
+// entry is always safe: its return goes through the dispatcher instead.
+constexpr uint32_t kCRSLive = 256u;
+static_assert(kCRSLive <= kCRS);
 uint32_t g_crs[kCRS] = {};
 uint32_t g_crs_depth = 0;
 }  // namespace
 extern "C" void runtime_call_push_return(uint32_t return_pc) {
     uint32_t pc = return_pc & ~1u;
     uint32_t key = pc | ((g_cpu.cpsr & CPSR_T_BIT) ? 1u : 0u);
-    if (g_crs_depth >= kCRS) {
-        const uint32_t keep = kCRS / 2u;
+    if (g_crs_depth >= kCRSLive) {
+        const uint32_t keep = kCRSLive / 2u;
         runtime_trace_event(RUNTIME_TRACE_CALL, pc,
                             g_crs[g_crs_depth - 1u] & ~1u,
                             g_crs_depth, 6u);
@@ -2545,8 +2575,10 @@ NdsGuestJobSources runtime_guest_job_profile_sources() {
 }
 extern "C" const uint32_t* runtime_call_stack_data(void) { return g_crs; }
 extern "C" void runtime_call_stack_restore(const uint32_t* e, uint32_t d) {
-    if (d > kCRS) d = kCRS; g_crs_depth = d;
-    for (uint32_t i = 0; i < d; ++i) g_crs[i] = e[i];
+    // An older savestate can hold a deeper stack: keep the newest entries.
+    if (d > kCRSLive) { e += d - kCRSLive; d = kCRSLive; }
+    g_crs_depth = d;
+    if (d) std::memcpy(g_crs, e, d * sizeof(g_crs[0]));
 }
 extern "C" uint32_t runtime_deferred_cycles(void) {
     return g_deferred_cycles;

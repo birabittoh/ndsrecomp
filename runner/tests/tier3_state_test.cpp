@@ -11,7 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 
-extern "C" { uint32_t g_insn_hook_armed=0; void runtime_request_yield_poll(void); }
+extern "C" { void runtime_request_yield_poll(void); }
 namespace {
 constexpr uint32_t code=0x02004000,data=0x02028000,io=0x04000004;
 FILE* output;

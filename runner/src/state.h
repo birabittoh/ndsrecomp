@@ -168,9 +168,11 @@ const uint32_t* bus_main_page_generation_cell(uint32_t addr);
 // (NdsBusFastWin::code_mask). A cached snapshot that depends on bytes of the
 // 4 KiB virtual page `page` marks the 64-byte blocks it covers and
 // snapshots the returned code generation cell. Only stores that touch a
-// marked block bump that cell. Returns nullptr when `page` does not resolve
-// to a tracked backing under the active CPU's current mapping; such
-// snapshots keep the plain page generation (bus_exec_page_generation).
+// marked block bump that cell, and the bump drops the page's marks: whoever
+// refreshes a snapshot to the new generation must watch its blocks again.
+// Returns nullptr when `page` does not resolve to a tracked backing under the
+// active CPU's current mapping; such snapshots keep the plain page generation
+// (bus_exec_page_generation).
 struct NdsBusFastWin;
 uint32_t* bus_code_watch(uint32_t page, uint64_t blocks);
 // Watch the whole physical page behind `addr` (any RAM backing): every

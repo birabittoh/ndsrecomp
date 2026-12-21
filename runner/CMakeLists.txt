@@ -2006,6 +2006,16 @@ ndsrecomp_link_tomlpp(frontend_config_test)
       -DTEST_EXE=$<TARGET_FILE:tier3_state_test>
       -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/compare_tier3_state.cmake)
 
+  # Real runtime/bus/dispatch cache; tier3 and devices stubbed.
+  get_target_property(_code_watch_sources mem_timing_test SOURCES)
+  list(REMOVE_ITEM _code_watch_sources tests/mem_timing_test.cpp)
+  add_executable(code_watch_test tests/code_watch_test.cpp
+      ${_code_watch_sources})
+  target_include_directories(code_watch_test PRIVATE ${_tier3_fixture_includes})
+  ndsrecomp_link_tomlpp(code_watch_test)
+  target_link_libraries(code_watch_test PRIVATE nds_armv4t nds_support)
+  add_test(NAME code_watch_test COMMAND code_watch_test)
+
   add_executable(savestate_slots_test
       tests/savestate_slots_test.cpp
       src/savestate_slots.cpp)

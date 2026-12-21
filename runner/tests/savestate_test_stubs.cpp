@@ -7,6 +7,7 @@
 #include "coverage_manifest.h"
 #include "diagnostics.h"
 #include "execution_model.h"
+#include "gpu3d.h"
 #include "io.h"
 #include "live_overlay.h"
 #include "runtime_arm.h"
@@ -29,6 +30,15 @@ bool g_nds_insn_stop = false;
 // The real scheduler is shared with title performance builds; this isolated
 // bus/state fixture deliberately exercises its faithful timing contract.
 bool nds_performance_execution() { return false; }
+
+extern "C" uint32_t g_insn_hook_armed = 0u;
+extern "C" uint32_t g_hook_resume_pc[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
+unsigned g_nds_arm9_clock_shift = 1u;
+unsigned nds_requested_arm9_clock_shift() { return 1u; }
+bool nds_event_windows_requested() { return false; }
+void nds_gpu3d_set_arm9_clock_shift(unsigned) {}
+bool nds_gpu3d_test_busy() { return false; }
+bool live_overlay_enabled() { return false; }
 
 void coverage_capture_exec_page(int, uint32_t, uint32_t) {}
 void coverage_note_generation_entry(int, uint32_t, bool, uint8_t, uint32_t) {}

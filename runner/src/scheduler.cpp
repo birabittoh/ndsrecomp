@@ -179,8 +179,8 @@ void save_current() {
     g_slot[g_cur].state = g_cpu;
     g_slot[g_cur].crs_depth = runtime_call_stack_depth();
     const uint32_t* src = runtime_call_stack_data();
-    for (uint32_t i = 0; i < g_slot[g_cur].crs_depth; ++i)
-        g_slot[g_cur].crs[i] = src[i];
+    std::memcpy(g_slot[g_cur].crs, src,
+                g_slot[g_cur].crs_depth * sizeof(src[0]));
     g_slot[g_cur].deferred_cycles = runtime_deferred_cycles();
 }
 

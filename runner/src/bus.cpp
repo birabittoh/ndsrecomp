@@ -173,20 +173,25 @@ namespace {
 
 // Exact code-write tracking (see NdsBusFastWin::code_mask in runtime_arm.h)
 // for the backings code executes from under a mapping that WRAMCNT cannot
-// move: main RAM, ITCM and ARM7 WRAM. Bits are set by bus_code_watch and
-// cleared only when the backing is reallocated: a stale bit costs an extra
-// publication, never a missed one. Any mapping refresh (WRAMCNT, CP15 TCM,
+// move: main RAM, ITCM and ARM7 WRAM. Bits are set by bus_code_watch. A
+// store that bumps a page's code generation makes every snapshot of that page
+// stale, so it also drops the page's bits: whoever snapshots the new
+// generation watches its blocks again. Without that, overlay churn marks more
+// and more blocks and data stores keep invalidating code. Bits set by
+// bus_code_watch_page (`pinned`) stay: its users compare page generations.
+// Any mapping refresh (WRAMCNT, CP15 TCM,
 // savestate, reset) bumps every code generation, so a snapshot taken under
 // the old mapping is re-resolved.
 struct CodeTrack {
     const std::vector<uint8_t>* bytes;
     uint32_t report_base;  // for the diagnostic only
     std::vector<uint64_t> mask;
+    std::vector<uint64_t> pinned;  // subset of mask that is never dropped
     std::vector<uint32_t> gen;
 };
-CodeTrack g_code_main{&g_main_ram, 0x02000000u, {}, {}};
-CodeTrack g_code_itcm{&g_itcm, 0x01FF8000u, {}, {}};
-CodeTrack g_code_arm7_wram{&g_arm7_wram, 0x03800000u, {}, {}};
+CodeTrack g_code_main{&g_main_ram, 0x02000000u, {}, {}, {}};
+CodeTrack g_code_itcm{&g_itcm, 0x01FF8000u, {}, {}, {}};
+CodeTrack g_code_arm7_wram{&g_arm7_wram, 0x03800000u, {}, {}, {}};
 CodeTrack* const g_code_tracks[] = {&g_code_main, &g_code_itcm,
                                     &g_code_arm7_wram};
 // DTCM never executes. A page some snapshot or the coverage cache depends on
@@ -410,6 +415,8 @@ uint32_t* bus_code_store(const NdsBusFastWin* w, uint32_t offset,
                 ++row.writers[writer];
             }
         }
+        // The caller publishes this bump, which re-watches the active guard.
+        t->mask[base_page + page] = t->pinned[base_page + page];
         if (!first_bumped) first_bumped = gen + page;
         *count = static_cast<uint32_t>(gen + page - first_bumped) + 1u;
     }
@@ -804,6 +811,7 @@ void bus_init() {
             if (t.gen.size() != pages[k]) {
                 t.gen.assign(pages[k], 1u);
                 t.mask.assign(pages[k], 0u);
+                t.pinned.assign(pages[k], 0u);
             }
         }
     }
@@ -1156,10 +1164,13 @@ void bus_code_watch_page(uint32_t addr) {
         if (page < mask.size()) mask[page] = ~0ull;
         return true;
     };
-    if (watch(g_main_ram, g_code_main.mask)) return;
-    if (watch(g_itcm, g_code_itcm.mask)) return;
     if (watch(g_dtcm, g_dtcm_code_mask)) return;
-    watch(g_arm7_wram, g_code_arm7_wram.mask);
+    for (CodeTrack* t : g_code_tracks) {
+        if (watch(*t->bytes, t->mask)) {
+            watch(*t->bytes, t->pinned);
+            return;
+        }
+    }
 }
 
 BusDmaScope::BusDmaScope(int) {
