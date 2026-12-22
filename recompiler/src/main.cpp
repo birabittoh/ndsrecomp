@@ -957,6 +957,112 @@ void emit_resume_switch(std::FILE* f, const std::vector<Function>& funcs,
         "    }\n");
 }
 
+// Memory runs (codegen version 6) of one C function: a function, or all the
+// members of a coalesced block. No instruction is in two runs. A run ends at
+// a branch target and at a member's start, where the next one begins, goes on
+// past a conditional branch to a label of the C function and ends with an
+// unconditional one (version 7), so a loop iteration is one run.
+struct MemoryRunPlan {
+    std::unordered_map<uint32_t, std::vector<armv4t::Instr>> runs;
+    // CodegenCtx::run_entries.
+    std::unordered_map<uint32_t, bool> entries;
+};
+
+MemoryRunPlan plan_memory_runs(const std::vector<Function>& funcs,
+                               std::size_t first, std::size_t last,
+                               const uint8_t* rom, std::size_t rom_size,
+                               uint32_t rom_base, const HookSites* hooks) {
+    constexpr std::size_t kMaxRun = 32;
+    MemoryRunPlan plan;
+    const bool thumb = funcs[first].mode == CpuMode::Thumb;
+    const uint32_t step = thumb ? 2u : 4u;
+    // Every instruction the C function emits, and so every label it has.
+    std::vector<armv4t::Instr> code;
+    std::unordered_map<uint32_t, std::size_t> index;
+    std::unordered_set<uint32_t> heads;
+    for (std::size_t member = first; member < last; ++member) {
+        const Function& fn = funcs[member];
+        const uint32_t source = fn.source_addr ? fn.source_addr : fn.addr;
+        heads.insert(fn.addr);
+        for (uint32_t pc = fn.addr; pc < fn.end_addr; pc += step) {
+            const uint64_t at = uint64_t{source} + (pc - fn.addr);
+            if (at < rom_base || at - rom_base + step > rom_size) break;
+            const uint8_t* p = rom + (at - rom_base);
+            index.emplace(pc, code.size());
+            code.push_back(
+                thumb ? armv4t::ThumbDecoder::decode(
+                            static_cast<uint16_t>(p[0] | (p[1] << 8)), pc)
+                      : armv4t::ArmDecoder::decode(
+                            static_cast<uint32_t>(p[0]) |
+                                (static_cast<uint32_t>(p[1]) << 8) |
+                                (static_cast<uint32_t>(p[2]) << 16) |
+                                (static_cast<uint32_t>(p[3]) << 24),
+                            pc));
+        }
+    }
+    for (const armv4t::Instr& in : code)
+        if (in.op == armv4t::IrOp::B) heads.insert(in.branch_target);
+
+    // May a run enter `pc` at its LC_ label: one that has it (undefined and
+    // condition-NV instructions do not), with no hook before it.
+    auto enterable = [&](uint32_t pc) -> bool {
+        const auto found = index.find(pc);
+        if (found == index.end()) return false;
+        const armv4t::Instr& in = code[found->second];
+        if (in.is_undefined || in.cond == armv4t::Cond::NV) return false;
+        if (!hooks) return true;
+        const auto site = hooks->find(function_key(pc, funcs[first].mode));
+        return site == hooks->end() || !site->second.before;
+    };
+    auto falls_through = [&](uint32_t pc) -> bool {
+        if (hooks) {
+            const auto site = hooks->find(function_key(pc, funcs[first].mode));
+            if (site != hooks->end() && site->second.after) return false;
+        }
+        return enterable(pc + step);
+    };
+    auto local_branch = [&](const armv4t::Instr& in) -> bool {
+        // The local-goto case of emit_direct_branch.
+        return in.op == armv4t::IrOp::B && !in.is_undefined &&
+               in.cond != armv4t::Cond::NV && in.branch_target != in.pc &&
+               index.count(in.branch_target) != 0u;
+    };
+    for (std::size_t start = 0; start < code.size();) {
+        std::vector<armv4t::Instr> run;
+        for (std::size_t i = start; i < code.size() && run.size() < kMaxRun;
+             ++i) {
+            const armv4t::Instr& in = code[i];
+            if (i != start && heads.count(in.pc) != 0u) break;
+            const bool branch = local_branch(in);
+            if (branch && in.cond == armv4t::Cond::AL) {
+                run.push_back(in);
+                break;
+            }
+            if (!(branch || armv4t::ArmCodegen::mem_run_eligible(in)) ||
+                !falls_through(in.pc))
+                break;
+            run.push_back(in);
+        }
+        // One instruction gains nothing, except a branch: its yield check.
+        if (run.size() < 2u &&
+            !(run.size() == 1u && run.front().op == armv4t::IrOp::B)) {
+            ++start;
+            continue;
+        }
+        start += run.size();
+        for (const armv4t::Instr& in : run)
+            if (in.op == armv4t::IrOp::B && enterable(in.branch_target))
+                plan.entries.emplace(in.branch_target, false);
+        if (enterable(run.back().pc + step))
+            plan.entries.emplace(run.back().pc + step, false);
+        const uint32_t pc = run.front().pc;
+        plan.runs.emplace(pc, std::move(run));
+    }
+    for (auto& entry : plan.entries)
+        entry.second = plan.runs.count(entry.first) != 0u;
+    return plan;
+}
+
 void emit_function_body(std::FILE* f, const Function& fn,
                         const uint8_t* rom, std::size_t rom_size,
                         uint32_t rom_base,
@@ -972,7 +1078,8 @@ void emit_function_body(std::FILE* f, const Function& fn,
                         uint32_t local_label_addr,
                         uint32_t local_label_end_addr,
                         const HookSites* hooks,
-                        unsigned* hook_sites) {
+                        unsigned* hook_sites,
+                        const MemoryRunPlan* run_plan = nullptr) {
     const uint32_t step = (fn.mode == CpuMode::Thumb) ? 2u : 4u;
     armv4t::CodegenCtx ctx;
     ctx.names_by_key = &func_names_by_key;
@@ -1098,7 +1205,6 @@ void emit_function_body(std::FILE* f, const Function& fn,
     };
 
     std::unordered_set<uint32_t> backward_targets;
-    std::unordered_set<uint32_t> local_targets;
     std::unordered_set<uint32_t> bx_c_return_pcs;
     bool lr_alias[16] = {};
     lr_alias[14] = true;
@@ -1126,10 +1232,6 @@ void emit_function_body(std::FILE* f, const Function& fn,
             scan_ins.branch_target < scan_pc) {
             backward_targets.insert(scan_ins.branch_target);
         }
-        if (scan_ins.op == armv4t::IrOp::B &&
-            scan_ins.branch_target >= fn.addr &&
-            scan_ins.branch_target < fn.end_addr)
-            local_targets.insert(scan_ins.branch_target);
         if (scan_ins.op == armv4t::IrOp::BX &&
             have_prev_scan_ins &&
             prev_scan_ins.op == armv4t::IrOp::LDM &&
@@ -1188,10 +1290,7 @@ void emit_function_body(std::FILE* f, const Function& fn,
     constexpr std::size_t kMaxAluRun = 32;
     std::vector<armv4t::Instr> alu_run;
     uint32_t alu_run_end = fn.addr;
-    // Memory runs (codegen version 6): as above, except that a run ends at a
-    // branch target, where the next one starts, so no code is in two runs.
-    std::vector<armv4t::Instr> mem_run;
-    uint32_t mem_run_end = fn.addr;
+    if (run_plan) ctx.run_entries = &run_plan->entries;
 
     uint32_t pc = fn.addr;
     while (pc < fn.end_addr) {
@@ -1220,26 +1319,10 @@ void emit_function_body(std::FILE* f, const Function& fn,
             else
                 alu_run.clear();
         }
-        mem_run.clear();
-        if (pc >= mem_run_end) {
-            for (uint32_t at = pc;
-                 at < fn.end_addr && mem_run.size() < kMaxAluRun;
-                 at += step) {
-                std::size_t at_off = 0;
-                if (!source_offset_for(at, step, &at_off)) break;
-                if (at != pc && local_targets.count(at) != 0) break;
-                const armv4t::Instr cand =
-                    at == pc ? ins : decode_at(at, at_off);
-                if (!armv4t::ArmCodegen::mem_run_eligible(cand) ||
-                    !fast_after(at))
-                    break;
-                mem_run.push_back(cand);
-            }
-            if (mem_run.size() >= 2u)
-                mem_run_end =
-                    pc + static_cast<uint32_t>(mem_run.size()) * step;
-            else
-                mem_run.clear();
+        const std::vector<armv4t::Instr>* mem_run = nullptr;
+        if (run_plan) {
+            const auto found = run_plan->runs.find(pc);
+            if (found != run_plan->runs.end()) mem_run = &found->second;
         }
 
         std::fprintf(f, "L_%08X:\n", pc);
@@ -1265,7 +1348,7 @@ void emit_function_body(std::FILE* f, const Function& fn,
         ctx.fast_entry_labels = true;
         ctx.fast_fallthrough = fast_after(pc);
         ctx.alu_run = alu_run.empty() ? nullptr : &alu_run;
-        ctx.mem_run = mem_run.empty() ? nullptr : &mem_run;
+        ctx.mem_run = mem_run;
         std::fputs(armv4t::ArmCodegen::emit_instr(ins, ctx, &ni).c_str(), f);
         ctx.fast_entry_labels = false;
         ctx.fast_fallthrough = false;
@@ -1278,6 +1361,7 @@ void emit_function_body(std::FILE* f, const Function& fn,
         }
         pc += step;
     }
+    ctx.run_entries = nullptr;
     // Fall-through tail dispatch: if the body ended by hitting end_addr
     // (clipped to the next function) rather than a terminator, hand
     // control to the adjacent function so the runtime doesn't spin.
@@ -1655,13 +1739,16 @@ void write_bank_body(const std::string& dir,
         const uint32_t block_lo = coalesced ? fn.addr : 0xFFFFFFFFu;
         const uint32_t block_hi =
             coalesced ? funcs[block_end - 1u].end_addr : 0xFFFFFFFFu;
+        const MemoryRunPlan run_plan = plan_memory_runs(
+            funcs, index, block_end, rom, rom_size, rom_base, hooks);
         for (std::size_t member = index; member < block_end; ++member) {
             emit_function_body(
                 f, funcs[member], rom, rom_size, rom_base, name_by_key,
                 !coalesced, member + 1u < block_end,
                 trace_live_transfers, msr_fast_path,
                 shard_leaves.empty() ? nullptr : &shard_leaves,
-                inline_leaf_sites, block_lo, block_hi, hooks, hook_sites);
+                inline_leaf_sites, block_lo, block_hi, hooks, hook_sites,
+                &run_plan);
         }
         std::fprintf(f, "}\n\n");
         if (hle) {

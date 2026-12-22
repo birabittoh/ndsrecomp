@@ -97,9 +97,12 @@ bool runtime_insn_enter_slow(void) {
 }
 int runtime_call_should_return(uint32_t) { done = true; return 1; }
 uint32_t runtime_mul_cycles(uint32_t, uint32_t, uint32_t) { return 1u; }
-bool runtime_slice_yield(void) { return false; }
+bool runtime_slice_yield(void) {  // the caller resumes at the target
+    return mode == 2 && jitter() % 4u == 0u;
+}
 void runtime_trace_event_slow(uint32_t, uint32_t, uint32_t, uint32_t,
                               uint32_t) {}
+void runtime_live_transfer_slow(uint32_t, uint32_t, uint32_t) {}
 void runtime_dispatch_with_exchange(uint32_t pc) {
     std::printf("dispatched to %08X\n", pc); std::exit(1);
 }

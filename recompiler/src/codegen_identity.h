@@ -74,7 +74,10 @@ namespace ndsrecomp {
 //     RAM loads/stores also carries a block with one tick at its end,
 //     compiled only under NDS_BANK_RUNS (approximate ARM9 timing). Other
 //     builds compile exactly what version 5 emitted.
-inline constexpr unsigned kCodegenVersion = 6;
+// 7 — memory runs hold direct branches inside the body, so a loop iteration
+//     is one run, and jump straight into the run at their target. Still only
+//     under NDS_BANK_RUNS.
+inline constexpr unsigned kCodegenVersion = 7;
 
 // The string `--codegen-identity` prints and the shard provider identity
 // folds. Tagged so that a hash of it can never collide with a bare integer

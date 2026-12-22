@@ -1,6 +1,6 @@
 """Memory runs (codegen version 6) against the same code one instruction at a
-time: random ARM and Thumb programs, compiled both ways and executed over RAM,
-TCM, mirrors, window edges and non-RAM addresses."""
+time: random ARM and Thumb programs with loops, compiled both ways and executed
+over RAM, TCM, mirrors, window edges and non-RAM addresses."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import argparse
@@ -93,21 +93,97 @@ def thumb(i, n):
     return 0xC000 | R.randrange(2) << 11 | base() << 8 | R.randrange(1, 256)
 
 
+def writes_r7(w, is_thumb):
+    if is_thumb:
+        if w >> 12 in (0, 1, 2, 3):
+            return w >> 8 & 7 == 7 if w >> 13 == 1 else w & 7 == 7
+        if w >> 10 == 0x10 or w >> 12 in (5, 6, 7, 8):
+            return w & 7 == 7
+        if w >> 11 == 9 or w >> 12 == 9:
+            return w >> 8 & 7 == 7
+        if w >> 12 == 0xB:
+            return w >> 11 & 1 and w >> 7 & 1
+        return w >> 12 == 0xC and (w >> 8 & 7 == 7 or w >> 7 & 1)
+    if w >> 25 & 7 == 4:
+        return w >> 20 & 1 and w >> 7 & 1
+    if w >> 24 & 15 == 0 and w >> 4 & 15 == 9:
+        return w >> 16 & 15 == 7
+    return w >> 12 & 15 == 7
+
+
+def with_loops(code, is_thumb):
+    """Turns stretches of a program into counted loops on r7, which nothing
+    else then writes. No loop is inside another, and a branch that would skip
+    the count lands on it instead, so every program ends."""
+    n = len(code)
+    gen = thumb if is_thumb else arm
+    is_b = (lambda w: w >> 12 == 0xD) if is_thumb else (
+        lambda w: w >> 25 & 7 == 5)
+    for i in range(n):
+        while writes_r7(code[i], is_thumb):
+            code[i] = gen(i, n)
+    AL, GT, LE = 14, 12, 13
+
+    def branch(at, to, cond):
+        off = to - at - 2
+        if not is_thumb:
+            return cond << 28 | 0x0A000000 | off & 0xFFFFFF
+        return 0xE000 | off & 0x7FF if cond == AL else (
+            0xD000 | cond << 8 | off & 0xFF)
+
+    count = lambda k: 0x2700 | k if is_thumb else 0xE3A07000 | k
+    dec = 0x3F01 if is_thumb else 0xE2577001           # subs r7, r7, #1
+    code[0], at, closing = count(R.randrange(1, 6)), 1, set()
+    while at + 4 < n:
+        top = at + R.randrange(3)
+        end = top + R.choice([1, 2, 3, 5, 9, 14, 33])  # index of the back edge
+        if end + 1 >= n:
+            break
+        if end - top >= 2 and R.random() < .4:         # leaves at the top
+            code[top] = dec
+            code[top + 1] = branch(top + 1, end + 1, LE)
+            cuts.append(end + 1)
+            code[end] = branch(end, top, AL)
+            closing.add(top + 1)
+            fixed.update((top, top + 1, end))
+        else:                                          # leaves at the bottom
+            code[end - 1] = dec
+            code[end] = branch(end, top, GT)
+            closing.add(end)
+            fixed.update((end - 1, end))
+        code[end + 1] = count(R.randrange(1, 6))
+        fixed.add(end + 1)
+        at = end + 2
+    for i in range(n):
+        if is_b(code[i]) and i not in fixed:
+            off = code[i] & (0xFF if is_thumb else 0xFFFFFF)
+            if i + 2 + off in closing:
+                code[i] = branch(i, i + 1 + off,
+                                 code[i] >> 8 & 15 if is_thumb else code[i] >> 28)
+    return code
+
+
 image, entries, table = bytearray(), '', []
 for n in range(a.programs):
     is_thumb = n % 3 == 2
-    count = R.randrange(4, 60)
-    if is_thumb:
-        code = b''.join(thumb(i, count).to_bytes(2, 'little') for i in range(count))
-        code += (0x4770).to_bytes(2, 'little')
-    else:
-        code = b''.join(arm(i, count).to_bytes(4, 'little') for i in range(count))
-        code += (0xE12FFF1E).to_bytes(4, 'little')
+    count, width = R.randrange(4, 60), 2 if is_thumb else 4
+    code = [(thumb if is_thumb else arm)(i, count) for i in range(count)]
+    fixed = set()                                      # the loops' own code
+    # The finder ends a function at an unconditional branch: what follows is
+    # an entry of its own, and the recompiler merges the pieces again.
+    cuts = [0]
+    if n % 4 != 3:
+        code = with_loops(code, is_thumb)
+    code.append(0x4770 if is_thumb else 0xE12FFF1E)
+    code = b''.join(w.to_bytes(width, 'little') for w in code)
     at = BASE + n * SLOT
     image += code + bytes(SLOT - len(code))
     mode = 'thumb' if is_thumb else 'arm'
-    entries += (f'[[entry_point]]\naddr={at}\nmode="{mode}"\nname="p{n}"\n'
-                f'size={len(code)}\n')
+    for i, cut in enumerate(cuts):
+        end = cuts[i + 1] if i + 1 < len(cuts) else len(code) // width
+        entries += (f'[[entry_point]]\naddr={at + cut * width}\nmode="{mode}"\n'
+                    f'name="p{n}{"" if i == 0 else f"_{i}"}"\n'
+                    f'size={(end - cut) * width}\n')
     table.append((at, is_thumb, n))
 image = bytes(image)
 sha = hashlib.sha1(image).hexdigest()
@@ -117,12 +193,14 @@ sha = hashlib.sha1(image).hexdigest()
     f'size={len(image)}\nentry_pc={BASE}\nauthoritative_entry_points=true\n'
     f'[identity]\nsha1="{sha}"\n{entries}')
 subprocess.run([a.recompiler, '--config', work / 'runs.toml', '--bank',
-                'mem_runs', '--bin', work / 'runs.bin', '--out', work],
+                'mem_runs', '--validate-live-bytes',
+                '--coalesce-fallthroughs', '--bin', work / 'runs.bin', '--out', work],
                check=True, stdout=subprocess.DEVNULL)
 bodies = [f for f in work.glob('mem_runs*.c') if 'dispatch' not in f.name]
 text = ''.join(f.read_text() for f in bodies)
 runs = text.count('#if defined(NDS_BANK_RUNS)')
-assert runs > a.programs, f'only {runs} runs emitted'
+loops = len(re.findall(r'goto LM_', text))
+assert runs > a.programs and loops > a.programs, f'only {runs}, {loops}'
 names = {int(m[1], 16): m[2] for m in re.finditer(
     r'/\* (0x[0-9A-F]{8})  mode=[^\n]*\nvoid (\w+)\(void\)', text)}
 (work / 'mem_run_shims.inc').write_text(
@@ -158,4 +236,4 @@ assert len(want) > 3 * a.programs
 bad = [(g, w) for g, w in zip(got, want) if g != w]
 if bad or len(got) != len(want):
     raise SystemExit(f'{len(bad)} of {len(want)} differ, first: {bad[:3]}')
-print(f'{runs} runs, {len(want)} results equal')
+print(f'{runs} runs, {loops} direct entries, {len(want)} results equal')
