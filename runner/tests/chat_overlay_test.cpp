@@ -70,6 +70,38 @@ bool TestGlyphs() {
     return ok;
 }
 
+// Wide glyphs from a title's font: two cells each, never split by a row's
+// end, on taller rows.
+bool TestWide() {
+    bool ok = true;
+    nds_chat_set_wide_glyphs([](uint32_t cp, uint16_t rows[12]) {
+        for (int i = 0; i < 12; ++i) rows[i] = 0x7FF;
+        return cp == 0x3042;
+    });
+    uint16_t rows[12];
+    ok = require(nds_chat_wide_glyph(0x3042, rows) &&
+                     !nds_chat_wide_glyph(0x3044, rows) &&
+                     !nds_chat_wide_glyph('A', rows), "wide source") && ok;
+    std::string text = "a";
+    for (int i = 0; i < 60; ++i) text += "\xE3\x81\x82";
+    for (int width = 100; width < 112; ++width) {
+        std::vector<NdsChatOverlayRect> out;
+        NdsChatOverlayInput input;
+        input.open = true;
+        input.text = text;
+        input.cursor = text.size();
+        nds_chat_overlay_layout(width, 192, {Line("Ally", text.c_str(), 1000)},
+                                input, 1000, &out);
+        int glyph_rows = 0;
+        for (const auto& r : out) glyph_rows += r.w == 11 && r.h == 1;
+        ok = require(InScreen(out, width, 192), "wide text on screen") && ok;
+        ok = require(glyph_rows > 0 && glyph_rows % 12 == 0,
+                     "wide glyphs whole") && ok;
+    }
+    nds_chat_set_wide_glyphs(nullptr);
+    return ok;
+}
+
 bool TestLayout() {
     bool ok = true;
     std::vector<NdsChatOverlayRect> out;
@@ -204,6 +236,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     bool ok = TestGlyphs();
+    ok = TestWide() && ok;
     ok = TestLayout() && ok;
     ok = TestKeepClear() && ok;
     ok = TestEditing() && ok;

@@ -51,6 +51,18 @@ constexpr int64_t kNdsChatFadeMs = 1000;
 // Rows of the 8 glyph rows of `cp`, bit 4 = leftmost pixel.
 void nds_chat_glyph(uint32_t cp, uint8_t rows[8]);
 
+// Wide glyphs (kana, kanji) the built-in font lacks: 12 rows of 11 pixels,
+// bit 0 = leftmost, in a cell twice as wide. A title that has such a font
+// sets a source (any thread may call it; false: no glyph for `cp`); the chat
+// and the close prompt then draw what it has from U+2000 up, with taller
+// lines where one shows.
+using NdsWideGlyphSource = bool (*)(uint32_t cp, uint16_t rows[12]);
+constexpr int kNdsWideGlyphWidth = 11;
+constexpr int kNdsWideGlyphHeight = 12;
+constexpr int kNdsChatWideCellHeight = 13;
+void nds_chat_set_wide_glyphs(NdsWideGlyphSource source);
+bool nds_chat_wide_glyph(uint32_t cp, uint16_t rows[12]);
+
 // Lays out `lines` (oldest first) and `input` over a `width` x `height`
 // screen at time `now_ms` (steady_clock ms), clear of the rightmost
 // `keep_clear` pixels. Appends to `out`.

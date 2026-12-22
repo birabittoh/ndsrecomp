@@ -584,7 +584,7 @@ void nds_companion_qr_rects(int width, int height,
     const int quiet = 3;  // modules of white around the code
     const int span = n + 2 * quiet;
     int m = (height - 16) / span;
-    if (m > 4) m = 4;
+    if (m > 2) m = 2;  // under half the screen's height; the window scales it up
     if (m < 1) m = 1;
     const int size = span * m;
     const int x0 = width - size - 8 > 0 ? width - size - 8 : 0;

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 namespace {
 
@@ -227,6 +228,10 @@ constexpr int kPad = 2;  // inside a background, left of the first glyph
 constexpr int kIdleRows = 6;
 constexpr int kOpenHistoryRows = 10;
 
+// The second cell of a wide glyph (nds_chat_wide_glyph).
+constexpr uint32_t kTail = 0;
+constexpr uint32_t kWideSpace = 0x3000;
+
 struct Cell {
     uint32_t cp = ' ';
     uint32_t color = kWhite;
@@ -247,6 +252,8 @@ void AppendUtf8(const std::string& text, uint32_t color, Row* out) {
         for (size_t k = 1; k < len; ++k)
             cp = (cp << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3Fu);
         out->push_back(Cell{cp, color});
+        uint16_t wide[kNdsWideGlyphHeight];
+        if (nds_chat_wide_glyph(cp, wide)) out->push_back(Cell{kTail, color});
         i += len;
     }
 }
@@ -258,12 +265,14 @@ void Wrap(const Row& cells, int cols, std::vector<Row>* rows) {
     size_t start = 0;
     while (start < cells.size()) {
         size_t end = std::min(cells.size(), start + size_t(cols));
+        if (end < cells.size() && cells[end].cp == kTail) --end;
         size_t next = end;
         if (end < cells.size()) {
             for (size_t k = end; k > start + size_t(cols) / 2; --k) {
-                if (cells[k].cp == ' ') {
+                if (cells[k].cp == ' ' || cells[k].cp == kWideSpace) {
                     end = k;
                     next = k + 1;
+                    if (next < cells.size() && cells[next].cp == kTail) ++next;
                     break;
                 }
             }
@@ -279,13 +288,36 @@ uint32_t Fade(uint32_t argb, double alpha) {
     return (std::min<uint32_t>(a, 255u) << 24) | (argb & 0x00FFFFFFu);
 }
 
-void DrawRow(const Row& row, int x, int y, double alpha,
+bool HasWide(const Row& row) {
+    return std::any_of(row.begin(), row.end(),
+                       [](const Cell& c) { return c.cp == kTail; });
+}
+
+// `drop`: how far the small glyphs sit below the row's top, in a taller row.
+void DrawRow(const Row& row, int x, int y, int drop, double alpha,
              std::vector<NdsChatOverlayRect>* out) {
     for (size_t i = 0; i < row.size(); ++i) {
-        uint8_t bits[8];
-        nds_chat_glyph(row[i].cp, bits);
+        if (row[i].cp == kTail) continue;
         const int gx = x + int(i) * kNdsChatCellWidth;
         const uint32_t color = Fade(row[i].color, alpha);
+        uint16_t wide[kNdsWideGlyphHeight];
+        if (i + 1 < row.size() && row[i + 1].cp == kTail &&
+            nds_chat_wide_glyph(row[i].cp, wide)) {
+            for (int gy = 0; gy < kNdsWideGlyphHeight; ++gy) {
+                for (int px = 0; px < kNdsWideGlyphWidth;) {
+                    if (!(wide[gy] >> px & 1)) { ++px; continue; }
+                    int run = 1;
+                    while (px + run < kNdsWideGlyphWidth &&
+                           (wide[gy] >> (px + run) & 1))
+                        ++run;
+                    out->push_back({gx + px, y + gy, run, 1, color});
+                    px += run;
+                }
+            }
+            continue;
+        }
+        uint8_t bits[8];
+        nds_chat_glyph(row[i].cp, bits);
         for (int gy = 0; gy < 8; ++gy) {
             // Runs of set pixels, one rect each.
             for (int px = 0; px < 5;) {
@@ -293,7 +325,7 @@ void DrawRow(const Row& row, int x, int y, double alpha,
                 int run = 1;
                 while (px + run < 5 && (bits[gy] & (0x10u >> (px + run))))
                     ++run;
-                out->push_back({gx + px, y + 1 + gy, run, 1, color});
+                out->push_back({gx + px, y + drop + 1 + gy, run, 1, color});
                 px += run;
             }
         }
@@ -314,6 +346,7 @@ void LineCells(const NdsChatLine& line, Row* cells) {
 std::mutex g_input_mutex;
 NdsChatOverlayInput g_input;
 std::atomic<NdsChatScaleSource> g_scale_source{nullptr};
+std::atomic<NdsWideGlyphSource> g_wide_glyphs{nullptr};
 
 }  // namespace
 
@@ -327,6 +360,17 @@ double nds_chat_overlay_scale() {
     const double scale = source ? source() : 1.0;
     if (!(scale > 0.25)) return 0.25;  // also NaN
     return scale < 1.0 ? scale : 1.0;
+}
+
+void nds_chat_set_wide_glyphs(NdsWideGlyphSource source) {
+    g_wide_glyphs.store(source, std::memory_order_release);
+}
+
+bool nds_chat_wide_glyph(uint32_t cp, uint16_t rows[12]) {
+    if (cp < 0x2000) return false;
+    const NdsWideGlyphSource source =
+        g_wide_glyphs.load(std::memory_order_acquire);
+    return source && source(cp, rows);
 }
 
 void nds_chat_glyph(uint32_t cp, uint8_t rows[8]) {
@@ -474,7 +518,7 @@ void nds_chat_overlay_layout(int width, int height,
     const int reserve = keep_clear <= 0 ? 0 : keep_clear;
     const int cols =
         (width - 2 * kMargin - kPad - 1 - reserve) / kNdsChatCellWidth;
-    const int max_rows = (height - 2 * kMargin) / kNdsChatCellHeight;
+    int max_rows = (height - 2 * kMargin) / kNdsChatCellHeight;
     if (cols < 8 || max_rows < 2) return;
 
     // History rows, newest last, each with its fade.
@@ -512,6 +556,18 @@ void nds_chat_overlay_layout(int width, int height,
         AppendUtf8(input.text.substr(0, split), kWhite, &cells);
         cursor_cell = cells.size();
         AppendUtf8(input.text.substr(split), kWhite, &cells);
+        // A wide glyph that a row's end would split moves to the next row.
+        Row flowed;
+        size_t cursor = 0;
+        for (size_t i = 0; i < cells.size(); ++i) {
+            if (i + 1 < cells.size() && cells[i + 1].cp == kTail &&
+                flowed.size() % size_t(cols) == size_t(cols) - 1)
+                flowed.push_back(Cell{' ', kWhite});
+            if (i == cursor_cell) cursor = flowed.size();
+            flowed.push_back(cells[i]);
+        }
+        cursor_cell = cursor_cell < cells.size() ? cursor : flowed.size();
+        cells = std::move(flowed);
         // Hard breaks, so the cursor's cell is simple to place; one more
         // cell for a cursor at the very end.
         for (size_t s = 0; s <= cells.size(); s += size_t(cols)) {
@@ -520,6 +576,14 @@ void nds_chat_overlay_layout(int width, int height,
             if (e == cells.size() && (e - s) < size_t(cols)) break;
         }
     }
+
+    // Taller rows when a wide glyph shows.
+    bool wide = false;
+    for (const Shown& s : history) wide = wide || HasWide(s.row);
+    for (const Row& r : input_rows) wide = wide || HasWide(r);
+    const int cell_h = wide ? kNdsChatWideCellHeight : kNdsChatCellHeight;
+    const int drop = wide ? 2 : 0;
+    max_rows = (height - 2 * kMargin) / cell_h;
 
     // Keep everything on screen: input rows first (the last ones, if a
     // tiny screen cannot hold them all), then the newest history.
@@ -532,36 +596,36 @@ void nds_chat_overlay_layout(int width, int height,
     if (total == 0) return;
 
     const int x = kMargin;
-    int y = height - kMargin - total * kNdsChatCellHeight;
+    int y = height - kMargin - total * cell_h;
     const int panel_w = kPad + cols * kNdsChatCellWidth + 1;
     if (input.open) {
         if (!history.empty())
             out->push_back({x, y, panel_w,
-                            int(history.size()) * kNdsChatCellHeight,
+                            int(history.size()) * cell_h,
                             kPanelBack});
-        out->push_back({x, y + int(history.size()) * kNdsChatCellHeight,
-                        panel_w, input_count * kNdsChatCellHeight,
+        out->push_back({x, y + int(history.size()) * cell_h,
+                        panel_w, input_count * cell_h,
                         kInputBack});
     }
     for (const Shown& s : history) {
         if (!input.open && !s.row.empty())
             out->push_back({x, y,
                             kPad + int(s.row.size()) * kNdsChatCellWidth + 1,
-                            kNdsChatCellHeight, Fade(kLineBack, s.alpha)});
-        DrawRow(s.row, x + kPad, y, s.alpha, out);
-        y += kNdsChatCellHeight;
+                            cell_h, Fade(kLineBack, s.alpha)});
+        DrawRow(s.row, x + kPad, y, drop, s.alpha, out);
+        y += cell_h;
     }
     for (int r = 0; r < input_count; ++r) {
         const size_t row_index = size_t(r) + input_skipped;
-        DrawRow(input_rows[row_index], x + kPad, y, 1.0, out);
+        DrawRow(input_rows[row_index], x + kPad, y, drop, 1.0, out);
         // Blinking bar left of the cursor's cell.
         if ((now_ms / 500) % 2 == 0 &&
             cursor_cell / size_t(cols) == row_index) {
             const int cx = x + kPad +
                 int(cursor_cell % size_t(cols)) * kNdsChatCellWidth - 1;
-            out->push_back({std::max(cx, x), y + 1, 1, 8, kCursor});
+            out->push_back({std::max(cx, x), y + 1, 1, cell_h - 1, kCursor});
         }
-        y += kNdsChatCellHeight;
+        y += cell_h;
     }
 }
 

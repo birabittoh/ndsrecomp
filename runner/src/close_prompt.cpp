@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <mutex>
 #include <string>
@@ -90,9 +91,15 @@ std::atomic<bool> g_ready{false};
 
 // ---- layout -----------------------------------------------------------------
 
-// `text` (UTF-8) as codepoints, one per cell.
-std::vector<uint32_t> Decode(const std::string& text) {
-    std::vector<uint32_t> out;
+// A line of text as codepoints, one per cell; a wide glyph (chat_overlay.h's
+// nds_chat_wide_glyph) takes two, the second kTail.
+using Line = std::vector<uint32_t>;
+constexpr uint32_t kTail = 0;
+constexpr uint32_t kWideSpace = 0x3000;
+
+// `text` (UTF-8) as a line.
+Line Decode(const std::string& text) {
+    Line out;
     for (size_t i = 0; i < text.size();) {
         const unsigned char c = static_cast<unsigned char>(text[i]);
         uint32_t cp = c;
@@ -104,47 +111,63 @@ std::vector<uint32_t> Decode(const std::string& text) {
         for (size_t k = 1; k < len; ++k)
             cp = (cp << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3Fu);
         out.push_back(cp);
+        uint16_t wide[kNdsWideGlyphHeight];
+        if (nds_chat_wide_glyph(cp, wide)) out.push_back(kTail);
         i += len;
     }
     return out;
 }
 
-// The cells of `text`.
-int Cells(const std::string& text) { return static_cast<int>(Decode(text).size()); }
+bool HasWide(const Line& line) {
+    return std::find(line.begin(), line.end(), kTail) != line.end();
+}
 
-// A piece of `text` of `cells` cells from cell `from`, as UTF-8.
-std::string Slice(const std::string& text, size_t from, size_t cells) {
-    size_t i = 0, cell = 0;
-    auto advance = [&](size_t at) {
-        const unsigned char c = static_cast<unsigned char>(text[at]);
-        size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
-        return std::min(len, text.size() - at);
-    };
-    while (i < text.size() && cell < from) { i += advance(i); ++cell; }
-    const size_t begin = i;
-    while (i < text.size() && cell < from + cells) { i += advance(i); ++cell; }
-    return text.substr(begin, i - begin);
+// The heights the text takes, from whether any of it is wide glyphs.
+struct Metrics {
+    int cell;   // a line's
+    int glyph;  // a glyph's
+    int row;    // a button's
+};
+Metrics MetricsFor(bool wide) {
+    return wide ? Metrics{kNdsWideGlyphHeight + 2, kNdsWideGlyphHeight, 16}
+                : Metrics{kCellHeight, 7, kRowHeight};
+}
+
+// Characters a Japanese line does not start with.
+bool NotAtStart(uint32_t cp) {
+    for (const uint32_t c : {0x3001u, 0x3002u, 0xFF01u, 0xFF1Fu, 0x2026u, 0x30FCu})
+        if (cp == c) return true;
+    return false;
 }
 
 // Wraps `text` into pieces of at most `columns` cells, breaking at the last
 // space of a piece when there is one in its second half (as the chat does).
-void Wrap(const std::string& text, int columns, std::vector<std::string>* pieces) {
+void Wrap(const Line& text, int columns, std::vector<Line>* pieces) {
     pieces->clear();
-    const std::vector<uint32_t> cps = Decode(text);
-    const size_t total = cps.size();
+    const size_t total = text.size();
     size_t start = 0;
     while (start < total) {
         size_t end = std::min(total, start + static_cast<size_t>(columns));
+        if (end < total && text[end] == kTail) --end;
         size_t next = end;
         if (end < total) {
+            bool space = false;
             for (size_t k = end; k > start + static_cast<size_t>(columns) / 2; --k)
-                if (cps[k] == ' ') {
+                if (text[k] == ' ' || text[k] == kWideSpace) {
                     end = k;
                     next = k + 1;
+                    if (next < total && text[next] == kTail) ++next;
+                    space = true;
                     break;
                 }
+            // One character goes down with the punctuation after it.
+            if (!space && NotAtStart(text[end]) && end > start + 4) {
+                end -= text[end - 1] == kTail ? 2 : 1;
+                next = end;
+            }
         }
-        pieces->push_back(Slice(text, start, end - start));
+        pieces->emplace_back(text.begin() + static_cast<std::ptrdiff_t>(start),
+                             text.begin() + static_cast<std::ptrdiff_t>(end));
         start = next;
     }
     if (pieces->empty()) pieces->emplace_back();
@@ -152,40 +175,56 @@ void Wrap(const std::string& text, int columns, std::vector<std::string>* pieces
 
 // The question's lines wrapped to at most `columns` cells each.
 void WrapAll(const std::vector<std::string>& lines, int columns,
-             std::vector<std::string>* out) {
+             std::vector<Line>* out) {
     out->clear();
     for (const std::string& line : lines) {
-        std::vector<std::string> pieces;
-        Wrap(line, columns, &pieces);
-        for (std::string& piece : pieces) out->push_back(std::move(piece));
+        std::vector<Line> pieces;
+        Wrap(Decode(line), columns, &pieces);
+        for (Line& piece : pieces) out->push_back(std::move(piece));
     }
     if (out->empty()) out->emplace_back();
 }
 
-int Longest(const std::vector<std::string>& lines) {
-    int length = 0;
-    for (const std::string& line : lines)
-        length = std::max(length, Cells(line));
-    return length;
+int Longest(const std::vector<Line>& lines) {
+    size_t length = 0;
+    for (const Line& line : lines) length = std::max(length, line.size());
+    return static_cast<int>(length);
 }
 
-// `text`'s pixels as rects: one per run of set pixels in a glyph row.
-void AppendText(const std::string& text, uint32_t color, int x, int y,
+// A glyph row's runs of set pixels as rects; `set(px)` for `width` pixels.
+template <typename Set>
+void AppendRuns(int width, Set set, uint32_t color, int x, int y,
                 std::vector<NdsClosePromptRect>* out) {
-    const std::vector<uint32_t> cps = Decode(text);
-    for (size_t i = 0; i < cps.size(); ++i) {
-        uint8_t rows[8];
-        nds_chat_glyph(cps[i], rows);
+    for (int px = 0; px < width;) {
+        if (!set(px)) { ++px; continue; }
+        int run = 1;
+        while (px + run < width && set(px + run)) ++run;
+        out->push_back({x + px, y, run, 1, color});
+        px += run;
+    }
+}
+
+// `text`'s pixels as rects, in a line of `m`'s glyph height from `y`.
+void AppendText(const Line& text, const Metrics& m, uint32_t color, int x, int y,
+                std::vector<NdsClosePromptRect>* out) {
+    const int drop = m.glyph > 7 ? 3 : 0;  // the small glyphs on the wide ones' line
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == kTail) continue;
         const int gx = x + static_cast<int>(i) * kCellWidth;
-        for (int gy = 0; gy < 7; ++gy) {
-            for (int px = 0; px < 5;) {
-                if (!(rows[gy] & (0x10u >> px))) { ++px; continue; }
-                int run = 1;
-                while (px + run < 5 && (rows[gy] & (0x10u >> (px + run)))) ++run;
-                out->push_back({gx + px, y + gy, run, 1, color});
-                px += run;
-            }
+        uint16_t wide[kNdsWideGlyphHeight];
+        if (i + 1 < text.size() && text[i + 1] == kTail &&
+            nds_chat_wide_glyph(text[i], wide)) {
+            for (int gy = 0; gy < kNdsWideGlyphHeight; ++gy)
+                AppendRuns(kNdsWideGlyphWidth,
+                           [&](int px) { return (wide[gy] >> px & 1) != 0; },
+                           color, gx, y + gy, out);
+            continue;
         }
+        uint8_t rows[8];
+        nds_chat_glyph(text[i], rows);
+        for (int gy = 0; gy < 7; ++gy)
+            AppendRuns(5, [&](int px) { return (rows[gy] & (0x10u >> px)) != 0; },
+                       color, gx, y + drop + gy, out);
     }
 }
 
@@ -220,7 +259,7 @@ void Layout(State& s, int width) {
 
     // The question's lines as wide as the screen allows, then as narrow as they
     // need: what does not fit twice is wrapped again rather than run off it.
-    std::vector<std::string> lines;
+    std::vector<Line> lines;
     const std::vector<std::string>& asked = Asked(s);
     WrapAll(asked, room / kCellWidth, &lines);
     int content = Longest(lines) * kCellWidth + 2 * kPad;
@@ -231,11 +270,15 @@ void Layout(State& s, int width) {
     }
 
     const std::vector<Button> buttons = Buttons(s);
-    const int text_height = static_cast<int>(lines.size()) * kCellHeight;
+    bool wide = false;
+    for (const Line& line : lines) wide = wide || HasWide(line);
+    for (const Button& button : buttons) wide = wide || HasWide(Decode(button.label));
+    const Metrics m = MetricsFor(wide);
+    const int text_height = static_cast<int>(lines.size()) * m.cell;
     const int panel_width = content + 2 * kPad;
     int height = kPad + text_height + kRowGap;
     for (size_t i = 0; i < buttons.size(); ++i)
-        height += (i ? kRowGap : 0) + kRowHeight + kPad;
+        height += (i ? kRowGap : 0) + m.row + kPad;
 
     const int x = std::max((width - panel_width) / 2, 0);
     const int y = std::max((kScreenHeight - height) / 2, 0);
@@ -254,9 +297,9 @@ void Layout(State& s, int width) {
 
     // The question, its wrapped lines in order.
     int pen = y + kPad;
-    for (const std::string& line : lines) {
-        AppendText(line, kText, x + kPad, pen, &s.rects);
-        pen += kCellHeight;
+    for (const Line& line : lines) {
+        AppendText(line, m, kText, x + kPad, pen, &s.rects);
+        pen += m.cell;
     }
 
     int cursor = y + kPad + text_height + kRowGap;
@@ -264,14 +307,16 @@ void Layout(State& s, int width) {
         const bool picked = s.row == static_cast<int>(buttons[i].row);  // a row's own value
         const uint32_t back = picked ? kPickedBack : kRowBack;
         const NdsClosePromptRect band{x + kPad, cursor, panel_width - 2 * kPad,
-                                      kRowHeight};
+                                      m.row};
         s.rects.push_back({band.x, band.y, band.w, band.h, back});
         // The label centred on the row, as a menu's entries are.
-        const int pen = band.x + std::max((band.w - Cells(buttons[i].label) * kCellWidth) / 2, 1);
-        AppendText(buttons[i].label, picked ? kPickedText : kText,
-                   pen, cursor + (kRowHeight - 7) / 2, &s.rects);
+        const Line label = Decode(buttons[i].label);
+        const int pen = band.x +
+            std::max((band.w - static_cast<int>(label.size()) * kCellWidth) / 2, 1);
+        AppendText(label, m, picked ? kPickedText : kText,
+                   pen, cursor + (m.row - m.glyph) / 2, &s.rects);
         s.bands.push_back({buttons[i].row, band});
-        cursor += kRowHeight + (i + 1 < buttons.size() ? kRowGap : 0);
+        cursor += m.row + (i + 1 < buttons.size() ? kRowGap : 0);
     }
 }
 
@@ -314,14 +359,15 @@ void LayoutBadge(const Badge& b, int width, std::vector<NdsClosePromptRect>* out
 }
 
 void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* out) {
-    const std::string label = s.prompt.saving.empty() ? "Saving..." : s.prompt.saving;
+    const Line label = Decode(s.prompt.saving.empty() ? "Saving..." : s.prompt.saving);
+    const Metrics m = MetricsFor(HasWide(label));
     const bool anim = !s.prompt.frames.empty() && s.prompt.frame_w > 0 && s.prompt.frame_h > 0;
     const int scale = std::max(s.prompt.frame_scale, 1);
-    const int text_w = std::max(Cells(label) * kCellWidth,
+    const int text_w = std::max(static_cast<int>(label.size()) * kCellWidth,
                                 anim ? s.prompt.frame_w * scale : 0);
     const int spinner = anim ? s.prompt.frame_h * scale : 20;
     const int panel_w = std::max(text_w, spinner) + 4 * kPad;
-    const int panel_h = kPad * 3 + spinner + kCellHeight;
+    const int panel_h = kPad * 3 + spinner + m.cell;
     const int x = std::max((width - panel_w) / 2, 0);
     const int y = std::max((kScreenHeight - panel_h) / 2, 0);
     out->clear();
@@ -338,7 +384,7 @@ void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* ou
         const int ox = x + (panel_w - s.prompt.frame_w * scale) / 2, oy = y + kPad;
         for (const NdsClosePromptRect& r : shown->rects)
             out->push_back({ox + r.x * scale, oy + r.y * scale, r.w * scale, r.h * scale, r.argb});
-        AppendText(label, kText, x + (panel_w - text_w) / 2, y + panel_h - kPad - 7, out);
+        AppendText(label, m, kText, x + (panel_w - text_w) / 2, y + panel_h - kPad - m.glyph, out);
         return;
     }
 
@@ -354,7 +400,7 @@ void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* ou
         const uint32_t color = behind < 3 ? shade[behind] : shade[3];
         out->push_back({cx + kDx[i] * 7 - 2, cy + kDy[i] * 7 - 2, 4, 4, color});
     }
-    AppendText(label, kText, x + (panel_w - text_w) / 2, y + panel_h - kPad - 7, out);
+    AppendText(label, m, kText, x + (panel_w - text_w) / 2, y + panel_h - kPad - m.glyph, out);
 }
 
 // Moves the highlight `delta` rows, wrapping (a list of one stays where it is).
