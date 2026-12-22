@@ -191,6 +191,10 @@ struct NdsIoPeripheralSaveState {
     uint32_t backup_addr = 0;
     uint8_t backup_dirty = 0;
     uint8_t backup_persistence_detached = 0;
+    // The title's save blocks (save_blocks.h), those in the save and the
+    // running game's; empty without any.
+    std::vector<uint8_t> save_blocks;
+    std::vector<uint8_t> live_save_blocks;
 
     uint16_t spicnt = 0;
     uint8_t spi_response = 0;

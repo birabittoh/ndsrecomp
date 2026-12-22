@@ -793,6 +793,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/live_overlay.cpp
     src/live_overlay_platform.cpp
     src/battery_save.cpp
+    src/save_blocks.cpp
     src/firmware_state.cpp
     src/generated_firmware.cpp
     src/firmware_user_settings.cpp
@@ -1991,14 +1992,23 @@ ndsrecomp_link_tomlpp(frontend_config_test)
 
   add_executable(battery_save_test
       tests/battery_save_test.cpp
-      src/battery_save.cpp)
+      src/battery_save.cpp
+      src/save_blocks.cpp)
   target_include_directories(battery_save_test PRIVATE src)
   add_test(NAME battery_save_test COMMAND battery_save_test)
+
+  add_executable(save_blocks_test
+      tests/save_blocks_test.cpp
+      src/battery_save.cpp
+      src/save_blocks.cpp)
+  target_include_directories(save_blocks_test PRIVATE src)
+  add_test(NAME save_blocks_test COMMAND save_blocks_test)
 
   add_executable(firmware_state_test
       tests/firmware_state_test.cpp
       src/firmware_state.cpp
-      src/battery_save.cpp)
+      src/battery_save.cpp
+      src/save_blocks.cpp)
   target_include_directories(firmware_state_test PRIVATE src)
   add_test(NAME firmware_state_test COMMAND firmware_state_test)
 

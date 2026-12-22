@@ -829,6 +829,8 @@ NdsIoPeripheralSaveState patterned_peripherals(uint32_t seed, uint64_t now) {
     out.backup_status = 0x02u;
     out.backup_addr = seed + 0x100u;
     out.backup_dirty = 1u;
+    out.save_blocks = {static_cast<uint8_t>(seed), 2u, 3u};
+    out.live_save_blocks = {4u, static_cast<uint8_t>(seed)};
     out.spicnt = 0x8180u;
     out.spi_response = static_cast<uint8_t>(seed + 5u);
     out.spi_deadline = now + 300u + seed;
@@ -894,6 +896,8 @@ bool same_peripherals(const NdsIoPeripheralSaveState& a,
         a.backup_status == b.backup_status &&
         a.backup_addr == b.backup_addr && a.backup_dirty == b.backup_dirty &&
         a.backup_persistence_detached == b.backup_persistence_detached &&
+        a.save_blocks == b.save_blocks &&
+        a.live_save_blocks == b.live_save_blocks &&
         a.spicnt == b.spicnt && a.spi_response == b.spi_response &&
         a.spi_deadline == b.spi_deadline &&
         a.firmware_data == b.firmware_data &&

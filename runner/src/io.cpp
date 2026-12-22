@@ -18,6 +18,7 @@
 
 #include "battery_save.h"
 #include "cart_backup.h"
+#include "save_blocks.h"
 #include "state.h"
 #include "scheduler.h"
 #include "savestate.h"
@@ -138,6 +139,9 @@ uint8_t  g_cart_ir_cmd = 0;
 std::string g_cart_save_path;
 bool g_cart_persistence_detached = false;
 bool g_cart_detached_warning_emitted = false;
+// The title's blocks (title_save.h): in the save, and the running game's.
+NdsSaveBlocks g_save_blocks;
+NdsSaveBlocks g_live_save_blocks;
 
 uint32_t load_le32(const uint8_t* p) {
     return uint32_t{p[0]} | (uint32_t{p[1]} << 8u) |
@@ -1874,6 +1878,7 @@ void nds_io_reset() {
     g_auxspi_hold = false; g_auxspi_pos = 0;
     g_auxspi_deadline = UINT64_MAX;
     nds_cart_backup_reset_command(g_cart_backup);
+    g_live_save_blocks.clear();
     g_cart_ir_cmd = 0;   // melonDS CartRetailIR::Reset; the IR-ness itself
                          // is cartridge identity and survives reset
     g_divcnt = 0; g_div_deadline = UINT64_MAX;
@@ -2033,17 +2038,37 @@ bool nds_io_load_cartridge(const uint8_t* rom, uint32_t rom_size,
         g_cart_detached_warning_emitted = false;
         if (!g_cart_save_path.empty()) {
             std::string error;
-            switch (nds_battery_save_load_exact(
+            std::vector<uint8_t> tail;
+            g_save_blocks.clear();
+            switch (nds_battery_save_load_blocks(
                     g_cart_save_path, g_cart_backup.sram.data(),
-                    g_cart_backup.sram.size(), &error)) {
-                case NdsBatterySaveLoadResult::Loaded:
+                    g_cart_backup.sram.size(), &tail, &error)) {
+                case NdsBatterySaveLoadResult::Loaded: {
                     std::fprintf(stderr,
                                  "[save] loaded %zu bytes from %s\n",
-                                 g_cart_backup.sram.size(),
+                                 g_cart_backup.sram.size() + tail.size(),
                                  g_cart_save_path.c_str());
-                    nds_title_save_observe(g_cart_backup.sram.data(),
-                                           g_cart_backup.sram.size());
+                    if (nds_save_blocks_decode(tail.data(), tail.size(),
+                                               &g_save_blocks) ==
+                        NdsSaveBlocksResult::Damaged) {
+                        // The next save writes the file without them.
+                        const std::string kept = g_cart_save_path + ".damaged";
+                        std::string kept_error;
+                        std::vector<uint8_t> whole(g_cart_backup.sram);
+                        whole.insert(whole.end(), tail.begin(), tail.end());
+                        const bool ok = nds_battery_save_write_atomic(
+                            kept, whole.data(), whole.size(), &kept_error);
+                        std::fprintf(stderr,
+                                     "[save] the data after the save is damaged "
+                                     "or newer, ignored; %s %s\n",
+                                     ok ? "the file is kept as"
+                                        : "could not copy the file to",
+                                     kept.c_str());
+                    }
+                    const std::vector<uint8_t> file = nds_io_cartridge_save_file();
+                    nds_title_save_observe(file.data(), file.size());
                     break;
+                }
                 case NdsBatterySaveLoadResult::Missing:
                     std::fprintf(stderr,
                                  "[save] new cartridge save: %s\n",
@@ -2239,7 +2264,7 @@ void queue_cartridge_save() {
     SaveWriter& w = save_writer();
     {
         std::lock_guard<std::mutex> lock(w.queue_mutex);
-        w.pending.assign(g_cart_backup.sram.begin(), g_cart_backup.sram.end());
+        w.pending = nds_io_cartridge_save_file();
         w.pending_path = g_cart_save_path;
         w.pending_seq = ++w.next_seq;
         w.has_pending = true;
@@ -2273,8 +2298,9 @@ bool nds_io_flush_cartridge_save() {
     bool ok = true;
     if (g_cart_backup.dirty && !g_cart_save_path.empty()) {
         if (cartridge_save_attached()) {
-            ok = write_cartridge_image(g_cart_save_path, g_cart_backup.sram.data(),
-                                       g_cart_backup.sram.size(), ++w.next_seq);
+            const std::vector<uint8_t> file = nds_io_cartridge_save_file();
+            ok = write_cartridge_image(g_cart_save_path, file.data(), file.size(),
+                                       ++w.next_seq);
             if (ok) g_cart_backup.dirty = false;
         }
     } else if (queued_seq != 0) {
@@ -2291,15 +2317,52 @@ const char* nds_io_cartridge_save_path() {
     return g_cart_save_path.c_str();
 }
 
+std::vector<uint8_t> nds_io_cartridge_save_file() {
+    std::vector<uint8_t> file = g_cart_backup.sram;
+    if (file.empty()) return file;
+    const std::vector<uint8_t> blocks = nds_save_blocks_encode(g_save_blocks);
+    file.insert(file.end(), blocks.begin(), blocks.end());
+    return file;
+}
+
+bool nds_title_save_block_get(const std::string& name,
+                              std::vector<uint8_t>* data) {
+    const auto it = g_live_save_blocks.find(name);
+    if (it == g_live_save_blocks.end()) return false;
+    *data = it->second;
+    return true;
+}
+
+void nds_title_save_block_set(const std::string& name,
+                              const std::vector<uint8_t>& data) {
+    if (data.empty()) g_live_save_blocks.erase(name);
+    else g_live_save_blocks[name] = data;
+}
+
+void nds_title_save_blocks_store() {
+    if (g_save_blocks == g_live_save_blocks) return;
+    g_save_blocks = g_live_save_blocks;
+    g_cart_backup.dirty = true;
+}
+
+void nds_title_save_blocks_load() { g_live_save_blocks = g_save_blocks; }
+
+void nds_title_save_blocks_clear() { g_live_save_blocks.clear(); }
+
 bool nds_io_replace_cartridge_save(const uint8_t* data, uint32_t size,
                                    std::string* error) {
-    if (g_cart_backup.sram.empty() || size != g_cart_backup.sram.size()) {
+    const size_t chip = g_cart_backup.sram.size();
+    NdsSaveBlocks blocks;
+    if (chip == 0u || size < chip ||
+        (size > chip && nds_save_blocks_decode(data + chip, size - chip, &blocks) !=
+                            NdsSaveBlocksResult::Loaded)) {
         if (error)
             *error = "the save must be " +
                      std::to_string(g_cart_backup.sram.size()) + " bytes";
         return false;
     }
-    std::copy(data, data + size, g_cart_backup.sram.begin());
+    std::copy(data, data + chip, g_cart_backup.sram.begin());
+    g_save_blocks = std::move(blocks);
     g_cart_backup.dirty = true;
     // A save the player picked is the canonical one again, even after a
     // historical savestate load detached this session from the file.
@@ -3045,6 +3108,8 @@ bool io_peripheral_savestate_export(NdsIoPeripheralSaveState* out) {
     out->backup_dirty = g_cart_backup.dirty ? 1u : 0u;
     out->backup_persistence_detached =
         g_cart_persistence_detached ? 1u : 0u;
+    out->save_blocks = nds_save_blocks_encode(g_save_blocks);
+    out->live_save_blocks = nds_save_blocks_encode(g_live_save_blocks);
 
     out->spicnt = g_spicnt;
     out->spi_response = g_spi_resp;
@@ -3112,6 +3177,12 @@ bool io_peripheral_savestate_validate(const NdsIoPeripheralSaveState& in,
         in.backup_size > 64u * 1024u * 1024u ||
         in.backup_data.size() != in.backup_size)
         return fail("savestate cartridge backup geometry is invalid");
+    NdsSaveBlocks blocks;
+    for (const std::vector<uint8_t>* bytes : {&in.save_blocks, &in.live_save_blocks})
+        if (!bytes->empty() &&
+            nds_save_blocks_decode(bytes->data(), bytes->size(), &blocks) !=
+                NdsSaveBlocksResult::Loaded)
+            return fail("savestate title save blocks are invalid");
 
     // These immutable values are derived from the exact ROM/configuration and
     // loaded firmware. A state may restore protocol phase, but it may not
@@ -3177,6 +3248,10 @@ bool io_peripheral_savestate_import(const NdsIoPeripheralSaveState& in,
     g_cart_backup.dirty = in.backup_dirty != 0u;
     g_cart_persistence_detached =
         in.backup_persistence_detached != 0u;
+    nds_save_blocks_decode(in.save_blocks.data(), in.save_blocks.size(),
+                           &g_save_blocks);
+    nds_save_blocks_decode(in.live_save_blocks.data(),
+                           in.live_save_blocks.size(), &g_live_save_blocks);
     g_cart_detached_warning_emitted = false;
 
     g_spicnt = in.spicnt;

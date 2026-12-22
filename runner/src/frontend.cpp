@@ -1971,11 +1971,10 @@ std::string title_save_import(const std::string& path,
 
 std::string title_save_export(const std::string& path) {
     nds_io_flush_cartridge_save();
-    const uint8_t* data = nullptr;
-    uint32_t size = 0;
-    bool dirty = false;
-    if (!nds_io_cartridge_save_snapshot(&data, &size, &dirty))
-        return "No save to export";
+    const std::vector<uint8_t> file = nds_io_cartridge_save_file();
+    if (file.empty()) return "No save to export";
+    const uint8_t* data = file.data();
+    const size_t size = file.size();
 #if defined(NDS_HAVE_SDL3)
     // A URI cannot be written beside and renamed over, so no atomic write.
     if (title_save_is_uri(path)) {

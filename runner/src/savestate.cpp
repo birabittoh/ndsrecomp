@@ -644,6 +644,11 @@ std::vector<uint8_t> encode_io_peripherals(
     put_u8(out, state.rtc_irq_flag);
     put_u32(out, state.rtc_clock_count);
     put_u64(out, state.rtc_processed_ticks);
+    // Only a state that has some: the others stay readable by older builds.
+    if (!state.save_blocks.empty() || !state.live_save_blocks.empty()) {
+        put_vec8(out, state.save_blocks);
+        put_vec8(out, state.live_save_blocks);
+    }
     return out;
 }
 
@@ -721,7 +726,10 @@ bool decode_io_peripherals(const std::vector<uint8_t>& payload,
         !read_u8(payload, pos, &state->rtc_irq_flag) ||
         !read_u32(payload, pos, &state->rtc_clock_count) ||
         !read_u64(payload, pos, &state->rtc_processed_ticks)) return false;
-    return pos == payload.size();
+    return pos == payload.size() ||
+        (read_vec8(payload, pos, &state->save_blocks) &&
+         read_vec8(payload, pos, &state->live_save_blocks) &&
+         pos == payload.size());
 }
 
 std::vector<uint8_t> encode_vram(const NdsVramSaveState& state) {

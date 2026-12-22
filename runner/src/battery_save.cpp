@@ -1,5 +1,7 @@
 #include "battery_save.h"
 
+#include "save_blocks.h"
+
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +24,13 @@ void set_error(std::string* error, const std::string& message) {
 
 NdsBatterySaveLoadResult nds_battery_save_load_exact(
     const std::string& path, uint8_t* data, size_t size, std::string* error) {
+    return nds_battery_save_load_blocks(path, data, size, nullptr, error);
+}
+
+NdsBatterySaveLoadResult nds_battery_save_load_blocks(
+    const std::string& path, uint8_t* data, size_t size,
+    std::vector<uint8_t>* tail, std::string* error) {
+    if (tail) tail->clear();
     if (error) error->clear();
     if (path.empty() || !data || size == 0u) {
         set_error(error, "invalid battery-save load request");
@@ -43,19 +52,35 @@ NdsBatterySaveLoadResult nds_battery_save_load_exact(
         set_error(error, "cannot determine save size: " + ec.message());
         return NdsBatterySaveLoadResult::Error;
     }
-    if (file_size != size) {
+    std::ifstream input(save_path, std::ios::binary);
+    std::vector<uint8_t> after;
+    if (tail && file_size > size) {
+        after.resize(static_cast<size_t>(file_size - size));
+        NdsSaveBlocks blocks;
+        if (!input.seekg(static_cast<std::streamoff>(size)) ||
+            !input.read(reinterpret_cast<char*>(after.data()),
+                        static_cast<std::streamsize>(after.size())) ||
+            !input.seekg(0)) {
+            set_error(error, "cannot read battery save");
+            return NdsBatterySaveLoadResult::Error;
+        }
+        if (nds_save_blocks_decode(after.data(), after.size(), &blocks) ==
+            NdsSaveBlocksResult::None)
+            after.clear();
+    }
+    if (file_size != size && after.empty()) {
         set_error(error, "expected " + std::to_string(size) +
                          " bytes, found " + std::to_string(file_size));
         return NdsBatterySaveLoadResult::InvalidSize;
     }
 
-    std::ifstream input(save_path, std::ios::binary);
     if (!input ||
         !input.read(reinterpret_cast<char*>(data),
                     static_cast<std::streamsize>(size))) {
         set_error(error, "cannot read battery save");
         return NdsBatterySaveLoadResult::Error;
     }
+    if (tail) *tail = std::move(after);
     return NdsBatterySaveLoadResult::Loaded;
 }
 
