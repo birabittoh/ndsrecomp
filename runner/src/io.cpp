@@ -3289,8 +3289,31 @@ void nds_dma_run(int cpu, unsigned long long target_cycles) {
         const bool gxfifo = cpu == 0 && d.start_mode == 7u;
         // Gamecard: one word per data-ready request. GXFIFO: at most 112
         // units per FIFO-level request (melonDS DMA::Start IterCount cap).
-        uint32_t request_units = gamecard ? 1u : gxfifo ? 112u : UINT32_MAX;
+        // An engine that never has a backlog keeps requesting.
+        uint32_t request_units = gamecard ? 1u
+            : gxfifo && !nds_gpu3d_instant_geometry() ? 112u : UINT32_MAX;
         while (d.remaining && g_runtime_cycles < target_cycles) {
+            // Instant geometry: the rest of a Main RAM display list goes in at
+            // once. It costs a token cycle, so that time still moves.
+            if (cpu == 0 && width == 4u && d.src_inc == 1 && d.dst_inc == 0 &&
+                d.cur_dst == 0x04000400u && nds_gpu3d_instant_geometry() &&
+                !nds_gxfifo_stalled() && g_busf_main.data &&
+                !(d.cur_src & 3u) && d.cur_src >= 0x02000000u &&
+                uint64_t{d.cur_src} + uint64_t{d.remaining} * 4u <= 0x03000000u &&
+                uint64_t{d.cur_src & g_busf_main.mask} +
+                        uint64_t{d.remaining} * 4u <=
+                    uint64_t{g_busf_main.mask} + 1u) {
+                const uint32_t sent = nds_gpu3d_send_words(
+                    g_busf_main.data + (d.cur_src & g_busf_main.mask),
+                    d.remaining);
+                g_runtime_cycles += 2u;
+                d.burst_index = static_cast<uint16_t>(d.burst_index + sent);
+                d.cur_src += sent * 4u;
+                d.remaining -= sent;
+                d.burst_start = false;
+                if (ch > 0 && nds_gxfifo_stalled()) break;
+                continue;
+            }
 #if defined(NDS_GX_COMMAND_CACHE)
             // A native stream joins Main RAM directly to decoded GXFIFO
             // ingress. Keep this scheduler slice, request limit, per-word bus

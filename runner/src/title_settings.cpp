@@ -482,6 +482,10 @@ bool nds_title_audio_catchup(uint32_t tick_system_cycles) {
     return nds_spu_catchup(tick_system_cycles);
 }
 
+void nds_title_set_instant_geometry(bool enabled) {
+    nds_gpu3d_set_instant_geometry(enabled);
+}
+
 void nds_title_wait_gx_test() {
     scheduler_request_gx_test_wait();
 }

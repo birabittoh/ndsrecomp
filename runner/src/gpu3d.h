@@ -176,6 +176,15 @@ int32_t nds_gpu3d_cycles_to_run();
 // GXSTAT bit 0 (a box, position or vector test is in flight) as of the
 // engine's last Run(); unlike a GXSTAT read it does not run the engine.
 bool nds_gpu3d_test_busy();
+// Geometry commands run as they are written instead of on the hardware's
+// schedule: the engine is never busy, the FIFO never fills and its DMA is
+// not throttled. Commands after a SwapBuffers still wait for VBlank. Off, the
+// default, is the hardware. Emulation thread only.
+void nds_gpu3d_set_instant_geometry(bool enabled);
+bool nds_gpu3d_instant_geometry();
+// GXFIFO words straight from host memory, for instant geometry only. Returns
+// how many were taken: fewer than count once the FIFO stalls.
+uint32_t nds_gpu3d_send_words(const uint8_t* data, uint32_t count);
 
 // GXFIFO DMA (ARM9 start mode 7): enabling the channel or exhausting a
 // 112-unit iteration re-arms through the engine's FIFO-level check rather

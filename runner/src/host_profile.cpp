@@ -118,7 +118,7 @@ constexpr uint32_t kStackCopyBytes = 64u * 1024u;
 // array (rather than a vector) is what lets the sampler walk targets with no
 // lock at all: taking a lock the sampled thread could also want, around a
 // suspend, is the textbook SuspendThread deadlock.
-constexpr unsigned kMaxTargets = 8u;
+constexpr unsigned kMaxTargets = 16u;
 constexpr uint32_t kDefaultRingSamples = 1u << 18;   // 36 MB
 // MEASURED, not chosen, and the measurement is the whole argument.
 //

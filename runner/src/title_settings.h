@@ -173,6 +173,12 @@ void nds_title_set_card_speedup(int factor);
 // that has raised its own load. Any thread.
 void nds_title_set_event_windows(bool enabled);
 
+// Runs geometry commands as they are written, in no guest time
+// (gpu3d.h nds_gpu3d_set_instant_geometry): no FIFO stalls, throttled DMA or
+// polls of a busy engine, for a title that has raised its own load.
+// Guest-visible timing, like nds_title_set_arm9_overclock. From a hook only.
+void nds_title_set_instant_geometry(bool enabled);
+
 // For a title hook at the head of a loop that polls GXSTAT for a box,
 // position or vector test result (G3X_GetBoxTestResult and kin), ARM9 only.
 // When the test is still in flight it ends the slice there and the scheduler

@@ -1187,6 +1187,7 @@ struct PlayerArgs {
     const char* rom = nullptr;
     int instance = -1;
     bool no_update_check = false;
+    std::string diagnostics;  // --diagnostics on|off, empty without it
     // Latency-lab flags (nds_is_local_wireless_tuning_flag), applied after
     // the settings file so the command line wins.
     std::vector<std::pair<std::string, std::string>> local_wireless_tuning;
@@ -1212,6 +1213,8 @@ bool parse_player_args(int argc, char** argv, PlayerArgs* out) {
             out->instance = static_cast<int>(value);
         } else if (arg == "--no-update-check") {
             out->no_update_check = true;
+        } else if (arg == "--diagnostics" && i + 1 < argc) {
+            out->diagnostics = argv[++i];
         } else if (nds_is_local_wireless_tuning_flag(arg) && i + 1 < argc) {
             out->local_wireless_tuning.emplace_back(arg, argv[++i]);
         } else if (arg[0] != '-' && !out->rom &&
@@ -1362,6 +1365,7 @@ bool nds_player_prepare(int argc, char** argv, NdsFrontendOptions* options,
     out->save = save.string();
     out->savestate_dir = (root / "savestates").string();
     out->log_dir = logs.string();
+    out->diagnostics = args.diagnostics;
     out->data_dir = root.string();
     if (args.instance >= 0 && !apply_instance(args.instance, save, options,
                                               out)) {

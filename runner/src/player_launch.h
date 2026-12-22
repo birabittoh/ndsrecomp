@@ -35,6 +35,9 @@
 // one, made on first launch: saves/<app>.instance-N.sav), savestates and
 // logs.
 //
+// `--diagnostics on` keeps player mode too, and writes the performance log
+// and the host profile to logs/.
+//
 // Any other command line keeps its explicit behaviour: scripted and headless
 // runs never read settings.toml.
 
@@ -46,6 +49,7 @@ struct NdsPlayerLaunch {
     std::string save;
     std::string savestate_dir;
     std::string log_dir;
+    std::string diagnostics;  // the --diagnostics value, empty without it
     // The data directory itself, shared by every instance (the Netplay
     // sign-in key lives here).
     std::string data_dir;

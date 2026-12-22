@@ -38,6 +38,7 @@ unsigned nds_requested_arm9_clock_shift() { return 1u; }
 bool nds_event_windows_requested() { return false; }
 void nds_gpu3d_set_arm9_clock_shift(unsigned) {}
 bool nds_gpu3d_test_busy() { return false; }
+bool nds_gpu3d_instant_geometry() { return false; }
 bool live_overlay_enabled() { return false; }
 
 void coverage_capture_exec_page(int, uint32_t, uint32_t) {}

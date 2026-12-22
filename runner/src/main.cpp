@@ -608,6 +608,7 @@ int main(int argc, char** argv) {
         cli_save_path = launch.save;
         cli_savestate_dir = launch.savestate_dir;
         cli_diagnostics_dir = launch.log_dir;
+        cli_diagnostics = launch.diagnostics;
         player_log_dir = launch.log_dir;
         player_data_dir = launch.data_dir;
     }

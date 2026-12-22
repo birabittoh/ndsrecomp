@@ -1382,6 +1382,34 @@ uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width) {
     }
 }
 
+namespace {
+bool g_instant_geometry = false;
+
+// Runs everything queued now, at no cost in guest time, and leaves the engine
+// idle. A pending SwapBuffers still holds what follows it until VBlank.
+void settle_geometry(melonDS::GPU3D& g3) {
+    if (!g3.GeometryEnabled || g3.FlushRequest) return;
+    if (g3.CmdPIPE.IsEmpty() && (g3.GXStat & (1u << 27)) == 0u) return;
+    while (!g3.CmdPIPE.IsEmpty() && !g3.FlushRequest) g3.ExecuteCommand();
+    // Held for VBlank, the engine must still owe cycles: they are what moves
+    // the ARM9's clock while a full FIFO stalls it.
+    g3.CycleCount = g3.FlushRequest ? std::max(g3.CycleCount, 64) : 0;
+    g3.VertexPipeline = 0;
+    g3.NormalPipeline = 0;
+    g3.PolygonPipeline = 0;
+    g3.VertexSlotCounter = 0;
+    g3.VertexSlotsFree = 1;
+    if (g3.FlushRequest) return;
+    // Matrix stack, test and engine busy.
+    g3.GXStat &= ~((1u << 27) | (1u << 14) | 1u);
+}
+}  // namespace
+
+void nds_gpu3d_set_instant_geometry(bool enabled) {
+    g_instant_geometry = enabled;
+}
+bool nds_gpu3d_instant_geometry() { return g_instant_geometry; }
+
 void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
     if (addr == 0x04000440u && width == 4u && value == 0u)
         nds_title_patches_projection_begin();
@@ -1409,8 +1437,23 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
             default: g3.Write32(addr, value); break;
         }
     }
+    if (g_instant_geometry) settle_geometry(g3);
     e.gxstat_after = g3.GXStat;
     e.pipe_after = g3.CmdPIPE.Level();
+}
+
+uint32_t nds_gpu3d_send_words(const uint8_t* data, uint32_t count) {
+    g_nds.ARM9Timestamp = g_runtime_cycles;
+    auto& g3 = g_nds.GPU.GPU3D;
+    if (!g3.GeometryEnabled) return count;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (nds_gxfifo_stalled()) return i;
+        uint32_t value;
+        std::memcpy(&value, data + i * 4u, sizeof value);
+        g3.WriteToGXFIFO(value);
+        settle_geometry(g3);
+    }
+    return count;
 }
 
 uint32_t nds_gpu3d_command_batch(uint32_t source, uint32_t words,
@@ -1436,6 +1479,7 @@ uint32_t nds_gpu3d_command_batch(uint32_t source, uint32_t words,
     } while (consumed < count);
     gpu.CurCommand = live.command; gpu.NumCommands = live.count;
     gpu.ParamCount = live.param; gpu.TotalParams = live.total;
+    if (g_instant_geometry) settle_geometry(gpu);
     return consumed;
 #else
     (void)source; (void)words; (void)offset; (void)count; (void)stop_on_stall;
@@ -1474,6 +1518,7 @@ void nds_gpu3d_set_power(uint16_t powcnt1) {
 void nds_gpu3d_run(unsigned long long arm9_cycles) {
     g_nds.ARM9Timestamp = arm9_cycles;
     auto& g3 = g_nds.GPU.GPU3D;
+    if (g_instant_geometry) settle_geometry(g3);
     const uint32_t stat_before = g3.GXStat;
     const int32_t cc_before = g3.CycleCount;
     // CPU-SIDE GEOMETRY ENGINE. Called once per scheduler round (~600k/s), so
