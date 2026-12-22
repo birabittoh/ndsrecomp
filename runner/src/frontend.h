@@ -188,9 +188,13 @@ struct NdsLocalWirelessOptions {
     uint32_t delay_ms = 0;
     uint32_t jitter_ms = 0;
     uint32_t loss_pct = 0;
-    // Host side: wait only reply_budget_us for MP replies instead of 25 ms,
-    // and accept a reply that arrives late as the reply to a later MP cmd.
-    bool late_replies = false;
+    // Runners on the local network do not wait for each other, like lobby
+    // members: a host waits only reply_budget_us for MP replies and takes a
+    // late one as the reply to a later MP cmd, a client never waits for the
+    // host's frames, and the radio stays awake. Off: both wait up to 25 ms
+    // for every frame, so everyone runs at the slowest machine's pace. Use
+    // the same setting on every machine.
+    bool late_replies = true;
     uint32_t reply_budget_us = 2000;
     // Keep the guest radio powered while the transport is open: a DS host
     // sleeps between beacons and a station after its post-beacon window,

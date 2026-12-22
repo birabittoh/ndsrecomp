@@ -765,7 +765,7 @@ struct LocalMpTuning {
     uint32_t delay_ms = 0;
     uint32_t jitter_ms = 0;
     uint32_t loss_pct = 0;
-    bool late_replies = false;
+    bool late_replies = true;
     uint32_t reply_budget_us = 2000;
     bool stats_log = false;
     // NDS_LOCAL_MP_TRACE=1: one line per non-beacon management frame at
@@ -960,6 +960,9 @@ private:
     // session. With mutex_ held.
     bool OpenLocked() {
         tuning_ = base_tuning_;
+        // Guests that do not wait for each other drift apart, so a radio
+        // that sleeps by its own clock would miss the other's frames.
+        if (tuning_.late_replies) tuning_.stay_awake = true;
         mpnet::UdpLinkConfig link_config;
         link_config.lan = tuning_.lan;
         link_config.instance = instance_;
@@ -969,8 +972,7 @@ private:
 #if NDS_ONLINE
         // Netplay on: the lobby's members come into range next to the
         // runners on the local network, and internet latency needs a radio
-        // that stays awake and, while a lobby member is in range, late
-        // replies (LateReplies()).
+        // that stays awake and late replies (LateMask).
         online_epoch_ = nds_online_link_epoch();
         if (std::shared_ptr<mpnet::IceLink> online = nds_online_link()) {
             link_ = std::make_unique<DualLink>(
@@ -1030,6 +1032,7 @@ private:
         packet_queue_.Clear();
         packet_queued_.store(0, std::memory_order_relaxed);
         last_host_cmd_ts_ = 0;
+        last_host_cmd_taken_ = 0;
         reply_queue_.Clear();
         for (auto& q : late_queue_) q.clear();
         for (auto& t : late_seen_) t = {};
@@ -1139,14 +1142,14 @@ public:
         return SendGeneric(lock, 3, data, len, timestamp);
     }
 
-    // A client of a lobby member's host does not wait for the host's
-    // frames: it gets the next queued one or "nothing yet" (0) at once, as
+    // A client does not wait for the frames of its host (Decoupled): it gets the next queued one or "nothing yet" (0) at once, as
     // a DS that hears nothing for a moment, and its guest keeps running.
     // DQ9's data sharing then just retries its step on a later frame.
     // The model calls this on every 8 us tick past NextSync, so the empty
-    // case takes no lock. A client of a LAN host waits as before.
+    // case takes no lock. With late replies off, a client of a LAN host
+    // waits for each frame instead.
     int RecvHostPacket(uint8_t* data, uint64_t* timestamp) {
-        if (host_online_.load(std::memory_order_acquire) &&
+        if (host_async_.load(std::memory_order_acquire) &&
             packet_queued_.load(std::memory_order_acquire) == 0) {
             diag_host_dry_polls_.fetch_add(1, std::memory_order_relaxed);
             const int64_t last =
@@ -1167,7 +1170,7 @@ public:
         }
         std::unique_lock<std::mutex> lock(mutex_);
         EmuEnterLocked();
-        const bool online = host_online_.load(std::memory_order_relaxed);
+        const bool online = host_async_.load(std::memory_order_relaxed);
         if (online) CatchUpLocked();
         return RecvPacketGeneric(lock, data, timestamp, /*block=*/!online,
                                  /*beacon=*/false);
@@ -1574,7 +1577,7 @@ private:
     static constexpr std::chrono::milliseconds kLateGapWait{600};
     // RecvReplies' wait for a lockstep client's reply.
     static constexpr std::chrono::milliseconds kLockstepWait{25};
-    // Host frames (a cmd and its ack per exchange) a client of an online
+    // Host frames (a cmd and its ack per exchange) a client of a decoupled
     // host lets queue before CatchUpLocked skips exchanges: ~4 exchanges,
     // ~70 ms of the host's time.
     static constexpr size_t kCatchUpBacklog = 8;
@@ -1801,7 +1804,7 @@ private:
                            static_cast<int>(frame.payload.size()));
             if (timestamp) *timestamp = frame.timestamp;
             // The model holds a frame until the client's clock reaches its
-            // stamp. A client of an online host does not wait for the host
+            // stamp. A client of a decoupled host does not wait for it
             // (RecvHostPacket), so when it runs slower its clock falls
             // further behind the host's stamps every second and each cmd
             // is held longer, until the game gives up on the link. Once it
@@ -1814,13 +1817,16 @@ private:
             // client's clock.
             const uint32_t low = frame.type & 0xFFFFu;
             const bool due_now =
-                host_online_.load(std::memory_order_relaxed) &&
-                IsOnlineAddr(frame.from) &&
+                host_async_.load(std::memory_order_relaxed) &&
+                Decoupled(frame.from) &&
                 (low == 1u || low == 3u ||
                  (low == 0u && frame.payload.size() >= 14u &&
                   (frame.payload[12] & 0xFCu) != 0x10u));
             if (due_now && timestamp) *timestamp = 1;
-            if (low == 1u) last_host_cmd_ts_ = frame.timestamp;
+            if (low == 1u) {
+                last_host_cmd_ts_ = frame.timestamp;
+                last_host_cmd_taken_ = scheduler_system_timestamp();
+            }
             diag_backlog_max_ =
                 std::max(diag_backlog_max_, packet_queue_.Size());
             if (!frame.payload.empty())
@@ -1842,7 +1848,7 @@ private:
             std::chrono::steady_clock::now().time_since_epoch()).count();
     }
 
-    // A client of an online host that runs slower than the host takes its
+    // A client of a decoupled host that runs slower than the host takes its
     // cmds at its own guest pace, so they pile up here and every reply it
     // sends grows older. Past kCatchUpBacklog queued frames it skips
     // exchanges it can afford to miss, oldest first, as a real DS would
@@ -1910,11 +1916,11 @@ private:
     }
 
     // The host was declared gone: forget when it was last heard (and that
-    // it was a lobby member, until its next cmd). With mutex_ held.
+    // whether to wait for it, until its next cmd). With mutex_ held.
     void ForgetHostLocked() {
         last_host_frame_wall_ = {};
         last_host_frame_ns_.store(0, std::memory_order_relaxed);
-        host_online_.store(false, std::memory_order_relaxed);
+        host_async_.store(false, std::memory_order_relaxed);
     }
 
     // A lobby beacon due on the channel the guest listens on, or 0. Only on
@@ -2116,14 +2122,19 @@ private:
 
     bool LinkOpen() const { return link_ && link_->IsOpen(); }
 
+    // Whether this runner and the one at `addr` run without waiting for
+    // each other: lobby members always, runners on the local network unless
+    // late replies are off. Waiting there cost the host the other machine's
+    // whole turnaround on every exchange (a phone's 8-32 ms, 40-60 times a
+    // second: the game ran at 60 % speed).
+    bool Decoupled(const mpnet::PeerAddr& addr) const {
+        return tuning_.late_replies || IsOnlineAddr(addr);
+    }
+
     // The clients in `aidmask` to answer with late replies
-    // (RecvRepliesLate): all of them when asked for, and with Netplay on
-    // the lobby members. Not runners on the local network: a host that
-    // does not wait for their replies runs ahead of a slower client until
-    // every reply it sends is older than kLateReplyWindowUs and dropped as
-    // stale, and the game disconnects. They get the lockstep wait. A
-    // client whose link is not known yet counts as a lobby member while
-    // one is in range.
+    // (RecvRepliesLate): all of them, or with late replies off only the
+    // lobby members; the others then get the lockstep wait. A client whose
+    // link is not known yet counts as a lobby member while one is in range.
     uint16_t LateMask(uint16_t aidmask) const {
         if (tuning_.late_replies) return aidmask;
         if (!online_link_) return 0;
@@ -2265,12 +2276,20 @@ private:
         // A client that does not wait for its host's frames
         // (RecvHostPacket) runs its guest clock ahead of the host's on every
         // late frame, for good. Its replies carry the stamp of the newest
-        // host cmd it has taken instead, so the host's reply age (stale
-        // filter) still reads "how far behind this client is". The
-        // host's model never sees reply stamps.
+        // host cmd it has taken instead, plus the guest time since, so the
+        // host's reply age (stale filter) still reads "how far behind this
+        // client is", and a host that waits for each reply (late replies
+        // off, or an older build) finds it as fresh as a waiting client's.
+        // The host's model never sees reply stamps.
         if (low_type == 2u && last_host_cmd_ts_ != 0 &&
-            host_online_.load(std::memory_order_relaxed))
-            frame.timestamp = last_host_cmd_ts_;
+            host_async_.load(std::memory_order_relaxed)) {
+            const uint64_t guest_now = scheduler_system_timestamp();
+            const uint64_t since = guest_now > last_host_cmd_taken_
+                                       ? guest_now - last_host_cmd_taken_
+                                       : 0u;
+            frame.timestamp =
+                last_host_cmd_ts_ + since * 1000000u / 33513982u;
+        }
         if (len > 0) frame.payload.assign(data, data + len);
         // Every radio frame but beacons must arrive: late-reply mode has
         // no radio-level retransmission left (see mp_reliable.h).
@@ -2535,10 +2554,10 @@ private:
             last_host_frame_wall_ = std::chrono::steady_clock::now();
             last_host_frame_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
         }
-        // Only the host sends cmds: whether it is a lobby member decides
-        // whether RecvHostPacket waits for its frames.
+        // Only the host sends cmds: this decides whether RecvHostPacket
+        // waits for its frames.
         if (low_type == 1u)
-            host_online_.store(IsOnlineAddr(frame.from),
+            host_async_.store(Decoupled(frame.from),
                                std::memory_order_release);
         if (low_type == 1u) {
             last_cmd_recv_wall_ = std::chrono::steady_clock::now();
@@ -2900,14 +2919,15 @@ private:
     int64_t diag_reply_age_max_us_ = 0;
     size_t diag_backlog_max_ = 0;
     // The newest host MP cmd stamp this client took; its replies carry it
-    // while the host is a lobby member (SendGeneric).
+    // while its host is Decoupled (SendGeneric).
     uint64_t last_host_cmd_ts_ = 0;
+    uint64_t last_host_cmd_taken_ = 0;  // guest cycles when it was taken
     uint32_t diag_catchup_drops_ = 0;  // exchanges CatchUpLocked skipped
     uint32_t diag_quiet_skips_ = 0;  // RecvRepliesLate waits cut by quiet
-    // RecvHostPacket's lock-free empty returns (online host only).
+    // RecvHostPacket's lock-free empty returns (decoupled host only).
     std::atomic<uint64_t> diag_host_dry_polls_{0};
-    // The host's last MP cmd came over the Netplay link (Deliver).
-    std::atomic<bool> host_online_{false};
+    // The host of the last MP cmd is Decoupled: don't wait for it (Deliver).
+    std::atomic<bool> host_async_{false};
     // last_host_frame_wall_ as steady_clock ns, for the lock-free path.
     std::atomic<int64_t> last_host_frame_ns_{0};
     // Frames in packet_queue_, for RecvHostPacket's lock-free empty check.

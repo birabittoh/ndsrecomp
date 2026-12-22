@@ -146,9 +146,11 @@ uint64_t next_scheduled_event_time() {
     // fragmentation in any scenario (e.g. an offline bot match) without
     // touching Wi-Fi semantics, so the fragmentation cost can be isolated
     // from the Wi-Fi work itself. Do NOT quantize or drop the real Wi-Fi
-    // deadline instead: delaying eventful ticks by even <2 us breaks the
-    // local-MP cmd/reply pacing (measured 2026-08-22: 46 -> 19 FPS with
-    // half the host's reply waits expiring).
+    // deadline instead: it is the radio model's clock (TX/RX phases, reply
+    // windows, IRQs) and runs on this thread whatever the network thread
+    // does. Delaying eventful ticks by even <2 us broke the local-MP
+    // cmd/reply pacing. (Measured 2026-08-22, when both ends still waited
+    // for every frame: 46 -> 19 FPS. Not re-measured since.)
     static const long synth_us = [] {
         const char* v = std::getenv("NDS_SYNTH_EVENT_US");
         return v ? std::strtol(v, nullptr, 10) : 0;

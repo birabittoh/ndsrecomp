@@ -142,7 +142,7 @@ struct NdsWifiNetworkConfig {
     uint32_t local_wireless_delay_ms = 0;
     uint32_t local_wireless_jitter_ms = 0;
     uint32_t local_wireless_loss_pct = 0;
-    bool local_wireless_late_replies = false;
+    bool local_wireless_late_replies = true;
     uint32_t local_wireless_reply_budget_us = 2000;
     bool local_wireless_stay_awake = false;
     // Link, see NdsLocalWirelessOptions (frontend.h).
