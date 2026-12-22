@@ -2029,6 +2029,14 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   target_link_libraries(code_watch_test PRIVATE nds_armv4t nds_support)
   add_test(NAME code_watch_test COMMAND code_watch_test)
 
+  add_executable(irq_thread_switch_test tests/irq_thread_switch_test.cpp
+      ${_code_watch_sources})
+  target_include_directories(irq_thread_switch_test PRIVATE
+      ${_tier3_fixture_includes})
+  ndsrecomp_link_tomlpp(irq_thread_switch_test)
+  target_link_libraries(irq_thread_switch_test PRIVATE nds_armv4t nds_support)
+  add_test(NAME irq_thread_switch_test COMMAND irq_thread_switch_test)
+
   add_executable(savestate_slots_test
       tests/savestate_slots_test.cpp
       src/savestate_slots.cpp)

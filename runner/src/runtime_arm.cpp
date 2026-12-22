@@ -1833,8 +1833,19 @@ extern "C" void runtime_tick_slow(uint32_t cycles) {
     const uint32_t pending = g_cpu_fast_poll
         ? g_nds_irq_pending_cache[g_nds_active]
         : nds_irq_pending(g_nds_active);
-    if (!(g_cpu.cpsr & CPSR_I_BIT) && pending)
-        runtime_irq(g_cpu.R[15]);
+    if (!(g_cpu.cpsr & CPSR_I_BIT) && pending) {
+        const uint32_t pc = g_cpu.R[15], sp = g_cpu.R[13];
+        const uint32_t mode = g_cpu.cpsr & (0x1Fu | CPSR_T_BIT);
+        runtime_irq(pc);
+        // The handler may return to another guest thread. The host frames
+        // below belong to the interrupted one: unwind them, and the scheduler
+        // dispatches the new thread's PC. (A slice that ends inside the
+        // handler unwinds anyway; a long one need not.) SP tells apart two
+        // threads stopped at the same PC.
+        if (g_cpu.R[15] != pc || g_cpu.R[13] != sp ||
+            (g_cpu.cpsr & (0x1Fu | CPSR_T_BIT)) != mode)
+            g_nds_unwinding = 1u;
+    }
 }
 // Per-instruction unwind: terminal halts only (a guest spin waiting on the
 // other core is NOT a fault — it is preempted at a backward branch instead).
