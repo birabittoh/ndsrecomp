@@ -5027,9 +5027,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // The keys the right stick holds to turn a title's camera
     // (nds_title_camera_stick).
     uint16_t camera_stick_pressed = 0;
-    // L3 held shows the other LCD in the single layout, unless a custom
-    // binding gives it a DS button.
-    bool screen_swap_pad_held = false;
     int zoom_stick_frames = 0;
     float zoom_stick_rem = 0.0f;
     bool zoom_save_pending = false;
@@ -7052,7 +7049,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 controller_id = -1;
                 controller_pressed = 0;
                 camera_stick_pressed = 0;
-                screen_swap_pad_held = false;
                 // Pad-held Prime actions must not survive the device; the
                 // keyboard/mouse can re-press theirs on the next event.
                 clear_mph_prime_controls();
@@ -7068,9 +7064,14 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_pad(MphPadInputKind::Button, button,
                                           true)) {
                     // Consumed by Prime Controls.
-                } else if (button == SDL_CONTROLLER_BUTTON_LEFTSTICK &&
+                } else if (presentation.single &&
+                           button == SDL_CONTROLLER_BUTTON_RIGHTSTICK &&
                            !gamepad_button_mask(options, button)) {
-                    screen_swap_pad_held = true;
+                    // R3 swaps the screens, as the keyboard's toggle does,
+                    // unless a custom binding gives it a DS button.
+                    screen_toggled = !screen_toggled;
+                    std::fprintf(stderr, "[display] showing the %s screen\n",
+                                 screen_toggled ? "other" : "main");
                 } else if (const uint16_t bit =
                         gamepad_button_mask(options, button)) {
                     controller_pressed |= bit;
@@ -7086,9 +7087,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 } else if (process_mph_prime_pad(MphPadInputKind::Button, button,
                                           false)) {
                     // Consumed by Prime Controls.
-                } else if (button == SDL_CONTROLLER_BUTTON_LEFTSTICK &&
-                           !gamepad_button_mask(options, button)) {
-                    screen_swap_pad_held = false;
                 } else if (const uint16_t bit =
                         gamepad_button_mask(options, button)) {
                     controller_pressed &= static_cast<uint16_t>(~bit);
@@ -7743,9 +7741,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     const bool was_right = (camera_stick_pressed & right_keys) != 0;
                     if (rx < -(was_left ? 0.35f : 0.5f)) pressed |= left_keys;
                     if (rx > (was_right ? 0.35f : 0.5f)) pressed |= right_keys;
-                    if (SDL_GameControllerGetButton(
-                            controller, SDL_CONTROLLER_BUTTON_RIGHTSTICK))
-                        pressed = static_cast<uint16_t>(left_keys | right_keys);
                 }
                 if (pressed != camera_stick_pressed) {
                     camera_stick_pressed = pressed;
@@ -8091,7 +8086,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     ? 0
                     : nds_single_shown_screen(
                           forced_main >= 0 ? forced_main : main_screen.main,
-                          screen_toggled != screen_swap_pad_held,
+                          screen_toggled,
                           mph_prime_virtual_stylus ||
                               (generic_virtual_stylus &&
                                options.second_screen_size == 0));

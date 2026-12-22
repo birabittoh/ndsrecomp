@@ -347,8 +347,8 @@ int nds_title_zoom_value();
 
 // Binds the gamepad's right stick to keys a title turns its camera with:
 // while `query` answers true, stick X past a dead zone holds `left_keys` or
-// `right_keys` and pressing the stick holds both, on top of whatever else
-// presses them (the pad's own buttons included). The query
+// `right_keys`, on top of whatever else presses them (the pad's own buttons
+// included). The query
 // runs on the frontend thread once per polled frame and may only read
 // settings or what the title sampled of the guest (host state). Call from a
 // static initializer, like a setting. Unbound by default.
