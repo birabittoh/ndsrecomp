@@ -19,6 +19,7 @@ void nds_clear_irq(int, uint32_t) {}
 void nds_dma_trigger(int, unsigned) {}
 void nds_gxfifo_set_stall(bool) {}
 bool nds_gxfifo_stalled() { return false; }
+extern "C" uint32_t g_runtime_deep_trace = 1u;
 void scheduler_terminal_halt_all(const char*) {}
 bool nds_title_patches_mph_adaptive_centered_native() { return false; }
 void nds_title_patches_projection_begin() {}

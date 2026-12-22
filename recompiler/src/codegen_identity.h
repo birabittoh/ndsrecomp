@@ -70,7 +70,11 @@ namespace ndsrecomp {
 //     to back and applies the summed tick, count and R15 once
 //     (nds_code_numc_run); otherwise the per-instruction code runs. Ticks,
 //     cycle counts and IRQ boundaries are unchanged.
-inline constexpr unsigned kCodegenVersion = 5;
+// 6 — memory runs: a straight line of register-only instructions and plain
+//     RAM loads/stores also carries a block with one tick at its end,
+//     compiled only under NDS_BANK_RUNS (approximate ARM9 timing). Other
+//     builds compile exactly what version 5 emitted.
+inline constexpr unsigned kCodegenVersion = 6;
 
 // The string `--codegen-identity` prints and the shard provider identity
 // folds. Tagged so that a hash of it can never collide with a bare integer

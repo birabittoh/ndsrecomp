@@ -1385,12 +1385,8 @@ uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width) {
 namespace {
 bool g_instant_geometry = false;
 
-// Runs everything queued now, at no cost in guest time, and leaves the engine
-// idle. A pending SwapBuffers still holds what follows it until VBlank.
-void settle_geometry(melonDS::GPU3D& g3) {
-    if (!g3.GeometryEnabled || g3.FlushRequest) return;
-    if (g3.CmdPIPE.IsEmpty() && (g3.GXStat & (1u << 27)) == 0u) return;
-    while (!g3.CmdPIPE.IsEmpty() && !g3.FlushRequest) g3.ExecuteCommand();
+// After commands ran: the engine owes no guest time and is idle.
+void settle_timing(melonDS::GPU3D& g3) {
     // Held for VBlank, the engine must still owe cycles: they are what moves
     // the ARM9's clock while a full FIFO stalls it.
     g3.CycleCount = g3.FlushRequest ? std::max(g3.CycleCount, 64) : 0;
@@ -1402,6 +1398,21 @@ void settle_geometry(melonDS::GPU3D& g3) {
     if (g3.FlushRequest) return;
     // Matrix stack, test and engine busy.
     g3.GXStat &= ~((1u << 27) | (1u << 14) | 1u);
+}
+
+// Runs everything queued now, at no cost in guest time, and leaves the engine
+// idle. A pending SwapBuffers still holds what follows it until VBlank.
+void settle_geometry(melonDS::GPU3D& g3) {
+    if (!g3.GeometryEnabled || g3.FlushRequest) return;
+    if (g3.CmdPIPE.IsEmpty() && (g3.GXStat & (1u << 27)) == 0u) return;
+    while (!g3.CmdPIPE.IsEmpty() && !g3.FlushRequest) g3.ExecuteCommand();
+    settle_timing(g3);
+}
+
+// The engine can run new commands as they come, past its FIFO.
+bool geometry_idle(const melonDS::GPU3D& g3) {
+    return g3.GeometryEnabled && !g3.FlushRequest && g3.CmdPIPE.IsEmpty() &&
+           g3.CmdFIFO.IsEmpty() && !nds_gxfifo_stalled();
 }
 }  // namespace
 
@@ -1418,6 +1429,26 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
     g_nds.ARM9Timestamp = g_runtime_cycles;
     auto& g3 = g_nds.GPU.GPU3D;
     ++g_gx_write_trace_count;
+    const bool fifo = width == 4u && addr - 0x04000400u < 0x40u;
+    // Interactive play has nothing that reads the trace.
+    if (!g_runtime_deep_trace) {
+        if (fifo && g_instant_geometry && geometry_idle(g3)) {
+            g3.RunGXFIFOWords(reinterpret_cast<const uint8_t*>(&value), 1u);
+            settle_timing(g3);
+            return;
+        }
+        if (fifo) {
+            if (g3.GeometryEnabled) g3.WriteToGXFIFO(value);
+        } else {
+            switch (width) {
+                case 1:  g3.Write8(addr, static_cast<melonDS::u8>(value)); break;
+                case 2:  g3.Write16(addr, static_cast<melonDS::u16>(value)); break;
+                default: g3.Write32(addr, value); break;
+            }
+        }
+        if (g_instant_geometry) settle_geometry(g3);
+        return;
+    }
     NdsGxWriteTraceEntry& e =
         g_gx_write_trace[(g_gx_write_trace_count - 1) % kGxWriteTraceSize];
     e = {
@@ -1425,7 +1456,7 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
         g3.GeometryEnabled ? 1u : 0u, g3.GXStat, g3.CmdPIPE.Level(),
         0u, 0u,
     };
-    if (width == 4u && addr - 0x04000400u < 0x40u) {
+    if (fifo) {
         // GXFIFO: exactly what GPU3D::Write32 does for these addresses (its
         // geometry-enable check, then no switch case before the GXFIFO
         // range), without walking its register switch per command word.
@@ -1446,7 +1477,12 @@ uint32_t nds_gpu3d_send_words(const uint8_t* data, uint32_t count) {
     g_nds.ARM9Timestamp = g_runtime_cycles;
     auto& g3 = g_nds.GPU.GPU3D;
     if (!g3.GeometryEnabled) return count;
-    for (uint32_t i = 0; i < count; ++i) {
+    uint32_t done = 0u;
+    if (g_instant_geometry && geometry_idle(g3)) {
+        done = g3.RunGXFIFOWords(data, count);
+        settle_timing(g3);
+    }
+    for (uint32_t i = done; i < count; ++i) {
         if (nds_gxfifo_stalled()) return i;
         uint32_t value;
         std::memcpy(&value, data + i * 4u, sizeof value);

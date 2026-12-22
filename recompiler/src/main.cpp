@@ -1098,6 +1098,7 @@ void emit_function_body(std::FILE* f, const Function& fn,
     };
 
     std::unordered_set<uint32_t> backward_targets;
+    std::unordered_set<uint32_t> local_targets;
     std::unordered_set<uint32_t> bx_c_return_pcs;
     bool lr_alias[16] = {};
     lr_alias[14] = true;
@@ -1125,6 +1126,10 @@ void emit_function_body(std::FILE* f, const Function& fn,
             scan_ins.branch_target < scan_pc) {
             backward_targets.insert(scan_ins.branch_target);
         }
+        if (scan_ins.op == armv4t::IrOp::B &&
+            scan_ins.branch_target >= fn.addr &&
+            scan_ins.branch_target < fn.end_addr)
+            local_targets.insert(scan_ins.branch_target);
         if (scan_ins.op == armv4t::IrOp::BX &&
             have_prev_scan_ins &&
             prev_scan_ins.op == armv4t::IrOp::LDM &&
@@ -1183,6 +1188,10 @@ void emit_function_body(std::FILE* f, const Function& fn,
     constexpr std::size_t kMaxAluRun = 32;
     std::vector<armv4t::Instr> alu_run;
     uint32_t alu_run_end = fn.addr;
+    // Memory runs (codegen version 6): as above, except that a run ends at a
+    // branch target, where the next one starts, so no code is in two runs.
+    std::vector<armv4t::Instr> mem_run;
+    uint32_t mem_run_end = fn.addr;
 
     uint32_t pc = fn.addr;
     while (pc < fn.end_addr) {
@@ -1211,6 +1220,27 @@ void emit_function_body(std::FILE* f, const Function& fn,
             else
                 alu_run.clear();
         }
+        mem_run.clear();
+        if (pc >= mem_run_end) {
+            for (uint32_t at = pc;
+                 at < fn.end_addr && mem_run.size() < kMaxAluRun;
+                 at += step) {
+                std::size_t at_off = 0;
+                if (!source_offset_for(at, step, &at_off)) break;
+                if (at != pc && local_targets.count(at) != 0) break;
+                const armv4t::Instr cand =
+                    at == pc ? ins : decode_at(at, at_off);
+                if (!armv4t::ArmCodegen::mem_run_eligible(cand) ||
+                    !fast_after(at))
+                    break;
+                mem_run.push_back(cand);
+            }
+            if (mem_run.size() >= 2u)
+                mem_run_end =
+                    pc + static_cast<uint32_t>(mem_run.size()) * step;
+            else
+                mem_run.clear();
+        }
 
         std::fprintf(f, "L_%08X:\n", pc);
 
@@ -1235,10 +1265,12 @@ void emit_function_body(std::FILE* f, const Function& fn,
         ctx.fast_entry_labels = true;
         ctx.fast_fallthrough = fast_after(pc);
         ctx.alu_run = alu_run.empty() ? nullptr : &alu_run;
+        ctx.mem_run = mem_run.empty() ? nullptr : &mem_run;
         std::fputs(armv4t::ArmCodegen::emit_instr(ins, ctx, &ni).c_str(), f);
         ctx.fast_entry_labels = false;
         ctx.fast_fallthrough = false;
         ctx.alu_run = nullptr;
+        ctx.mem_run = nullptr;
         (void)ni;  // abort path is in the emit; tracked at audit time
         if (site && site->after) {
             emit_hook_site(f, *site->after, pc, ctx);

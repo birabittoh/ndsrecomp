@@ -3268,6 +3268,20 @@ void nds_dma_trigger(int cpu, uint32_t start_mode) {
     }
 }
 
+namespace {
+// `words` words at `addr`, all in Main RAM or all in the title's RAM; else null.
+const uint8_t* display_list_span(uint32_t addr, uint32_t words) {
+    const uint64_t bytes = uint64_t{words} * 4u;
+    if (addr < 0x02000000u || addr >= 0x03000000u)
+        return nds_bus_title_ram_span(addr, bytes);
+    const uint32_t offset = addr & g_busf_main.mask;
+    if (!g_busf_main.data || uint64_t{addr} + bytes > 0x03000000u ||
+        uint64_t{offset} + bytes > uint64_t{g_busf_main.mask} + 1u)
+        return nullptr;
+    return g_busf_main.data + offset;
+}
+}  // namespace
+
 void nds_dma_run(int cpu, unsigned long long target_cycles) {
     cpu &= 1;
     // EXACT, not round-sampled. The scheduler only calls this after
@@ -3292,20 +3306,16 @@ void nds_dma_run(int cpu, unsigned long long target_cycles) {
         // An engine that never has a backlog keeps requesting.
         uint32_t request_units = gamecard ? 1u
             : gxfifo && !nds_gpu3d_instant_geometry() ? 112u : UINT32_MAX;
+        const uint8_t* list = nullptr;
         while (d.remaining && g_runtime_cycles < target_cycles) {
-            // Instant geometry: the rest of a Main RAM display list goes in at
-            // once. It costs a token cycle, so that time still moves.
+            // Instant geometry: the rest of a display list in Main RAM or the
+            // title's RAM goes in at once. It costs a token cycle, so that
+            // time still moves.
             if (cpu == 0 && width == 4u && d.src_inc == 1 && d.dst_inc == 0 &&
                 d.cur_dst == 0x04000400u && nds_gpu3d_instant_geometry() &&
-                !nds_gxfifo_stalled() && g_busf_main.data &&
-                !(d.cur_src & 3u) && d.cur_src >= 0x02000000u &&
-                uint64_t{d.cur_src} + uint64_t{d.remaining} * 4u <= 0x03000000u &&
-                uint64_t{d.cur_src & g_busf_main.mask} +
-                        uint64_t{d.remaining} * 4u <=
-                    uint64_t{g_busf_main.mask} + 1u) {
-                const uint32_t sent = nds_gpu3d_send_words(
-                    g_busf_main.data + (d.cur_src & g_busf_main.mask),
-                    d.remaining);
+                !nds_gxfifo_stalled() && !(d.cur_src & 3u) &&
+                (list = display_list_span(d.cur_src, d.remaining)) != nullptr) {
+                const uint32_t sent = nds_gpu3d_send_words(list, d.remaining);
                 g_runtime_cycles += 2u;
                 d.burst_index = static_cast<uint16_t>(d.burst_index + sent);
                 d.cur_src += sent * 4u;

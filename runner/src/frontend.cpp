@@ -8529,7 +8529,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                                          ? present - presentation_ticks.swap : 0u);
             nds_android_perf_hint_frame(
                 static_cast<uint64_t>(work * 1e9 / double(frequency)),
-                1'000'000'000ull / 60u);
+                // 5/6 of the frame: with the whole frame as the target the
+                // system lowers the clocks until the work just fills it, and
+                // any heavier frame is late.
+                1'000'000'000ull / 72u);
             // Behind real time with the handoff: the loop's own period
             // without its pacing sleep (the threads' work overlaps, so no
             // per-thread sum says it), the last frame's.

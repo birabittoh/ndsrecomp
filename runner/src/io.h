@@ -388,6 +388,8 @@ bool     nds_bus_map_title_rom(uint32_t base, const uint8_t* data,
 // thread only.
 bool     nds_bus_map_title_ram(uint32_t base, uint32_t size);
 bool     nds_bus_title_ram_contains(uint32_t addr);
+// The block's bytes at [addr, addr + bytes), or null when not all inside it.
+const uint8_t* nds_bus_title_ram_span(uint32_t addr, uint64_t bytes);
 // Interactive play defaults to a battery-save file derived from the ROM.
 // Serve/batch gates leave this path empty unless explicitly requested. A
 // historical savestate load restores guest bytes session-locally and blocks

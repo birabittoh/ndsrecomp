@@ -612,6 +612,9 @@ void watch_push(uint8_t write, uint8_t width, uint32_t addr, uint32_t value) {
 }
 
 inline void ring_push(uint8_t write, uint8_t width, uint32_t addr, uint32_t value) {
+    // Interactive play has nothing that reads the ring or the watch, and the
+    // inline fast path skips both there too.
+    if (!g_runtime_deep_trace) return;
     BusEvent& e = g_ring[g_ring_w];
     e.seq = ++g_ring_seq;
     e.cpu = static_cast<uint8_t>(g_nds_active);
@@ -760,6 +763,13 @@ bool nds_bus_map_title_ram(uint32_t base, uint32_t size) {
     return true;
 }
 
+const uint8_t* nds_bus_title_ram_span(uint32_t addr, uint64_t bytes) {
+    const uint32_t offset = addr - g_title_ram_base;
+    if (offset >= g_title_ram.size() || bytes > g_title_ram.size() - offset)
+        return nullptr;
+    return g_title_ram.data() + offset;
+}
+
 bool nds_bus_title_ram_contains(uint32_t addr) {
     return !g_title_ram.empty() && addr - g_title_ram_base < g_title_ram.size();
 }
@@ -862,6 +872,10 @@ uint32_t g_memt_itcm_limit = 0;   // itcm_enable ? itcm_size : 0
 uint32_t g_memt_dtcm_base = 0;
 uint32_t g_memt_dtcm_size = 0;    // dtcm_enable ? dtcm_size : 0
 }
+
+#if defined(NDS_FLAT_ARM9_TIMING)
+#include "mem_run_access.h"
+#endif
 
 void bus_fast_refresh() {
     ++g_busf_mapping_generation;

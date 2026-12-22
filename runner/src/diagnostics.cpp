@@ -29,6 +29,11 @@
 #include "tier3.h"
 #include "wifi_net.h"
 
+#if defined(NDS_CLANG_PROFILE_GENERATE)
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_set_filename(const char* name);
+#endif
+
 extern "C" void runtime_fast_limit_stats(unsigned long long out[2][10]);
 
 namespace {
@@ -778,6 +783,23 @@ void nds_diagnostics_maybe_write_performance_sample(
             (stats.freq * static_cast<uint64_t>(g_interval_ms)) / 1000u;
         if (elapsed_ticks < threshold) return;
     }
+
+#if defined(NDS_CLANG_PROFILE_GENERATE)
+    // Mobile systems kill the app without running its exit handlers, so the
+    // counters are saved while it plays.
+    static unsigned profile_samples = 0;
+    if (++profile_samples % 10u == 0u) {
+        static const std::string profile_path =
+            nds_diagnostics_make_path("runner.profraw");
+        // A second write appends; the counters are totals.
+        std::remove(profile_path.c_str());
+        __llvm_profile_set_filename(profile_path.c_str());
+        const int failed = __llvm_profile_write_file();
+        std::fprintf(stderr, "[diagnostics] profile %s %s\n",
+                     failed ? "NOT written to" : "written to",
+                     profile_path.c_str());
+    }
+#endif
 
     const NdsFrontendLiveStats before = g_prev_frontend;
     const uint64_t frame_delta = sub_u64(stats.frames, before.frames);

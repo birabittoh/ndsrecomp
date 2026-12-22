@@ -561,3 +561,12 @@ into `CmdFIFOStall` with the same body. Three host-only counters
 (`HostGXFIFOWords`, `HostFIFOWrites`, `HostFIFOExecuted`) feed the runner's
 perf log; they are not hardware state and do not enter the serializer.
 FIFO, PIPE, stall, IRQ, DMA and command semantics are unchanged.
+
+## 0031-gpu3d-run-packed-words.patch
+
+2026-12-22: adds `RunGXFIFOWords`, which unpacks GXFIFO words as
+`WriteToGXFIFO` does and runs each command at once, without passing it through
+the FIFO and PIPE. The runner calls it only in instant geometry
+(`nds_gpu3d_set_instant_geometry`) on an idle engine. The FIFO DMA and IRQ
+checks run once per call. A `SwapBuffers` ends the run, and what follows it in
+its word is queued as before. No existing path changes.

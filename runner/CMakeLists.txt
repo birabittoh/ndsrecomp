@@ -50,6 +50,16 @@ set(NDS_ACCELERATED_RENDERER "PLUME" CACHE STRING
 set_property(CACHE NDS_ACCELERATED_RENDERER PROPERTY STRINGS COMPUTE OPENGL PLUME)
 option(NDS_BUILD_NATIVE_GL_TESTS "Build focused SDL3/native-GL context checks" OFF)
 option(NDS_LEAN_DIAGNOSTICS "Experiment: diagnostic sampling is explicitly armed" OFF)
+set(NDS_CLANG_PROFILE_LIST "" CACHE FILEPATH
+    "Clang: count the functions this -fprofile-list file allows. Such a build writes runner.profraw to the diagnostics folder while --diagnostics is on")
+set(NDS_CLANG_PROFILE "" CACHE FILEPATH
+    "Clang: optimize with this profile (llvm-profdata merge of runner.profraw)")
+option(NDS_RUNNER_THINLTO
+    "Clang: optimize the runner's own sources (not the banks) across files" OFF)
+option(NDS_FLAT_ARM9_TIMING
+    "ARM9 banks charge fixed cached-memory costs: approximate guest timing, about a third less bank code" OFF)
+set(NDS_FUNCTION_ORDER_FILE "" CACHE FILEPATH
+    "Linker symbol order (lld): one hot function per line, laid out together")
 option(NDS_CAPTURE_VIEW_REUSE "Experiment: reuse unchanged immutable capture texture views" OFF)
 option(NDS_GX_COMMAND_CACHE
     "Use guarded Main-RAM FIFO ingress and exact integer projection reuse" OFF)
@@ -437,6 +447,14 @@ add_library(nds_banks STATIC
     ${FW_BANK_DISPATCH}
     ${SM64DS_BANK_SOURCES}
     ${TITLE_BANK_SOURCES})
+if(ANDROID)
+    # The NDK's default, and nothing in a bank indexes a host array by a guest
+    # value: the only ones are the fixed register lists of block stores.
+    target_compile_options(nds_banks PRIVATE -fno-stack-protector)
+endif()
+if(NDS_FLAT_ARM9_TIMING)
+    target_compile_definitions(nds_banks PRIVATE NDS_FLAT_ARM9_TIMING=1)
+endif()
 ndsrecomp_limit_generated_compiles(nds_banks)
 ndsrecomp_limit_link(nds_banks)
 target_include_directories(nds_banks PRIVATE
@@ -1045,6 +1063,40 @@ if(NDS_COMPANION)
     message(STATUS "Companion app: on (recomp-companion ${NDS_RCOMP_ROOT})")
 endif()
 ndsrecomp_limit_link(nds_runner)
+if(NDS_FLAT_ARM9_TIMING)
+    # What the banks' memory runs call (mem_run_access.h).
+    target_compile_definitions(nds_runner PRIVATE NDS_FLAT_ARM9_TIMING=1)
+endif()
+if(NDS_RUNNER_THINLTO)
+    target_compile_options(nds_runner PRIVATE
+        "$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
+    target_link_options(nds_runner PRIVATE -flto=thin -Wl,--thinlto-jobs=8)
+endif()
+if(NDS_CLANG_PROFILE_LIST)
+    foreach(_target IN ITEMS nds_runner nds_banks)
+        target_compile_options(${_target} PRIVATE -fprofile-generate
+            "-fprofile-list=${NDS_CLANG_PROFILE_LIST}")
+    endforeach()
+    target_compile_definitions(nds_runner PRIVATE NDS_CLANG_PROFILE_GENERATE=1)
+    target_link_options(nds_runner PRIVATE -fprofile-generate)
+elseif(NDS_CLANG_PROFILE)
+    # Code that changed since the profile, or never ran in it, is built as
+    # without one.
+    foreach(_target IN ITEMS nds_runner nds_banks)
+        target_compile_options(${_target} PRIVATE
+            "-fprofile-use=${NDS_CLANG_PROFILE}"
+            -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+            -Wno-backend-plugin)
+    endforeach()
+endif()
+if(NDS_FUNCTION_ORDER_FILE)
+    # Names come and go with the banks: a missing one is not an error.
+    target_link_options(nds_runner PRIVATE
+        "-Wl,--symbol-ordering-file=${NDS_FUNCTION_ORDER_FILE}"
+        -Wl,--no-warn-symbol-ordering)
+    set_property(TARGET nds_runner APPEND PROPERTY
+        LINK_DEPENDS "${NDS_FUNCTION_ORDER_FILE}")
+endif()
 if(NDS_CORE_IPO)
     # Do not enable global IPO: imported banks, the native SDK and slirp keep
     # their existing object/archive identities. Exported runtime ABI stays on.

@@ -184,9 +184,11 @@ CpuCtx g_ctx[2];
 // without active-code invalidation.
 struct StaticExecutionGuard {
     const NdsStaticValidation* validation = nullptr;
-    uint32_t page_addr[4] = {};
-    uint32_t generation[4] = {};
-    const uint32_t* generation_ptr[4] = {};
+    // The first page_count entries are meaningful. Left unset otherwise: one
+    // of these is built for every guest call.
+    uint32_t page_addr[4];
+    uint32_t generation[4];
+    const uint32_t* generation_ptr[4];
     uint32_t page_count = 0u;
     bool invalidated = false;
 };
@@ -2059,6 +2061,9 @@ extern "C" void arm_set_nzcv_sbc(uint32_t a, uint32_t b, uint32_t ci, uint32_t r
 // and nothing else; a slot that is stale, mode-mismatched, or whose backing
 // pages moved simply is not used, and the ordinary lookup then refills it.
 namespace {
+#if defined(__GNUC__)
+__attribute__((noinline))  // link_enter_fast stays small beside it
+#endif
 void runtime_dispatch_impl(uint32_t target_pc, NdsLinkSlot* linked) {
     TailDispatchScope tail;
     for (;;) {
@@ -2304,13 +2309,63 @@ extern "C" void runtime_dispatch_literal_fallthrough(uint32_t target_pc) {
 // transfer into a host call, growing the stack without bound around a
 // cross-function guest loop -- the hazard docs/host_optimization_strategy.md
 // B2 names explicitly.
+namespace {
+// The common linked transfer, without runtime_dispatch_impl's frame and
+// per-class sampling: the slot resolves, nothing is being traced, and the
+// slice goes on. Same guest-visible steps in the same order. False, with
+// nothing done, for every other case; one transfer in kLinkFullEvery also
+// goes the full way so that the dispatch timing keeps its samples.
+constexpr uint32_t kLinkFullEvery = 64u;
+uint32_t g_link_full_in = kLinkFullEvery;
+
+inline bool link_enter_fast(NdsLinkSlot* slot, uint64_t& class_events) {
+    if (g_runtime_deep_trace || !link_enabled() || --g_link_full_in == 0u) {
+        if (g_link_full_in == 0u) g_link_full_in = kLinkFullEvery;
+        return false;
+    }
+    const LinkGuard* guard = nullptr;
+    if (!link_slot_admit(slot, &guard) || (guard && guard->serial))
+        return false;
+    if (g_cycle_cap != 0 && g_runtime_cycles >= g_cycle_cap) return false;
+    ++class_events;
+    ++g_nds_dispatch_stats[g_nds_active].dispatch_total;
+    nds_pc_profile_note_exec(g_nds_active, slot->target_pc & ~1u);
+    ++g_link_hits[g_nds_active];
+    uint32_t target_pc;
+    NdsLinkSlot* linked;
+    {
+        TailDispatchScope tail;
+        g_cpu.R[15] = slot->target_pc & ~1u;
+        StaticGuardScope guard_scope;
+        guard_scope.prepare_linked(slot->fn, guard);
+        guard_scope.invoke();
+        if (!tail.state.pending) {
+#if defined(NDS_MKDS_PERFORMANCE) || defined(NDS_MPH_PERFORMANCE)
+            if (g_nds_active == NDS_ARM9 && nds_performance_execution())
+                g_nds_unwinding = 1u;
+#endif
+            return true;
+        }
+        target_pc = tail.state.target_pc;
+        linked = tail.state.linked;
+    }
+    runtime_dispatch_impl(target_pc, linked);
+    return true;
+}
+}  // namespace
+
 extern "C" void runtime_link_branch(NdsLinkSlot* slot) {
+    if (link_enter_fast(slot,
+                        g_nds_dispatch_stats[g_nds_active].literal_branch))
+        return;
     ++g_nds_dispatch_stats[g_nds_active].literal_branch;
     nds_dispatch_tag(NDS_DISPATCH_CLASS_LITERAL_BRANCH);
     runtime_dispatch_impl(slot->target_pc & ~1u, slot);
 }
 
 extern "C" void runtime_link_call(NdsLinkSlot* slot) {
+    if (link_enter_fast(slot, g_nds_dispatch_stats[g_nds_active].literal_call))
+        return;
     ++g_nds_dispatch_stats[g_nds_active].literal_call;
     nds_dispatch_tag(NDS_DISPATCH_CLASS_LITERAL_CALL);
     runtime_dispatch_impl(slot->target_pc & ~1u, slot);

@@ -3202,6 +3202,66 @@ void GPU3D::WriteToGXFIFO(u32 val) noexcept
     }
 }
 
+u32 GPU3D::RunGXFIFOWords(const u8* data, u32 count) noexcept
+{
+    u32 taken = 0;
+    while (taken < count && !FlushRequest)
+    {
+        u32 val;
+        memcpy(&val, data + taken * 4, 4);
+        taken++;
+        HostGXFIFOWords++;
+
+        // the unpacking is WriteToGXFIFO's
+        if (NumCommands == 0)
+        {
+            NumCommands = 4;
+            CurCommand = val;
+            ParamCount = 0;
+            TotalParams = CmdNumParams[CurCommand & 0xFF];
+
+            if (TotalParams > 0) continue;
+        }
+        else
+            ParamCount++;
+
+        for (;;)
+        {
+            const u32 command = CurCommand & 0xFF;
+            if (command || (NumCommands == 4 && CurCommand == 0))
+            {
+                const CmdFIFOEntry entry = MakeCmdFIFOEntry(command, val);
+                if (FlushRequest) [[unlikely]]
+                    CmdFIFOWrite(entry);
+                else
+                {
+                    HostFIFOWrites++;
+                    HostFIFOExecuted++;
+                    if (command == 0x11 || command == 0x12) NumPushPopCommands++;
+                    else if (command >= 0x70 && command <= 0x72) NumTestCommands++;
+                    ExecuteEntry(entry);
+                }
+            }
+
+            if (ParamCount >= TotalParams)
+            {
+                CurCommand >>= 8;
+                NumCommands--;
+                if (NumCommands == 0) break;
+
+                ParamCount = 0;
+                TotalParams = CmdNumParams[CurCommand & 0xFF];
+            }
+            if (ParamCount < TotalParams)
+                break;
+        }
+    }
+
+    CheckFIFODMA();
+    CheckFIFOIRQ();
+    return taken;
+}
+
 const u8* GPU3D::CommandParamCounts() noexcept { return CmdNumParams; }
 
 void GPU3D::WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept

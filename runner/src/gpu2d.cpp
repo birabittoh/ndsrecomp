@@ -3240,8 +3240,10 @@ void composite_adaptive_frame(const AdaptiveCtx& ctx) {
     BandPool* const pool = g_band_pool.get();
     // Without a wide-3D snapshot for this width the line source is
     // nds_gpu3d_wide_line(), which reads GPU3D scratch that only the
-    // scheduler thread may touch. Serial is then the only correct answer.
-    if (!pool || !ctx.snapshot_matches) {
+    // scheduler thread may touch. Serial is then the only correct answer,
+    // unless the frame composes no CPU 3D at all (the GPU draws it).
+    if (!pool ||
+        !(ctx.snapshot_matches || ctx.metadata_only || ctx.no_3d)) {
         ++g_band_serial_frames;
         for (int y = 0; y < 192; ++y)
             composite_adaptive_line(ctx, y, g_adaptive_scratch);

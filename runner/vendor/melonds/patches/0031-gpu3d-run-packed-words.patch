@@ -1,0 +1,87 @@
+diff --git a/runner/vendor/melonds/GPU3D.cpp b/runner/vendor/melonds/GPU3D.cpp
+index 36c8d70..7539498 100644
+--- a/runner/vendor/melonds/GPU3D.cpp
++++ b/runner/vendor/melonds/GPU3D.cpp
+@@ -3202,6 +3202,66 @@ void GPU3D::WriteToGXFIFO(u32 val) noexcept
+     }
+ }
+ 
++u32 GPU3D::RunGXFIFOWords(const u8* data, u32 count) noexcept
++{
++    u32 taken = 0;
++    while (taken < count && !FlushRequest)
++    {
++        u32 val;
++        memcpy(&val, data + taken * 4, 4);
++        taken++;
++        HostGXFIFOWords++;
++
++        // the unpacking is WriteToGXFIFO's
++        if (NumCommands == 0)
++        {
++            NumCommands = 4;
++            CurCommand = val;
++            ParamCount = 0;
++            TotalParams = CmdNumParams[CurCommand & 0xFF];
++
++            if (TotalParams > 0) continue;
++        }
++        else
++            ParamCount++;
++
++        for (;;)
++        {
++            const u32 command = CurCommand & 0xFF;
++            if (command || (NumCommands == 4 && CurCommand == 0))
++            {
++                const CmdFIFOEntry entry = MakeCmdFIFOEntry(command, val);
++                if (FlushRequest) [[unlikely]]
++                    CmdFIFOWrite(entry);
++                else
++                {
++                    HostFIFOWrites++;
++                    HostFIFOExecuted++;
++                    if (command == 0x11 || command == 0x12) NumPushPopCommands++;
++                    else if (command >= 0x70 && command <= 0x72) NumTestCommands++;
++                    ExecuteEntry(entry);
++                }
++            }
++
++            if (ParamCount >= TotalParams)
++            {
++                CurCommand >>= 8;
++                NumCommands--;
++                if (NumCommands == 0) break;
++
++                ParamCount = 0;
++                TotalParams = CmdNumParams[CurCommand & 0xFF];
++            }
++            if (ParamCount < TotalParams)
++                break;
++        }
++    }
++
++    CheckFIFODMA();
++    CheckFIFOIRQ();
++    return taken;
++}
++
+ const u8* GPU3D::CommandParamCounts() noexcept { return CmdNumParams; }
+ 
+ void GPU3D::WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept
+diff --git a/runner/vendor/melonds/GPU3D.h b/runner/vendor/melonds/GPU3D.h
+index bdc7f5b..399f9f2 100644
+--- a/runner/vendor/melonds/GPU3D.h
++++ b/runner/vendor/melonds/GPU3D.h
+@@ -193,6 +193,11 @@ public:
+     // Native ingress supplies predecoded packed words; effects still enter
+     // the ordinary FIFO and execute through the unchanged geometry engine.
+     static const u8* CommandParamCounts() noexcept;
++    // Host: runs packed GXFIFO words at once, without the FIFO between them.
++    // Only for an idle engine: FIFO and pipe empty, no swap pending. Returns
++    // the words taken, fewer than count when a SwapBuffers came up; what
++    // followed it in its word is queued.
++    u32 RunGXFIFOWords(const u8* data, u32 count) noexcept;
+     void WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept;
+     ProjectionCache NativeProjectionCache;
+     void ProjectVertex(Vertex* vertex) noexcept;

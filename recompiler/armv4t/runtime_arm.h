@@ -77,6 +77,32 @@ extern NdsCpu g_nds_active;
 #define NDS_MACHINERY_INLINE static inline
 #endif
 
+// On the paths a generated bank rarely takes: the compiler lays the blocks
+// that call these out after the body's hot code. Banks are far larger than
+// any L1 I-cache, and a Cortex-A720 spent 43% of the emulation thread's
+// cycles waiting for instructions.
+#if defined(NDS_STATIC_CPU) && defined(__GNUC__)
+#define NDS_BANK_COLD __attribute__((cold))
+#else
+#define NDS_BANK_COLD
+#endif
+
+// NDS_FLAT_ARM9_TIMING (runner CMake option): ARM9 banks charge fixed costs,
+// those of cached code and data, instead of deriving each fetch's and each
+// access's region. Guest timing is then approximate, and the banks smaller.
+// I/O and video memory keep the uncached cost, so polling loops do not spin
+// more often per guest cycle.
+#if defined(NDS_FLAT_ARM9_TIMING) && defined(NDS_STATIC_CPU)
+#if NDS_STATIC_CPU == 0
+#define NDS_BANK_FLAT_TIMING 1
+// Memory runs (codegen version 6). NDS_BANK_NO_RUNS compiles the same timing
+// one instruction at a time, the reference the runs are tested against.
+#if !defined(NDS_BANK_NO_RUNS)
+#define NDS_BANK_RUNS 1
+#endif
+#endif
+#endif
+
 // Nintendo DS runner dispatch ABI.  Runtime-materialized firmware can reuse
 // the same virtual address for different code generations, so generated rows
 // may carry an exact byte validation for the function they enter.  Immutable
@@ -458,6 +484,7 @@ static inline void bus_write_u8(uint32_t addr, uint8_t val) {
 // 1/2/4, seq 0/1, both CPUs and several CP15 configurations asserting this
 // path == runtime_mem_cycles_reference() exactly. NO guest-visible cycle
 // value changes.
+NDS_BANK_COLD
 uint32_t runtime_mem_cycles_slow(uint32_t addr, uint32_t width,
                                  uint32_t sequential);
 // Per-CPU last data-access address; arm7_cycle_combine reads it. Published
@@ -487,6 +514,9 @@ NDS_MACHINERY_INLINE uint32_t runtime_mem_cycles(uint32_t addr, uint32_t width,
 #if defined(NDS_PROFILE_MEM_TIMING)
     // The profile build counts every access by region; keep one code path.
     return runtime_mem_cycles_slow(addr, width, sequential);
+#elif defined(NDS_BANK_FLAT_TIMING)
+    (void)width;
+    return addr - 0x04000000u < 0x07000000u ? 8u : (sequential ? 1u : 3u);
 #else
     if (g_nds_active == NDS_ARM9) {
         g_last_data_addr[0] = addr;
@@ -614,8 +644,23 @@ void arm9_code_fast_invalidate(void);
 // exception-return tick site, and its g_last_code_pc[1] store is read by
 // arm7_cycle_combine); under -DNDS_STATIC_CPU it folds away entirely, so an
 // ARM9 bank keeps only the fast path and an ARM7 bank keeps only the call.
+// runtime_code_cycles() on the ARM7, for a pc whose region needs no I/O
+// register (the slot and Wi-Fi windows do): folds to a constant and the
+// g_last_code_pc store for a literal pc.
+NDS_HOT_INLINE uint32_t nds_arm7_code_cycles(uint32_t pc) {
+    if (pc - 0x04800000u < 0x00010000u || pc - 0x08000000u < 0x03000000u)
+        return runtime_code_cycles(pc);
+    g_last_code_pc[1] = pc;
+    const bool bus16 = pc - 0x02000000u < 0x01000000u ||
+                       pc - 0x06000000u < 0x01000000u;
+    return bus16 && (g_cpu.cpsr & CPSR_T_BIT) == 0u ? 1u : 0u;
+}
 NDS_HOT_INLINE uint32_t nds_code_numc(uint32_t pc, uint32_t k) {
-    if (g_nds_active != NDS_ARM9) return runtime_code_cycles(pc);
+#if defined(NDS_BANK_FLAT_TIMING)
+    (void)pc;
+    return (k >> 8) & 0xFFu;                      // the cached class
+#endif
+    if (g_nds_active != NDS_ARM9) return nds_arm7_code_cycles(pc);
     if (g_arm9_code_pub_gen != g_cp15_timing_generation)
         return runtime_code_cycles(pc);
     // No g_last_code_pc[0] store: only the ARM7 slot is ever read
@@ -631,7 +676,11 @@ NDS_HOT_INLINE uint32_t nds_code_numc(uint32_t pc, uint32_t k) {
 // bump, a dropped publication), so below the limit the generation check
 // above is known to pass and is skipped. Same result as nds_code_numc().
 NDS_HOT_INLINE uint32_t nds_code_numc_entered(uint32_t pc, uint32_t k) {
-    if (g_nds_active != NDS_ARM9) return runtime_code_cycles(pc);
+#if defined(NDS_BANK_FLAT_TIMING)
+    (void)pc;
+    return (k >> 8) & 0xFFu;                      // the cached class
+#endif
+    if (g_nds_active != NDS_ARM9) return nds_arm7_code_cycles(pc);
     if (k == 0u) return 0u;                       // Thumb odd halfword
     const uint32_t region = (k >> g_arm9_code_class_shift) & 0xFFu;
     return pc < g_arm9_itcm_code_limit ? 1u : region;
@@ -646,6 +695,11 @@ NDS_HOT_INLINE uint32_t nds_code_numc_entered(uint32_t pc, uint32_t k) {
 NDS_HOT_INLINE bool nds_code_numc_run(uint32_t first_pc, uint32_t last_pc,
                                       uint32_t n_line, uint32_t n_edge,
                                       uint32_t* out) {
+#if defined(NDS_BANK_FLAT_TIMING)
+    (void)first_pc; (void)last_pc;
+    *out = n_line + n_edge * 3u;
+    return true;
+#endif
     const uint32_t lim = g_arm9_itcm_code_limit;
     if (last_pc < lim) { *out = n_line + n_edge; return true; }
     if (first_pc < lim) return false;
@@ -683,6 +737,13 @@ NDS_HOT_INLINE int arm_cond_passes_i(unsigned cond) {
 // ISA in bit 0 (Thumb when set); each helper returns its CPU's clock units.
 uint32_t arm7_refill_cycles(uint32_t target);
 uint32_t arm9_refill_cycles(uint32_t target);
+#if defined(NDS_BANK_FLAT_TIMING)
+// The cached refill, less its cache-line term.
+NDS_HOT_INLINE uint32_t nds_flat_refill_cycles(uint32_t target) {
+    return (target & 3u) == 1u ? 3u : 4u;
+}
+#define arm9_refill_cycles nds_flat_refill_cycles
+#endif
 
 // ARM9 per-instruction cycle COMBINE — melonDS's exact AddCycles_C /
 // AddCycles_CI / AddCycles_CD / AddCycles_CDI model (ARM.h). Given this
@@ -716,6 +777,28 @@ static inline uint32_t arm9_cycle_combine(uint32_t numC, uint32_t numD,
 }
 uint32_t arm7_cycle_combine(uint32_t flat_cycles, uint32_t numD,
                             uint32_t is_load, uint32_t has_internal);
+#if defined(NDS_STATIC_CPU) && defined(__GNUC__)
+// The commonest class inline: no data access and no internal cycle, where the
+// code region alone decides (nds_arm7_code_cycles has just stored its pc).
+NDS_HOT_INLINE uint32_t nds_arm7_cycle_combine(uint32_t flat_cycles,
+                                               uint32_t numD, uint32_t is_load,
+                                               uint32_t has_internal) {
+    if (__builtin_constant_p(numD) && numD == 0u &&
+        __builtin_constant_p(has_internal) && !has_internal) {
+        const uint32_t pc = g_last_code_pc[1];
+        if (flat_cycles == 0u) return 0u;
+        if (!(pc - 0x04800000u < 0x00010000u ||
+              pc - 0x08000000u < 0x03000000u)) {
+            const bool bus16 = pc - 0x02000000u < 0x01000000u ||
+                               pc - 0x06000000u < 0x01000000u;
+            return flat_cycles +
+                   (bus16 && (g_cpu.cpsr & CPSR_T_BIT) == 0u ? 1u : 0u);
+        }
+    }
+    return arm7_cycle_combine(flat_cycles, numD, is_load, has_internal);
+}
+#define arm7_cycle_combine nds_arm7_cycle_combine
+#endif
 
 // ── Shifter helpers ────────────────────────────────────────────────
 // Generated code uses these for data-processing operand2 shifts and
@@ -885,7 +968,7 @@ void runtime_dispatch_bad_entry(uint32_t target_pc);
 // g_runtime_live_transfer_trace is the published mirror of the live-overlay
 // transfer_trace flag; the tail re-tests it, so the armed path is identical.
 extern uint32_t g_runtime_live_transfer_trace;
-void runtime_live_transfer_slow(uint32_t source_pc, uint32_t target_pc,
+NDS_BANK_COLD void runtime_live_transfer_slow(uint32_t source_pc, uint32_t target_pc,
                                 uint32_t transfer_type);
 #ifdef NDS_RUNTIME_ABI_SHIMS
 void runtime_live_transfer(uint32_t source_pc, uint32_t target_pc,
@@ -943,7 +1026,7 @@ uint32_t runtime_deferred_cycles_take(void);
 // cost ONE not-taken branch, not a five-argument call — generated code emits
 // it at every guest store and every branch. The recording body is out of
 // line in runtime_arm.cpp; the armed behaviour is byte-identical.
-void runtime_trace_event_slow(uint32_t kind, uint32_t pc, uint32_t addr,
+NDS_BANK_COLD void runtime_trace_event_slow(uint32_t kind, uint32_t pc, uint32_t addr,
                               uint32_t value, uint32_t aux);
 #ifdef NDS_RUNTIME_ABI_SHIMS
 void runtime_trace_event(uint32_t kind, uint32_t pc, uint32_t addr,
@@ -994,7 +1077,7 @@ uint32_t runtime_fp_count(void);
 // the runtime), so old- and new-emission banks each count exactly once.
 extern uint64_t g_insn_count[2];   // [0]=ARM9, [1]=ARM7 retired-insn ordinals
 extern uint32_t g_insn_hook_armed; // nonzero → per-insn runtime_insn_slow()
-void runtime_insn_slow(void);      // armed-path payload; no counter bump
+NDS_BANK_COLD void runtime_insn_slow(void);      // armed-path payload; no counter bump
 // Write the whole ring (oldest-first) as a compact binary file: a 16-byte
 // header {u32 magic 'GFP1', u32 entry_size, u64 count} followed by `count`
 // RuntimeFpEntry records. Returns the number of records written (0 on error).
@@ -1038,8 +1121,8 @@ extern unsigned char g_nds_unwinding;
 // Faithful out-of-line paths. These are the ORIGINAL runtime_tick /
 // runtime_should_yield bodies, unmodified except for the limit republish at
 // the "nothing to do" exit.
-void runtime_tick_slow(uint32_t cycles);
-bool runtime_should_yield_slow(void);
+NDS_BANK_COLD void runtime_tick_slow(uint32_t cycles);
+NDS_BANK_COLD bool runtime_should_yield_slow(void);
 // Force the next per-instruction poll back onto the faithful path.
 void runtime_clear_fast_limit(void);
 
@@ -1078,7 +1161,7 @@ NDS_MACHINERY_INLINE bool runtime_should_yield(void) {
 // return-push instead of cancelling it — the call-return stack is saved/
 // restored per-CPU across the preemption, so the guest return survives.
 NDS_MACHINERY_INLINE bool runtime_unwinding(void) {
-    return g_nds_unwinding != 0u;
+    return __builtin_expect(g_nds_unwinding != 0u, 0);
 }
 #endif
 
@@ -1094,7 +1177,7 @@ NDS_MACHINERY_INLINE bool runtime_unwinding(void) {
 // hook cannot be armed and the whole sequence is the counter bump. At or
 // over the limit runtime_insn_enter_slow() runs the three steps above in
 // that order and returns what the yield check returned.
-bool runtime_insn_enter_slow(void);
+NDS_BANK_COLD bool runtime_insn_enter_slow(void);
 NDS_MACHINERY_INLINE bool runtime_insn_due(void) {
     return __builtin_expect(g_runtime_cycles >= g_nds_fast_limit, 0);
 }
@@ -1118,6 +1201,52 @@ NDS_MACHINERY_INLINE bool runtime_tick_fast(uint32_t cycles) {
     runtime_tick_slow(cycles);
     return false;
 }
+
+#if defined(NDS_BANK_RUNS)
+// ── Memory runs (codegen version 6, ARM9 banks only) ──────────────────
+// Direct pointers to ordinary RAM (main RAM, WRAM, TCM), or null for
+// anything else, which the run leaves to the per-instruction code. Stores
+// return 0 when they did nothing for that reason, 1 when done, and 2 when
+// done and the limit was cleared (the store touched code), so the run has to
+// stop there. Same addresses and side effects as bus_read_* / bus_write_*.
+const uint8_t* runtime_run_ptr_other(uint32_t addr, uint32_t width);
+const uint8_t* runtime_run_span(uint32_t addr, uint32_t bytes);
+uint32_t runtime_run_store_u32(uint32_t addr, uint32_t val);
+uint32_t runtime_run_store_u16(uint32_t addr, uint32_t val);
+uint32_t runtime_run_store_u8(uint32_t addr, uint32_t val);
+uint32_t runtime_run_store_block(uint32_t addr, const uint32_t* words,
+                                 uint32_t count);
+// Ends a run early; see runtime_arm.cpp's codegen (arm_codegen.cpp
+// run_leave). 0: go on past the entry of `pc`, 1: at it, 2: return.
+NDS_BANK_COLD uint32_t nds_run_leave(uint32_t pc, uint32_t retired,
+                                     uint32_t cycles);
+// The deep trace records every access, and the ITCM window only comes before
+// main RAM in nds_busf_classify's order when it is larger than it can map.
+NDS_MACHINERY_INLINE bool nds_run_ready(void) {
+    return __builtin_expect(g_runtime_deep_trace == 0u &&
+                            g_busf_itcm_limit <= 0x02000000u, 1);
+}
+// `addr` is aligned to `width`, so no access crosses a window's end.
+NDS_MACHINERY_INLINE const uint8_t* nds_run_ptr(uint32_t addr,
+                                                uint32_t width) {
+    const uint32_t d = addr - g_busf_dtcm_base;
+    const uint8_t* p;
+    if (d < g_busf_dtcm_limit)
+        p = g_busf_dtcm.data + d;
+    else if (__builtin_expect(addr - 0x02000000u < 0x01000000u, 1))
+        p = g_busf_main.data + (addr & g_busf_main.mask);
+    else
+        return runtime_run_ptr_other(addr, width);
+    if (!p) __builtin_unreachable();  // both exist while guest code runs
+    return p;
+}
+NDS_MACHINERY_INLINE uint32_t nds_run_u32(const uint8_t* p) {
+    uint32_t v; memcpy(&v, p, 4); return v;
+}
+NDS_MACHINERY_INLINE uint32_t nds_run_u16(const uint8_t* p) {
+    uint16_t v; memcpy(&v, p, 2); return v;
+}
+#endif
 
 // Cooperative slice-yield signal, checked ONLY at backward branches (loop
 // tops, which are dispatch entries). Lets the scheduler preempt a guest

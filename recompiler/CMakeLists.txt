@@ -128,6 +128,16 @@ if(Python3_Interpreter_FOUND)
         --work "${CMAKE_CURRENT_BINARY_DIR}/flat-execution-work")
   endif()
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+    # Random programs, memory runs against one instruction at a time.
+    add_test(NAME mem_runs
+      COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_mem_runs.py"
+        --recompiler $<TARGET_FILE:nds_recompile>
+        --compiler "${CMAKE_CXX_COMPILER}"
+        --runtime-include "${CMAKE_CURRENT_LIST_DIR}/armv4t"
+        --core-include
+            "${CMAKE_CURRENT_LIST_DIR}/../external/arm-recomp-core/common"
+        --work "${CMAKE_CURRENT_BINARY_DIR}/mem-runs-work")
     # Compiles and executes a hooked fixture bank (docs/midasm-hooks.md).
     # The bank is C; the test drives the same toolchain with `-x c`.
     add_test(NAME hooks_end_to_end

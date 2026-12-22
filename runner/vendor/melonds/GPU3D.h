@@ -193,6 +193,11 @@ public:
     // Native ingress supplies predecoded packed words; effects still enter
     // the ordinary FIFO and execute through the unchanged geometry engine.
     static const u8* CommandParamCounts() noexcept;
+    // Host: runs packed GXFIFO words at once, without the FIFO between them.
+    // Only for an idle engine: FIFO and pipe empty, no swap pending. Returns
+    // the words taken, fewer than count when a SwapBuffers came up; what
+    // followed it in its word is queued.
+    u32 RunGXFIFOWords(const u8* data, u32 count) noexcept;
     void WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept;
     ProjectionCache NativeProjectionCache;
     void ProjectVertex(Vertex* vertex) noexcept;
