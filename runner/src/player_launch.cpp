@@ -345,9 +345,6 @@ bool write_default_settings(const fs::path& path,
                             const NdsFrontendOptions& options) {
     std::ofstream out(path);
     out << "# " << nds_game_display_name(options) << " settings.\n"
-        << "# Edit this file with the game closed. The in-game menu (Esc)\n"
-        << "# updates the values it covers and keeps everything else,\n"
-        << "# comments included.\n"
         << "\n[paths]\n"
         << "# Empty means the default. Relative paths start from this "
            "folder.\n"
