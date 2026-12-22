@@ -6088,12 +6088,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // confirmation goes up instead -- and the game carries on while it is
     // answered, whatever that answer is -- or there is no prompt and it closes
     // as it always did.
-    auto begin_close_prompt = [&]() {
-        if (!nds_close_prompt_begin()) {
-            running = false;
-            return;
-        }
-        // Whatever was held goes: the guest plays on without a key down.
+    // Whatever was held goes: the guest plays on without a key down.
+    auto release_held_input = [&]() {
         keyboard_pressed = controller_pressed = mouse_pressed = 0;
         stick_pressed = 0;
         clear_tab_turbo();
@@ -6110,20 +6106,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         publish_keys();
     };
 
-    // The answer to a close request, whatever it was: none while the prompt is
-    // up, and a quick save may have run first. Cancelling carries on; closing
-    // ends the game as its window's close button would (pending saves written).
-    auto serve_close_prompt = [&]() {
-        switch (nds_close_prompt_result()) {
-            case NdsCloseResult::None:
-                break;
-            case NdsCloseResult::Cancel:
-                // The game carries on as it was.
-                break;
-            case NdsCloseResult::Close:
-                running = false;
-                break;
+    auto begin_close_prompt = [&]() {
+        if (!nds_close_prompt_begin()) {
+            running = false;
+            return;
         }
+        release_held_input();
     };
 
     // Which of the prompt's inputs a DS button bit is (kNdsButtonMasks' order),
@@ -6303,6 +6291,88 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         if (wait) nds_savestate_wait_for_pending_save();
         NdsSavestateSlotResult completed{};
         if (nds_savestate_slot_poll_save(&completed)) show_savestate_result(completed);
+    };
+    auto run_state_command = [&](const NdsSavestateSlotCommand& state_command) {
+        if (state_command.action == NdsSavestateSlotAction::Load)
+            finish_pending_save(true);
+        const NdsSavestateSlotResult result =
+            state_command.action == NdsSavestateSlotAction::Save ?
+            nds_savestate_slot_request_save(
+                options.savestate_directory,
+                {options.savestate_build_id, options.savestate_rom_sha1},
+                state_command) :
+            nds_savestate_slot_execute(
+                options.savestate_directory,
+                {options.savestate_build_id, options.savestate_rom_sha1},
+                state_command);
+        show_savestate_result(result);
+        if (result.success &&
+            state_command.action ==
+                NdsSavestateSlotAction::Load) {
+            // gpu3d_savestate_import() clears the readback-latency
+            // flag as part of installing a fresh renderer, so the
+            // live stage has to be re-established. Skipped once the
+            // governor is terminally disabled: the installed state
+            // is then whatever survived the failure.
+            if (!perf_governor.apply_failed &&
+                options.perf_governor_mode !=
+                    NdsPerfGovernorMode::Off &&
+                !apply_performance_governor_stage(
+                    presentation, perf_governor.stage,
+                    requested_internal_scale)) {
+                nds_perf_governor_mark_apply_failed(
+                    &perf_governor);
+                nds_perf_governor_record_transition(
+                    perf_governor.stage, perf_governor.stage,
+                    NdsPerfGovernorReason::ApplyFailed,
+                    shown_frames, perf_governor.stage2_held,
+                    true);
+                nds_diagnostics_note_perf_governor_transition(
+                    perf_governor.stage, perf_governor.stage,
+                    "apply_failed");
+            }
+            blend_cache.valid = false;
+            // A load re-primes the machine, so it also opens a new
+            // digest epoch: it is the only alignment point two
+            // independently launched processes share, since
+            // shown_frames at load time is wall-clock dependent.
+            ++g_frame_digest_epoch;
+            // Guest input registers came from historical state;
+            // the live host controls become authoritative again
+            // before the restored machine executes a round.
+            publish_keys();
+            if (mouse_down) {
+                set_touch_from_mouse(
+                    static_cast<float>(last_touch_event_x),
+                    static_cast<float>(last_touch_event_y),
+                    true, options.screen_layout,
+                    bottom_logical_width);
+            } else {
+                nds_set_touch(0, 0, false);
+            }
+        }
+    };
+
+    // The answer to a close request or a load's question, whatever it was: none
+    // while the prompt is up, and a quick save may have run first. Cancelling
+    // carries on; closing ends the game as its window's close button would
+    // (pending saves written).
+    auto serve_close_prompt = [&]() {
+        switch (nds_close_prompt_result()) {
+            case NdsCloseResult::None:
+                break;
+            case NdsCloseResult::Cancel:
+                // The game carries on as it was.
+                break;
+            case NdsCloseResult::Close:
+                running = false;
+                break;
+            case NdsCloseResult::Load:
+                finish_pending_save(true);
+                run_state_command({NdsSavestateSlotAction::Load,
+                                   nds_close_prompt_slot()});
+                break;
+        }
     };
 
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
@@ -6922,64 +6992,19 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     function_key, sdl_event_shift(event), false,
                     &state_command);
                 if (state_shortcut) {
-                    if (state_command.action == NdsSavestateSlotAction::Load)
+                    // A load of a slot that has a state asks first.
+                    bool ask = false;
+                    if (state_command.action == NdsSavestateSlotAction::Load) {
                         finish_pending_save(true);
-                    const NdsSavestateSlotResult result =
-                        state_command.action == NdsSavestateSlotAction::Save ?
-                        nds_savestate_slot_request_save(
-                            options.savestate_directory,
-                            {options.savestate_build_id, options.savestate_rom_sha1},
-                            state_command) :
-                        nds_savestate_slot_execute(
-                            options.savestate_directory,
-                            {options.savestate_build_id, options.savestate_rom_sha1},
-                            state_command);
-                    show_savestate_result(result);
-                    if (result.success &&
-                        state_command.action ==
-                            NdsSavestateSlotAction::Load) {
-                        // gpu3d_savestate_import() clears the readback-latency
-                        // flag as part of installing a fresh renderer, so the
-                        // live stage has to be re-established. Skipped once the
-                        // governor is terminally disabled: the installed state
-                        // is then whatever survived the failure.
-                        if (!perf_governor.apply_failed &&
-                            options.perf_governor_mode !=
-                                NdsPerfGovernorMode::Off &&
-                            !apply_performance_governor_stage(
-                                presentation, perf_governor.stage,
-                                requested_internal_scale)) {
-                            nds_perf_governor_mark_apply_failed(
-                                &perf_governor);
-                            nds_perf_governor_record_transition(
-                                perf_governor.stage, perf_governor.stage,
-                                NdsPerfGovernorReason::ApplyFailed,
-                                shown_frames, perf_governor.stage2_held,
-                                true);
-                            nds_diagnostics_note_perf_governor_transition(
-                                perf_governor.stage, perf_governor.stage,
-                                "apply_failed");
-                        }
-                        blend_cache.valid = false;
-                        // A load re-primes the machine, so it also opens a new
-                        // digest epoch: it is the only alignment point two
-                        // independently launched processes share, since
-                        // shown_frames at load time is wall-clock dependent.
-                        ++g_frame_digest_epoch;
-                        // Guest input registers came from historical state;
-                        // the live host controls become authoritative again
-                        // before the restored machine executes a round.
-                        publish_keys();
-                        if (mouse_down) {
-                            set_touch_from_mouse(
-                                static_cast<float>(last_touch_event_x),
-                                static_cast<float>(last_touch_event_y),
-                                true, options.screen_layout,
-                                bottom_logical_width);
-                        } else {
-                            nds_set_touch(0, 0, false);
-                        }
+                        ask = nds_savestate_slot_metadata(
+                                  options.savestate_directory,
+                                  state_command.slot).exists &&
+                              nds_close_prompt_begin_load(state_command.slot);
                     }
+                    if (ask)
+                        release_held_input();
+                    else
+                        run_state_command(state_command);
                 } else if (scancode == SDL_SCANCODE_ESCAPE &&
                            (relative_mouse.captured() ||
                             virtual_stylus_active())) {

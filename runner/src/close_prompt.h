@@ -63,6 +63,18 @@ using NdsClosePrompter = bool (*)(NdsClosePrompt* prompt);
 // what is not done by kNdsClosePromptSaveTimeoutMs later simply closes.
 using NdsCloseSaveHandler = void (*)();
 
+// A title's confirmation before a savestate slot (1-based, as its F key) is
+// loaded: true to fill `prompt` (lines, confirm, cancel) and show it, false to
+// load at once. With none registered a slot loads at once.
+using NdsLoadPrompter = bool (*)(unsigned slot, NdsClosePrompt* prompt);
+void nds_close_prompt_set_load(NdsLoadPrompter prompter);
+
+// A slot's load was asked for: true when the confirmation is up (the caller
+// loads on NdsCloseResult::Load, the slot from nds_close_prompt_slot), false
+// when it should load now. A close asked for meanwhile takes its place.
+bool nds_close_prompt_begin_load(unsigned slot);
+unsigned nds_close_prompt_slot();
+
 // Registers a title's prompt and its quick save (static initializers, like a
 // setting or a touch button; null clears). Safe from any thread.
 void nds_close_prompt_set(NdsClosePrompter prompter);
@@ -102,7 +114,7 @@ void nds_close_prompt_hover(NdsCloseRow row);
 // What the loop does next, and clears it: none while a prompt is up, cancel
 // when he turned it away, close when he answered yes -- after the quick save,
 // if one was asked for.
-enum class NdsCloseResult { None = 0, Cancel, Close };
+enum class NdsCloseResult { None = 0, Cancel, Close, Load };
 NdsCloseResult nds_close_prompt_result();
 
 // For a title's thread: its quick save is done, whatever it took and whether

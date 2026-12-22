@@ -53,6 +53,8 @@ struct State {
     std::vector<std::pair<NdsCloseRow, NdsClosePromptRect>> bands;
     int layout_width = -1;              // and against which width
     bool second = false;                // the "are you sure" prompt after Quit
+    bool load = false;                  // it asks about a slot's load, not a close
+    unsigned slot = 0;                  // that slot
     bool dirty = false;                 // the highlight moved since
     Clock::time_point save_started{};   // when the quick save was asked for
 };
@@ -83,6 +85,7 @@ bool BadgeShown(const Badge& b) {
 
 std::atomic<NdsClosePrompter> g_prompter{nullptr};
 std::atomic<NdsCloseSaveHandler> g_save_handler{nullptr};
+std::atomic<NdsLoadPrompter> g_load_prompter{nullptr};
 std::atomic<bool> g_ready{false};
 
 // ---- layout -----------------------------------------------------------------
@@ -375,6 +378,40 @@ void nds_close_prompt_set_save(NdsCloseSaveHandler save) {
     g_save_handler.store(save, std::memory_order_release);
 }
 
+void nds_close_prompt_set_load(NdsLoadPrompter prompter) {
+    g_load_prompter.store(prompter, std::memory_order_release);
+}
+
+bool nds_close_prompt_begin_load(unsigned slot) {
+    const NdsLoadPrompter prompter =
+        g_load_prompter.load(std::memory_order_acquire);
+    if (!prompter) return false;
+
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::None) return true;  // one at a time
+    s.prompt = {};
+    s.row = 0;
+    s.second = false;
+    if (!prompter(slot, &s.prompt)) return false;
+    if (s.prompt.lines.empty()) s.prompt.lines.push_back("Load this state?");
+    if (s.prompt.confirm.empty()) s.prompt.confirm = "Yes";
+    if (s.prompt.cancel.empty()) s.prompt.cancel = "No";
+    s.prompt.offer_save = false;
+    s.load = true;
+    s.slot = slot;
+    s.dirty = true;
+    s.phase = Phase::Showing;
+    std::fprintf(stderr, "[load] asking about slot %u\n", slot);
+    return true;
+}
+
+unsigned nds_close_prompt_slot() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.slot;
+}
+
 bool nds_close_prompt_begin() {
     const NdsClosePrompter prompter =
         g_prompter.load(std::memory_order_acquire);
@@ -382,7 +419,10 @@ bool nds_close_prompt_begin() {
 
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    if (s.phase != Phase::None) return true;  // one at a time
+    // One at a time, but a close takes the place of a load's question.
+    if (s.phase != Phase::None && !s.load) return true;
+    s.load = false;
+    s.dirty = true;
     s.prompt = {};
     s.row = 0;
     s.second = false;
@@ -444,8 +484,14 @@ namespace {
 void Take(State& s, NdsCloseRow row) {
     if (row == NdsCloseRow::Cancel || (!s.prompt.offer_save && row == NdsCloseRow::Save)) {
         s.phase = Phase::None;
-        std::fprintf(stderr, "[close] turned away\n");
+        std::fprintf(stderr, "[%s] turned away\n", s.load ? "load" : "close");
         return;  // the game carries on
+    }
+
+    if (s.load) {  // asked once
+        s.phase = Phase::None;
+        s.pending = NdsCloseResult::Load;
+        return;
     }
 
     // Quit, whether or not a save was offered: once more, with the options
