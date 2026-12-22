@@ -838,6 +838,10 @@ const uint32_t* nds_gpu3d_capture_line(int) {
     return g_capture_reference_override ? g_capture_reference_line.data() : g_3d_line.data();
 }
 uint16_t nds_gpu3d_output_width() { return g_3d_output_width; }
+uint16_t nds_gpu3d_output_view_width() { return g_3d_output_width; }
+uint16_t nds_gpu3d_output_height() { return 192; }
+bool nds_gpu3d_cpu_frame_deferred() { return false; }
+void nds_gpu3d_draw_deferred_frame(bool) {}
 const uint32_t* nds_gpu3d_wide_line(int) {
     ++g_wide_line_reads;
     return g_3d_line.data();

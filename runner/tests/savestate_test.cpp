@@ -172,6 +172,12 @@ bool patch_section_u8(const std::filesystem::path& path, uint32_t tag,
     return false;
 }
 
+// For a message the checked call itself fills in: taken by reference, since
+// the order arguments are evaluated in is unspecified.
+bool expect(bool condition, const std::string& message) {
+    return expect(condition, message.c_str());
+}
+
 bool expect_le32_at(const std::vector<uint8_t>& bytes, size_t offset,
                     uint32_t value, const char* message) {
     if (!expect(offset + 4u <= bytes.size(), message)) return false;
@@ -281,7 +287,7 @@ bool core_roundtrip() {
         "build-for-roundtrip", "0123456789abcdef0123456789abcdef01234567"};
     std::string error;
     if (!expect(nds_savestate_save_core(path.string(), identity, &error),
-                error.c_str()))
+                error))
         return false;
 
     bus_init();
@@ -292,7 +298,7 @@ bool core_roundtrip() {
     scheduler_reset_cpu(1, 0x00000000u, 0xD3u);
 
     if (!expect(nds_savestate_load_core(path.string(), identity, &error),
-                error.c_str()))
+                error))
         return false;
 
     NdsBusMemorySnapshot after_mem{};
@@ -343,11 +349,11 @@ bool identity_rejects() {
         "build-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
     std::string error;
     bool ok = expect(nds_savestate_save_core(path.string(), identity, &error),
-                     error.c_str());
-    const NdsSavestateIdentity wrong_build{
+                     error);
+    const NdsSavestateIdentity other_build{
         "build-b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
-    ok &= expect(!nds_savestate_load_core(path.string(), wrong_build, &error),
-                 "wrong exact build id must be rejected");
+    ok &= expect(nds_savestate_load_core(path.string(), other_build, &error),
+                 "a state from another build must load");
     const NdsSavestateIdentity wrong_rom{
         "build-a", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"};
     ok &= expect(!nds_savestate_load_core(path.string(), wrong_rom, &error),
@@ -378,7 +384,7 @@ bool corrupt_section_rejects() {
         "build-a", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"};
     std::string error;
     if (!expect(nds_savestate_save_core(path.string(), identity, &error),
-                error.c_str()))
+                error))
         return false;
     FILE* f = std::fopen(path.string().c_str(), "r+b");
     if (!expect(f != nullptr, "open state for corruption"))
@@ -419,7 +425,7 @@ bool scheduler_cpu_byte_layout_is_stable() {
     sched.cpu[0].r8_12_fiq[4] = 0x71727374u;
     sched.crs_depth[0] = 2u;
     sched.deferred_cycles[0] = 0x81828384u;
-    sched.cycles[0] = 0x0102030405060708ull;
+    sched.cycles[0] = 0x0001020304050608ull;
     sched.started[0] = 1u;
     sched.terminal_halted[0] = 0u;
     sched.crs[0][0] = 0x91929394u;
@@ -433,7 +439,9 @@ bool scheduler_cpu_byte_layout_is_stable() {
     sched.started[1] = 0u;
     sched.terminal_halted[1] = 1u;
     sched.crs[1][0] = 0xE1E2E3E4u;
-    sched.system_timestamp = 0x0001020325262728ull;
+    // The ARM9 runs at twice the system clock: an import whose two times do
+    // not fit that would be rescaled.
+    sched.system_timestamp = sched.cycles[0] >> 1;
 
     if (!expect(scheduler_savestate_import(sched, nullptr),
                 "import scheduler layout"))
@@ -443,7 +451,7 @@ bool scheduler_cpu_byte_layout_is_stable() {
         "build-layout", "0123456789abcdef0123456789abcdef01234567"};
     std::string error;
     if (!expect(nds_savestate_save_core(path.string(), identity, &error),
-                error.c_str()))
+                error))
         return false;
 
     std::vector<uint8_t> payload;
@@ -494,9 +502,9 @@ bool scheduler_cpu_byte_layout_is_stable() {
                          "ARM9 CRS depth follows CPU fields without padding");
     ok &= expect_le32_at(payload, kDeferred, 0x81828384u,
                          "ARM9 deferred cycles offset is stable");
-    ok &= expect_le32_at(payload, kCycles + 0u, 0x05060708u,
+    ok &= expect_le32_at(payload, kCycles + 0u, 0x04050608u,
                          "ARM9 cycles low word is little-endian");
-    ok &= expect_le32_at(payload, kCycles + 4u, 0x01020304u,
+    ok &= expect_le32_at(payload, kCycles + 4u, 0x00010203u,
                          "ARM9 cycles high word is little-endian");
     ok &= expect(payload[kStarted] == 1u && payload[kTerminalHalted] == 0u,
                  "ARM9 scheduler flags are packed bytes");
@@ -516,10 +524,10 @@ bool scheduler_cpu_byte_layout_is_stable() {
     ok &= expect_le32_at(payload, cpu1 + kCrs, 0xE1E2E3E4u,
                          "ARM7 CRS entry is little-endian");
     ok &= expect_le32_at(payload, 2u * kEncodedSchedulerCpuBlockBytes + 0u,
-                         0x25262728u,
+                         0x82028304u,
                          "system timestamp low word is little-endian");
     ok &= expect_le32_at(payload, 2u * kEncodedSchedulerCpuBlockBytes + 4u,
-                         0x00010203u,
+                         0x00008101u,
                          "system timestamp high word is little-endian");
 
     std::filesystem::remove(path);
@@ -543,7 +551,7 @@ bool semantic_import_failure_rolls_back() {
     ok &= expect(seed_core_state(0x11u, 0x11111111u, 0x00000001u),
                  "seed saved state");
     ok &= expect(nds_savestate_save_core(path.string(), identity, &error),
-                 error.c_str());
+                 error);
     ok &= expect(seed_core_state(0x77u, 0x77777777u, 0x00002001u),
                  "seed current state before invalid runtime load");
     ok &= expect(patch_section_u32(path, kSectionRtim, 24u, 2u),
@@ -555,7 +563,7 @@ bool semantic_import_failure_rolls_back() {
     ok &= expect(seed_core_state(0x11u, 0x11111111u, 0x00000001u),
                  "reseed saved state");
     ok &= expect(nds_savestate_save_core(path.string(), identity, &error),
-                 error.c_str());
+                 error);
     ok &= expect(seed_core_state(0x88u, 0x88888888u, 0x00002002u),
                  "seed current state before invalid scheduler load");
     ok &= expect(patch_section_u32(
@@ -753,10 +761,10 @@ bool io_core_roundtrip_and_rollback() {
     std::string error;
     bool ok = expect(io_savestate_import(saved, &error), "seed IO state") &&
         expect(nds_savestate_save_core(path.string(), identity, &error),
-               error.c_str()) &&
+               error) &&
         expect(io_savestate_import(current, &error), "mutate IO state") &&
         expect(nds_savestate_load_core(path.string(), identity, &error),
-               error.c_str());
+               error);
     NdsIoCoreSaveState actual{};
     ok &= expect(io_savestate_export(&actual), "export loaded IO state");
     ok &= expect(same_io_core(actual, saved),
@@ -941,11 +949,11 @@ bool peripheral_roundtrip_rollback_and_deadlines() {
     bool ok = expect(io_peripheral_savestate_import(saved, &error),
                      "seed peripheral state") &&
         expect(nds_savestate_save_core(path.string(), identity, &error),
-               error.c_str()) &&
+               error) &&
         expect(io_peripheral_savestate_import(current, &error),
                "mutate peripheral state") &&
         expect(nds_savestate_load_core(path.string(), identity, &error),
-               error.c_str());
+               error);
     NdsIoPeripheralSaveState actual{};
     NdsIoPeripheralSaveState expected = saved;
     expected.backup_persistence_detached = 1u;
@@ -990,7 +998,7 @@ bool peripheral_roundtrip_rollback_and_deadlines() {
     ok &= expect(io_peripheral_savestate_import(saved, &error),
                  "reseed peripheral deadline state") &&
         expect(nds_savestate_save_core(path.string(), identity, &error),
-               error.c_str()) &&
+               error) &&
         expect(io_peripheral_savestate_import(current, &error),
                "restore current state before stale deadline load") &&
         expect(patch_section_u32(path, kSectionIopf, 12u,
@@ -1076,15 +1084,15 @@ bool video_sections_roundtrip_and_prevalidate() {
     std::string error;
     savestate_test_set_video_pattern(0x31u);
     bool ok = expect(nds_savestate_save_core(path.string(), identity, &error),
-                     error.c_str());
+                     error);
 
     savestate_test_set_video_pattern(0x71u);
     ok &= expect(nds_savestate_load_core(path.string(), identity, &error),
-                 error.c_str());
+                 error);
     ok &= expect(savestate_test_video_matches(0x31u),
                  "VRAM, mid-frame GPU2D capture, and GPU3D roundtrip");
     ok &= expect(nds_savestate_save_core(replay.string(), identity, &error),
-                 error.c_str());
+                 error);
     std::vector<uint8_t> original, repeated;
     for (uint32_t tag : {kSectionVram, kSectionGp2d, kSectionGp3d}) {
         ok &= expect(section_payload(path, tag, &original),
@@ -1239,7 +1247,7 @@ bool spu_sections_roundtrip_replay_and_rollback() {
     const NdsSpuSaveState saved = patterned_spu(0x11u);
     bool ok = expect(spu_savestate_import(saved, &error), "seed active SPU") &&
         expect(nds_savestate_save_core(path.string(), identity, &error),
-               error.c_str());
+               error);
 
     const uint64_t first_start = nds_spu_debug_output_produced();
     nds_tick_spu(64u * 1024u);
@@ -1252,7 +1260,7 @@ bool spu_sections_roundtrip_replay_and_rollback() {
                  "capture first SPU memory window");
 
     ok &= expect(nds_savestate_load_core(path.string(), identity, &error),
-                 error.c_str());
+                 error);
     std::array<int16_t, 2> stale{};
     ok &= expect(nds_spu_read_output(stale.data(), 1u) == 0u,
                  "load discards abandoned host presentation samples");
@@ -1261,7 +1269,7 @@ bool spu_sections_roundtrip_replay_and_rollback() {
         expect(same_spu(loaded, saved),
                "all sound channels, captures, and mixer phase roundtrip");
     ok &= expect(nds_savestate_save_core(replay.string(), identity, &error),
-                 error.c_str());
+                 error);
 
     const uint64_t second_start = nds_spu_debug_output_produced();
     nds_tick_spu(64u * 1024u);

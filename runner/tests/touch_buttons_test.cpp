@@ -89,7 +89,7 @@ bool Test() {
                      nds_touch_buttons_hit(256, 256.0f, 180.0f) == -1,
                  "misses") && ok;
 
-    // The sides, and a second button in the row, left of the first.
+    // The sides (a third of the way down), and a second button in the row, left of the first.
     nds_touch_button_set_shown(chat, false);
     nds_touch_button_set_shown(left, true);
     ok = require(nds_touch_buttons_any() && nds_touch_buttons_extent() == 0,
@@ -103,17 +103,17 @@ bool Test() {
     nds_touch_buttons_update();
     ok = require(nds_touch_button_shown(extra), "query: shown") && ok;
     ok = require(nds_touch_buttons_extent() == 50, "row of two") && ok;
-    ok = require(nds_touch_buttons_hit(256, 10.0f, 96.0f) == left &&
-                     nds_touch_buttons_hit(256, 245.0f, 96.0f) == right &&
+    ok = require(nds_touch_buttons_hit(256, 10.0f, 64.0f) == left &&
+                     nds_touch_buttons_hit(256, 245.0f, 64.0f) == right &&
                      nds_touch_buttons_hit(256, 215.0f, 180.0f) == extra &&
                      nds_touch_buttons_hit(256, 233.0f, 180.0f) == chat &&
-                     nds_touch_buttons_hit(256, 128.0f, 96.0f) == -1,
+                     nds_touch_buttons_hit(256, 128.0f, 64.0f) == -1,
                  "sides and row") && ok;
     out.clear();
     nds_touch_buttons_layout(256, &out);
     bool sides = false;
     for (const auto& r : out)
-        sides |= r.x == 2 && r.y == 87 && r.w == 22 && r.h == 18;
+        sides |= r.x == 2 && r.y == 55 && r.w == 22 && r.h == 18;
     ok = require(sides, "left middle") && ok;
 
     for (int id : {chat, left, right})

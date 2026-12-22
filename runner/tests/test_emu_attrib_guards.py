@@ -94,7 +94,7 @@ SITES = [
     ("gpu3d.cpp", "nds_gpu3d_vcount215", "NDS_EMU_GPU3D_FRAME"),
     ("gpu3d.cpp", "nds_gpu3d_vcount144", "NDS_EMU_GPU3D_FRAME"),
     ("gpu2d.cpp", "nds_gpu2d_render_scanline", "NDS_EMU_RASTER2D"),
-    ("tier3.cpp", "tier3_run", "NDS_EMU_TIER3_ARM9"),
+    ("tier3.cpp", "tier3_run_impl", "NDS_EMU_TIER3_ARM9"),
     # The poll BODY, which live_overlay_poll() now reaches through a countdown
     # gate. The region must sit here, at the work, and not at the gate: timing
     # a gated-out call would put two rdtsc reads back on every scheduler round
@@ -151,11 +151,13 @@ statements = [l.strip() for l in round_body.splitlines()
 # Everything before NdsEmuRound runs UNATTRIBUTED, so the allowlist is the
 # assertion: only the activity guard and the pc-profile note block (whose cost
 # must NOT land in SCHED_OTHER -- the 0.29 ms/f artifact the Kanden A/B
-# measured when it lived inside the region) may precede it. Any other
+# measured when it lived inside the region) may precede it, plus the ARM9 clock
+# change, which returns at once unless a new clock was requested. Any other
 # statement sneaking above the round region is scheduler work escaping the
 # partition.
 PRE_ROUND_ALLOWED = ("RoundActivityGuard", "{", "}", "static uint64_t pc_note_",
-                     "if ((pc_note_", "nds_pc_profile_note(", ": g_slot[")
+                     "if (nds_pc_detail::g_enabled && (pc_note_",
+                     "set_arm9_clock_shift(", "nds_pc_profile_note(", ": g_slot[")
 pre_round = []
 for stmt in statements:
     if stmt.startswith("NdsEmuRound"):
@@ -167,7 +169,7 @@ check("scheduler_run_round constructs NdsEmuRound",
       pre_round is not None, "NdsEmuRound not found in round body")
 stray = [s for s in (pre_round or [])
          if not any(s.startswith(p) for p in PRE_ROUND_ALLOWED)]
-check("only the activity guard and the pc-profile note precede NdsEmuRound",
+check("only the allowed statements precede NdsEmuRound",
       pre_round is not None and not stray,
       f"unattributed statements before the round region: {stray!r}")
 check("the pc-profile note is sampled OUTSIDE the emu round region",
@@ -345,10 +347,10 @@ check("debug server exposes emu_attrib",
 # ── 6. Always-on, not armed ────────────────────────────────────────────────
 check("round sampler defaults on (no env required)",
       re.search(r'getenv\("NDS_PROFILE_EMU"\)', impl) is not None
-      and re.search(r'if \(!v \|\| !v\[0\]\) return 31u;', impl) is not None,
+      and re.search(r'if \(!v \|\| !v\[0\]\) return kNdsLeanDiagnostics \? 0u : 31u;', impl) is not None,
       "the default must measure; env is an override, never the enable")
 check("bus sampler defaults on",
-      re.search(r'if \(!v \|\| !v\[0\]\) return 1009u;', impl) is not None,
+      re.search(r'if \(!v \|\| !v\[0\]\) return kNdsLeanDiagnostics \? 0u : 1009u;', impl) is not None,
       "the bus breakdown must default on")
 
 print()

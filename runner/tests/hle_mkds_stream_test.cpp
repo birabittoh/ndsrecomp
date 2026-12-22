@@ -186,6 +186,7 @@ bool runtime_should_yield(){return g_runtime_cycles>=g_nds_fast_limit;}
 bool runtime_unwinding(){return g_nds_unwinding!=0;}
 int runtime_call_should_return(uint32_t pc){if(!pio_fixture::active)require(pc==target,"return target");return 1;}
 void runtime_dispatch(uint32_t){}
+void runtime_note_cpsr_unmask(uint32_t,uint32_t){}
 void runtime_dispatch_with_exchange(uint32_t){}
 }
 int main(int argc,char** argv){try{if(argc==3&&std::strcmp(argv[1],"--pio")==0){pio_fixture::differential(argv[2]);return 0;}smoke();if(argc==2)differential(argv[1]);else require(argc==1,"usage: hle_mkds_stream_test [private-mainram.bin] | --pio private-arm9.bin");std::puts("[hle_mkds_stream_test] PASS");return 0;}catch(const std::exception& e){std::fprintf(stderr,"[hle_mkds_stream_test] FAIL: %s\n",e.what());return 1;}}

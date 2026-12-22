@@ -199,7 +199,7 @@ def main():
 
     # ── 3b. The Tier-3 loop is bounded by the same deadline ──────────────
     tier3 = TIER3_CPP.read_text(encoding="utf-8", errors="replace")
-    run = body(tier3, "tier3_run")
+    run = body(tier3, "tier3_run_impl")
     if "g_nds_fast_limit" not in run:
         fail("the Tier-3 per-instruction loop no longer consults the "
              "deadline; its five cross-TU exit polls are back per "

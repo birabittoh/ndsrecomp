@@ -212,7 +212,7 @@ int main() {
             !require(defaults.mph_pad_bindings.ui_left == "None") ||
             !require(defaults.mph_pad_bindings.ui_right == "None") ||
             !require(defaults.virtual_stylus.enabled) ||
-            !require(defaults.virtual_stylus.binding == "Tab") ||
+            !require(defaults.virtual_stylus.binding == "None") ||
             !require(defaults.virtual_stylus.tap_binding == "None") ||
             !require(defaults.virtual_stylus.pad_hold_binding == "Pad LT") ||
             !require(defaults.virtual_stylus.pad_tap_binding == "Pad A") ||

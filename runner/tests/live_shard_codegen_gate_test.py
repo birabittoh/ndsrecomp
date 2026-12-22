@@ -91,10 +91,17 @@ def build_shard(work: Path, cc: str, implib_dir: Path, runner_test: Path,
 
     final = backend / f"{bank}_candidate-v{codegen_version}{SUFFIX}"
     stage = final.with_suffix(f".stage{SUFFIX}")
+    includes = [ROOT / "recompiler" / "armv4t",
+                ROOT / "external" / "arm-recomp-core" / "common"]
+    if sys.platform == "win32":
+        # lld-link, unlike MinGW ld, does not auto-import data: use the
+        # tool's copy of the headers with the runner symbols marked dllimport.
+        (work / "tcc").mkdir(exist_ok=True)
+        includes = [tool.tcc_include_dir(argparse.Namespace(
+            runtime_include=includes, cache=work))]
     command = [
         cc, "-shared", "-O0", "-g0", "-DNDS_STATIC_CPU=0",
-        "-I", str(ROOT / "recompiler" / "armv4t"),
-        "-I", str(ROOT / "external" / "arm-recomp-core" / "common"),
+        *(arg for path in includes for arg in ("-I", str(path))),
         "-o", str(stage), str(stub), str(wrapper),
     ]
     if sys.platform == "win32":

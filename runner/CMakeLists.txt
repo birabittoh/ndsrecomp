@@ -1768,7 +1768,8 @@ ndsrecomp_link_tomlpp(frontend_config_test)
         src/net/lobby_json.cpp
         src/net/lobby_ws.cpp
         src/net/mp_beacon.cpp
-        src/net/mp_wire.cpp)
+        src/net/mp_wire.cpp
+        src/net/netplay_chat.cpp)
     target_include_directories(online_lobby_test PRIVATE src
                                "${NDS_RECOMP_NET_ROOT}/include")
     target_link_libraries(online_lobby_test PRIVATE recomp_net
@@ -1825,10 +1826,22 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   target_include_directories(gx_command_batch_test PRIVATE vendor/melonds)
   add_test(NAME gx_command_batch_test COMMAND gx_command_batch_test)
 
+  # These tests keep whole geometry engines or frames in locals: more than the
+  # 1 MiB main-thread stack Windows gives by default (8 MiB on Linux).
+  function(ndsrecomp_test_stack target)
+    if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+      target_link_options(${target} PRIVATE "LINKER:/STACK:16777216")
+    elseif(WIN32)
+      target_link_options(${target} PRIVATE "LINKER:--stack,16777216")
+    endif()
+  endfunction()
+
   add_executable(gpu3d_gxstream_test tests/gpu3d_gxstream_test.cpp
       src/gpu3d_gxstream.cpp
       vendor/melonds/GPU3D.cpp vendor/melonds/GPU3D_Soft.cpp vendor/melonds/Savestate.cpp)
-  target_include_directories(gpu3d_gxstream_test PRIVATE src vendor/melonds)
+  target_include_directories(gpu3d_gxstream_test PRIVATE src vendor/melonds
+      ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t ${NDS_ARM_RECOMP_INCLUDE_DIRS})
+  ndsrecomp_test_stack(gpu3d_gxstream_test)
   add_test(NAME gpu3d_gxstream_test COMMAND gpu3d_gxstream_test)
 
   # Offline smooth_3d diagnosis of an NDS_GX_CMD_TRACE (not a test).
@@ -2137,9 +2150,16 @@ ndsrecomp_link_tomlpp(frontend_config_test)
     # surface: an explicit .def names the exports, --out-implib names the
     # import library the shard links against. ENABLE_EXPORTS alone produces
     # neither under MinGW.
-    target_link_options(live_overlay_preflight_test PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/live_overlay_preflight_exports.def"
-        "-Wl,--out-implib,${CMAKE_CURRENT_BINARY_DIR}/liblive_overlay_preflight_test.dll.a")
+    if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+      # link.exe / lld-link: CMake passes a .def source as /DEF, and
+      # ENABLE_EXPORTS writes live_overlay_preflight_test.lib by itself.
+      target_sources(live_overlay_preflight_test PRIVATE
+          tests/live_overlay_preflight_exports.def)
+    else()
+      target_link_options(live_overlay_preflight_test PRIVATE
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/live_overlay_preflight_exports.def"
+          "-Wl,--out-implib,${CMAKE_CURRENT_BINARY_DIR}/liblive_overlay_preflight_test.dll.a")
+    endif()
     set_property(TARGET live_overlay_preflight_test APPEND PROPERTY
         LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/live_overlay_preflight_exports.def")
@@ -2206,6 +2226,7 @@ ndsrecomp_link_tomlpp(frontend_config_test)
       src
       ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t
       ${NDS_ARM_RECOMP_INCLUDE_DIRS})
+  ndsrecomp_test_stack(gpu2d_window_test)
   add_test(NAME gpu2d_window_test COMMAND gpu2d_window_test)
 
   if(NDS_BUILD_NATIVE_GL_TESTS AND NDS_GL_HOST AND NDS_SDL_BACKEND STREQUAL "SDL3")

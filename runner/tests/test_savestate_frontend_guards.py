@@ -28,7 +28,7 @@ def check(name, condition, detail=""):
 load_branch = re.search(
     r"if\s*\(\s*result\.success\s*&&\s*state_command\.action\s*==\s*"
     r"NdsSavestateSlotAction::Load\s*\)\s*\{(?P<body>.*?)"
-    r"\n\s*\}\s*\n\s*\}\s*else\s+if\s*\(scancode == SDL_SCANCODE_ESCAPE\)",
+    r"\n\s*\}\s*\n\s*\}\s*else\s+if\s*\(\s*scancode == SDL_SCANCODE_ESCAPE\b",
     source,
     re.S,
 )

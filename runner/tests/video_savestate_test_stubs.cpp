@@ -1,8 +1,17 @@
 #include <cstdint>
 
+#include <functional>
+
+#include "cpu_render_handoff.h"
 #include "net/net_ring.h"
 
 extern "C" unsigned long long g_runtime_cycles = 0;
+
+unsigned g_nds_arm9_clock_shift = 1;
+
+// No render worker here: everything runs on the caller.
+bool nds_cpu_render_on_worker() { return false; }
+void nds_cpu_render_main(std::function<void()> request) { request(); }
 
 uint16_t nds_powercontrol9() { return 0xFFFFu; }
 void nds_raise_irq(int, uint32_t) {}
