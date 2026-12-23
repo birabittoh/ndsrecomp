@@ -19,12 +19,9 @@
 #include <SDL.h>
 #endif
 
-#include "gpu2d.h"
 #include "io.h"
+#include "screenshot.h"
 #include "title_save.h"
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
-#include "melonds_compute/ComputeHost.h"
-#endif
 
 #if !defined(_WIN32)
 #include "update/http.h"
@@ -180,85 +177,42 @@ void refresh(State& s) {
 
 // ---- Screenshots ----------------------------------------------------------
 
-// A shot waiting for its pixels: the HD presenter's split capture, or after
-// kShotWait frames without one (1x, the GL host), both native screens.
-struct PendingShot {
-    bool active = false;
-    int kind = 0, frames = 0;
-    std::string trigger, caption, variant;
-};
-constexpr int kShotWait = 30;
-
-void submit_native(const PendingShot& p) {
-    // Both screens, top over bottom, as the DS shows them.
-    static std::vector<uint8_t> rgba(256u * 384u * 4u);
-    for (int screen = 0; screen < 2; ++screen) {
-        const uint32_t* fb = nds_gpu2d_framebuffer(screen);
-        if (!fb) return;
-        uint8_t* out = rgba.data() + size_t(screen) * 256u * 192u * 4u;
-        for (size_t i = 0; i < 256u * 192u; ++i) {
-            out[4 * i] = static_cast<uint8_t>(fb[i] >> 16);
-            out[4 * i + 1] = static_cast<uint8_t>(fb[i] >> 8);
-            out[4 * i + 2] = static_cast<uint8_t>(fb[i]);
-            out[4 * i + 3] = 255;
-        }
-    }
-    const int rc = rcomp_submit_screenshot_rgba_ex(
-        rgba.data(), 256, 384, 256 * 4, p.kind, p.trigger.c_str(),
-        p.caption.c_str(), p.variant.empty() ? nullptr : p.variant.c_str());
-    std::fprintf(stderr, "[companion] screenshot %s, native (%d)\n",
-                 p.trigger.c_str(), rc);
-}
-
-// Frontend thread, once per host frame.
+// Frontend thread, once per host frame: hands the client the frame it asked
+// for (screenshot.h).
 void serve_shots() {
-    static PendingShot pending;
-    if (!pending.active) {
-        int kind = 0;
-        char trigger[128], caption[256], variant[32];
-        if (rcomp_poll_capture_request_ex(&kind, trigger, sizeof trigger,
-                                          caption, sizeof caption, variant,
-                                          sizeof variant) != 1)
-            return;
-        pending = {true, kind, 0, trigger, caption, variant};
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
-        nds_compute_host_request_capture();
-#endif
+    static bool waiting = false;
+    if (waiting) return;
+    int kind = 0;
+    char trigger_text[128], caption_text[256], variant_text[32];
+    if (rcomp_poll_capture_request_ex(&kind, trigger_text, sizeof trigger_text,
+                                      caption_text, sizeof caption_text,
+                                      variant_text, sizeof variant_text) != 1)
         return;
-    }
-#if defined(NDS_HAVE_COMPUTE_RENDERER)
-    std::vector<uint8_t> game, ui;
-    unsigned w = 0, h = 0;
-    if (nds_compute_host_take_capture(game, ui, w, h) && w && h) {
-        // A frame without a UI of its own (no HD 3D to split, nothing in
-        // front of it) goes as one picture: no layer to show or hide.
-        bool has_ui = false;
-        for (size_t i = 3; i < ui.size() && !has_ui; i += 4) has_ui = ui[i] != 0;
-        if (!has_ui) {
-            const int rc = rcomp_submit_screenshot_rgba_ex(
-                game.data(), int(w), int(h), int(w) * 4, pending.kind,
-                pending.trigger.c_str(), pending.caption.c_str(),
-                pending.variant.empty() ? nullptr : pending.variant.c_str());
-            std::fprintf(stderr, "[companion] screenshot %s, %ux%u, no UI (%d)\n",
-                         pending.trigger.c_str(), w, h, rc);
-            pending.active = false;
-            return;
-        }
-        const int rc = rcomp_submit_screenshot_layers(
-            game.data(), int(w) * 4, ui.data(), int(w) * 4, int(w), int(h),
-            pending.kind, pending.trigger.c_str(), pending.caption.c_str(),
-            pending.variant.empty() ? nullptr : pending.variant.c_str());
-        std::fprintf(stderr, "[companion] screenshot %s, %ux%u with UI (%d)\n",
-                     pending.trigger.c_str(), w, h, rc);
-        pending.active = false;
-        return;
-    }
-#endif
-    if (++pending.frames < kShotWait) return;
-    submit_native(pending);
-    pending.active = false;
+    waiting = true;
+    nds_screenshot_capture([kind, trigger = std::string(trigger_text),
+                            caption = std::string(caption_text),
+                            variant = std::string(variant_text)](
+                               const std::shared_ptr<const NdsScreenshot>& shot) {
+        waiting = false;
+        const int w = int(shot->width), h = int(shot->height);
+        const char* var = variant.empty() ? nullptr : variant.c_str();
+        // Without a UI of its own it goes as one picture: no layer to show
+        // or hide.
+        const int rc =
+            shot->ui.empty()
+                ? rcomp_submit_screenshot_rgba_ex(
+                      shot->game.data(), w, h, w * 4, kind, trigger.c_str(),
+                      caption.c_str(), var)
+                : rcomp_submit_screenshot_layers(
+                      shot->game.data(), w * 4, shot->ui.data(), w * 4, w, h,
+                      kind, trigger.c_str(), caption.c_str(), var);
+        std::fprintf(stderr, "[companion] screenshot %s, %dx%d, %s (%d)\n",
+                     trigger.c_str(), w, h,
+                     shot->native ? "native"
+                                  : shot->ui.empty() ? "no UI" : "with UI",
+                     rc);
+    });
 }
-
 
 // ---- Cloud save --------------------------------------------------------------
 
@@ -555,7 +509,8 @@ void nds_companion_save_in_play() {
 void nds_companion_screenshot(int kind, const char* trigger,
                               const char* caption) {
     const int rc = rcomp_request_screenshot(kind, trigger, caption);
-    if (rc != RCOMP_OK)
+    // Not paired (RCOMP_ERR_STATE): nobody to send it to.
+    if (rc != RCOMP_OK && rc != RCOMP_ERR_STATE)
         std::fprintf(stderr, "[companion] screenshot refused (%d)\n", rc);
 }
 

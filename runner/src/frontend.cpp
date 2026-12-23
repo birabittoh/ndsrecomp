@@ -246,6 +246,7 @@ void observe_top_black_bands(const uint32_t* pixels, uint64_t frame,
 #include <SDL.h>
 #endif
 #include "runtime_menu_item.h"
+#include "screenshot.h"
 #if NDS_COMPANION
 #include "companion.h"
 #endif
@@ -3464,6 +3465,24 @@ void draw_touch_buttons(const DsTarget& target,
     if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_NONE);
 }
 
+// The screenshot's flash (screenshot.h): a white border at the edges the
+// buttons sit at (touch_button_frame), over everything else.
+void draw_screenshot_flash(const DsTarget& target,
+                           const NdsTouchButtonFrame& frame) {
+    const uint32_t alpha = nds_screenshot_flash();
+    if (!alpha || (!target.renderer && !target.pixels)) return;
+    constexpr int kBorder = 4;
+    const int w = target.canvas.width, h = frame.bottom - frame.top;
+    DsTarget t = target;
+    if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_BLEND);
+    t.set_argb(alpha << 24 | 0x00FFFFFFu);
+    t.fill(0, frame.top, w, kBorder);
+    t.fill(0, frame.bottom - kBorder, w, kBorder);
+    t.fill(0, frame.top + kBorder, kBorder, h - 2 * kBorder);
+    t.fill(w - kBorder, frame.top + kBorder, kBorder, h - 2 * kBorder);
+    if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_NONE);
+}
+
 // The confirmation before a close (close_prompt.h), over one screen in DS
 // pixels: the same list of filled rectangles as the chat's and the buttons'.
 void draw_close_prompt(const DsTarget& target) {
@@ -3516,12 +3535,16 @@ void draw_companion_qr(const DsTarget& target) {
 // `frame` is the buttons' (touch_button_frame): its top and bottom grow the
 // buffer by rows above and below the screen's, to what fits, and come back as
 // what they got; those rows show only while a button does, and keep the chat
-// at the screen's own pixels.
+// at the screen's own pixels. The screenshot's flash has them too, but not
+// while the chat shows, whose text would change for its moment.
 DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
                         bool* want_chat, std::vector<uint32_t>* buffer,
                         NdsTouchButtonFrame* frame) {
-    const bool grown = nds_touch_buttons_any() &&
-                       (frame->top < 0 || frame->bottom > kScreenHeight);
+    const bool rows = frame->top < 0 || frame->bottom > kScreenHeight;
+    const bool grown =
+        rows && (nds_touch_buttons_any() ||
+                 (nds_screenshot_flash() &&
+                  !chat_overlay_rects(ds_width, true, chat)));
     if (!grown) {
         frame->top = 0;
         frame->bottom = kScreenHeight;
@@ -3572,6 +3595,16 @@ void draw_notice_glyph(const DsTarget& target, int x, int y, char ch) {
     }
 }
 
+// The see-through black behind the notice and the FPS counter.
+void draw_text_back(DsTarget& target, int x, int y, int w, int h) {
+    if (target.renderer)
+        SDL_SetRenderDrawBlendMode(target.renderer, SDL_BLENDMODE_BLEND);
+    target.set_argb(0x60000000u);
+    target.fill(x, y, w, h);
+    if (target.renderer)
+        SDL_SetRenderDrawBlendMode(target.renderer, SDL_BLENDMODE_NONE);
+}
+
 void draw_savestate_notice(DsTarget target, const char* text) {
     if ((!target.renderer && !target.pixels) || !text || !*text) return;
     constexpr int kColumns = 40;
@@ -3582,8 +3615,8 @@ void draw_savestate_notice(DsTarget target, const char* text) {
                               target.canvas.height - kRows * kGlyphHeight - 5,
                               kColumns * kGlyphWidth + 6,
                               kRows * kGlyphHeight + 4};
-    target.set_color(10, 10, 10);
-    target.fill(background.x, background.y, background.w, background.h);
+    draw_text_back(target, background.x, background.y, background.w,
+                   background.h);
     target.set_color(255, 255, 255);
     int row = 0;
     int column = 0;
@@ -3604,8 +3637,7 @@ void draw_fps_counter(DsTarget target, const char* text) {
     if ((!target.renderer && !target.pixels) || !text || !*text) return;
     constexpr int kGlyphWidth = 6;
     const int columns = static_cast<int>(std::strlen(text));
-    target.set_color(10, 10, 10);
-    target.fill(2, 2, columns * kGlyphWidth + 3, 11);
+    draw_text_back(target, 2, 2, columns * kGlyphWidth + 3, 11);
     target.set_color(255, 255, 255);
     for (int column = 0; column < columns; ++column)
         draw_notice_glyph(target, 4 + column * kGlyphWidth, 4, text[column]);
@@ -4051,11 +4083,13 @@ void draw_separate_screen(FrontendPresentation& presentation, int screen,
         draw_virtual_stylus(target, virtual_stylus_x, virtual_stylus_y);
     if (screen == 0) {
         draw_chat_overlay(target);
-        draw_touch_buttons(target, touch_button_frame(
-            presentation, presentation.screen_widths[0]));
+        const NdsTouchButtonFrame frame = touch_button_frame(
+            presentation, presentation.screen_widths[0]);
+        draw_touch_buttons(target, frame);
         // The confirmation before a close, on the screen with the game's keys.
         draw_close_prompt(target);
         draw_companion_qr(target);
+        draw_screenshot_flash(target, frame);
     }
     draw_savestate_notice(target, savestate_notice);
     draw_fps_counter(target, fps_counter);
@@ -4156,7 +4190,8 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
             width,
             stylus || (savestate_notice && *savestate_notice) ||
                 (fps_counter && *fps_counter) || touch_buttons_wanted() ||
-                nds_close_prompt_drawing() || companion_qr_drawing(),
+                nds_close_prompt_drawing() || companion_qr_drawing() ||
+                nds_screenshot_flash(),
             &chat, &want_chat, &overlay, &buttons);
         const bool want_overlay = target.pixels != nullptr;
         if (want_overlay) {
@@ -4169,6 +4204,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
             draw_companion_qr(target);
             draw_savestate_notice(target, savestate_notice);
             draw_fps_counter(target, fps_counter);
+            draw_screenshot_flash(target, buttons);
         }
         nds_compute_host_set_overlay(
             want_overlay ? overlay.data() : nullptr,
@@ -4283,11 +4319,13 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
     if (stylus)
         draw_virtual_stylus(target, virtual_stylus_x, virtual_stylus_y);
     draw_chat_overlay(target);
-    draw_touch_buttons(target, touch_button_frame(presentation, width));
+    const NdsTouchButtonFrame buttons = touch_button_frame(presentation, width);
+    draw_touch_buttons(target, buttons);
     draw_close_prompt(target);
     draw_companion_qr(target);
     draw_savestate_notice(target, savestate_notice);
     draw_fps_counter(target, fps_counter);
+    draw_screenshot_flash(target, buttons);
     ticks.draw += SDL_GetPerformanceCounter() - start;
     start = SDL_GetPerformanceCounter();
     SDL_RenderPresent(renderer);
@@ -4481,7 +4519,8 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
             overlay_target(top_width,
                            touch_buttons_wanted() || top_stylus ||
                                nds_close_prompt_drawing() ||
-                               companion_qr_drawing(),
+                               companion_qr_drawing() ||
+                               nds_screenshot_flash(),
                            &chat, &want_chat, &top_overlay, &buttons);
         const bool want_top_overlay = top_target.pixels != nullptr;
         if (top_stylus && want_top_overlay)
@@ -4491,6 +4530,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         draw_touch_buttons(top_target, buttons);
         draw_close_prompt(top_target);
         draw_companion_qr(top_target);
+        draw_screenshot_flash(top_target, buttons);
         nds_compute_host_set_overlay(
             want_top_overlay ? top_overlay.data() : nullptr,
             static_cast<unsigned>(top_target.pixels_width),
@@ -4563,10 +4603,12 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
             draw_virtual_stylus(top_target, virtual_stylus_x,
                                 virtual_stylus_y);
         draw_chat_overlay(top_target);
-        draw_touch_buttons(top_target, touch_button_frame(
-            presentation, presentation.screen_widths[0]));
+        const NdsTouchButtonFrame buttons = touch_button_frame(
+            presentation, presentation.screen_widths[0]);
+        draw_touch_buttons(top_target, buttons);
         draw_close_prompt(top_target);
         draw_companion_qr(top_target);
+        draw_screenshot_flash(top_target, buttons);
         const DsTarget target = sdl_ds_target(
             renderer, bottom_rect, presentation.screen_widths[1]);
         if (virtual_stylus_visible && g_virtual_stylus_screen == 1)
@@ -6277,6 +6319,16 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             width, touch_button_frame(presentation, width),
             g_top_logical_hit.x - left - canvas_left, g_top_logical_hit.y));
     };
+    // Print Screen, L3 and the on-screen button: a file of the player's own, and the companion app
+    // when paired. The last one's failure notice leaves the screen first.
+    std::string screenshot_notice;
+    auto take_screenshot = [&]() {
+        if (savestate_notice == screenshot_notice) savestate_notice.clear();
+        nds_screenshot_save();
+#if NDS_COMPANION
+        nds_companion_screenshot(0, "manual", "");
+#endif
+    };
     auto show_savestate_result = [&](const NdsSavestateSlotResult& result) {
         savestate_notice = result.message;
         savestate_notice_until = SDL_GetPerformanceCounter() + frequency * 4u;
@@ -6634,6 +6686,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             }
         }
         runtime_menu_serve_title(&runtime_menu_state, runtime_menu_list);
+        if (const std::string notice = nds_screenshot_tick(); !notice.empty()) {
+            savestate_notice = notice;
+            savestate_notice_until =
+                SDL_GetPerformanceCounter() + frequency * 2u;
+            screenshot_notice = notice;
+        }
         if (runtime_menu_state.fullscreen_pending) {
             runtime_menu_state.fullscreen_pending = false;
             if (presentation.windows[0] &&
@@ -6949,6 +7007,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     if (button == nds_touch_button_fast_forward()) {
                         turbo_toggled = !turbo_toggled;
                         nds_touch_button_set_active(button, turbo_toggled);
+                    } else if (button == nds_touch_button_screenshot()) {
+                        take_screenshot();
                     }
                     const bool right =
                         event.button.button == SDL_BUTTON_RIGHT;
@@ -6979,12 +7039,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             }
             if (event.type == SDL_KEYDOWN && !event.key.repeat) {
                 const SDL_Scancode scancode = sdl_event_scancode(event);
-#if NDS_COMPANION
                 if (scancode == SDL_SCANCODE_PRINTSCREEN) {
-                    nds_companion_screenshot(0, "manual", "");
+                    take_screenshot();
                     continue;
                 }
-#endif
                 NdsSavestateSlotCommand state_command{};
                 const unsigned function_key = savestate_function_key(scancode);
                 const bool state_shortcut = nds_savestate_slot_shortcut(
@@ -7096,6 +7154,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     screen_toggled = !screen_toggled;
                     std::fprintf(stderr, "[display] showing the %s screen\n",
                                  screen_toggled ? "other" : "main");
+                } else if (button == SDL_CONTROLLER_BUTTON_LEFTSTICK &&
+                           !gamepad_button_mask(options, button)) {
+                    // L3, as Print Screen, under the same condition.
+                    take_screenshot();
                 } else if (const uint16_t bit =
                         gamepad_button_mask(options, button)) {
                     controller_pressed |= bit;
@@ -9051,6 +9113,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     const bool audio_opened = static_cast<bool>(audio);
     close_audio(audio);
     nds_frontend_latency::finish();
+    nds_screenshot_finish();
 #if defined(NDS_SECOND_DISPLAY)
     nds_compute_host_set_bottom_window(nullptr);
     nds_second_display_stop();

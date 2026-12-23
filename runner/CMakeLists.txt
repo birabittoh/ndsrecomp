@@ -853,6 +853,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/release_recipe.cpp
     src/progress.cpp
     src/log_file.cpp
+    src/screenshot.cpp
     src/relative_mouse_touch.cpp
     src/frontend.cpp
     src/chat_overlay.cpp

@@ -19,6 +19,9 @@ constexpr uint32_t kActiveBack = 0xE0FFFFFFu;
 constexpr uint32_t kActiveLit = 0xFF000000u;
 // Extra DS pixels around a button that still count as a press on it.
 constexpr float kSlack = 4.0f;
+// The top row's distance from the window's top edge, DS pixels: clear of a
+// phone's rounded corners and camera.
+constexpr int kTopRowMargin = 24;
 
 // Constant-initialized, so a title's static initializer may register first.
 std::atomic<const NdsTouchButtonSpec*> g_specs[kNdsTouchButtonMax] = {};
@@ -83,7 +86,25 @@ const NdsTouchButtonSpec kFastForward = {
         ".#....#....",
         "...........",
     },
-    NdsTouchButtonPlace::TopCenter,
+    NdsTouchButtonPlace::TopCenterLast,
+    0,
+    nullptr,
+};
+
+const NdsTouchButtonSpec kScreenshot = {
+    {
+        // A camera.
+        "...........",
+        "....###....",
+        "..#######..",
+        "..##...##..",
+        "..#.###.#..",
+        "..#.###.#..",
+        "..##...##..",
+        "..#######..",
+        "...........",
+    },
+    NdsTouchButtonPlace::TopCenterNext,
     0,
     nullptr,
 };
@@ -93,11 +114,29 @@ struct Box {
     int x, y;
 };
 
+// A top row place's position in the row, -1 for any other place.
+int TopSlot(NdsTouchButtonPlace place) {
+    switch (place) {
+        case NdsTouchButtonPlace::TopCenter: return 0;
+        case NdsTouchButtonPlace::TopCenterNext: return 1;
+        case NdsTouchButtonPlace::TopCenterLast: return 2;
+        default: return -1;
+    }
+}
+
 // The shown buttons and where they sit; returns how many.
 int Boxes(int ds_width, const NdsTouchButtonFrame& frame,
           Box out[kNdsTouchButtonMax]) {
     const int count = g_count.load(std::memory_order_acquire);
     int n = 0, row = 0;
+    int top[3] = {};  // whether each place of the top row shows
+    for (int id = 0; id < count && id < kNdsTouchButtonMax; ++id) {
+        const NdsTouchButtonSpec* spec =
+            g_specs[id].load(std::memory_order_acquire);
+        const int slot = spec ? TopSlot(spec->place) : -1;
+        if (slot >= 0 && g_shown[id].load(std::memory_order_acquire))
+            top[slot] = 1;
+    }
     for (int id = 0; id < count && id < kNdsTouchButtonMax; ++id) {
         const NdsTouchButtonSpec* spec =
             g_specs[id].load(std::memory_order_acquire);
@@ -125,19 +164,21 @@ int Boxes(int ds_width, const NdsTouchButtonFrame& frame,
                 x = ds_width - kNdsTouchButtonMargin - kNdsTouchButtonWidth;
                 break;
             case NdsTouchButtonPlace::TopCenter:
-                // Left of the pair it makes with TopCenterNext, which is
-                // centred as a whole whether or not that one shows, so the
-                // two never move.
-                x = (ds_width - 2 * kNdsTouchButtonWidth -
-                     kNdsTouchButtonMargin) / 2;
-                y = frame.top + kNdsTouchButtonMargin;
-                break;
             case NdsTouchButtonPlace::TopCenterNext:
-                x = (ds_width - 2 * kNdsTouchButtonWidth -
-                     kNdsTouchButtonMargin) / 2 +
-                    kNdsTouchButtonWidth + kNdsTouchButtonMargin;
-                y = frame.top + kNdsTouchButtonMargin;
+            case NdsTouchButtonPlace::TopCenterLast: {
+                // One row of the shown ones, centred as a whole.
+                const int slot = TopSlot(spec->place);
+                int before = 0, shown = 0;
+                for (int i = 0; i < 3; ++i) {
+                    shown += top[i];
+                    if (i < slot) before += top[i];
+                }
+                x = (ds_width - shown * kNdsTouchButtonWidth -
+                     (shown - 1) * kNdsTouchButtonMargin) / 2 +
+                    before * (kNdsTouchButtonWidth + kNdsTouchButtonMargin);
+                y = frame.top + kTopRowMargin;
                 break;
+            }
             case NdsTouchButtonPlace::BottomCenter:
                 x = (ds_width - kNdsTouchButtonWidth) / 2;
                 y = frame.bottom - kNdsTouchButtonMargin -
@@ -180,6 +221,11 @@ int nds_touch_button_send() {
 
 int nds_touch_button_fast_forward() {
     static const int id = nds_touch_button_register(&kFastForward);
+    return id;
+}
+
+int nds_touch_button_screenshot() {
+    static const int id = nds_touch_button_register(&kScreenshot);
     return id;
 }
 

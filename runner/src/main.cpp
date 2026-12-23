@@ -70,6 +70,7 @@
 #include "log_file.h"
 #include "player_launch.h"
 #include "rom_folder.h"
+#include "screenshot.h"
 #include "release_recipe.h"
 #include "title_patches.h"
 #if NDS_COMPANION
@@ -2206,6 +2207,10 @@ int main(int argc, char** argv) {
                          "local wireless stays on the LAN\n");
 #endif
     }
+    nds_screenshot_set_directory(
+        (player_data_dir.empty() ? exe_dir_from_argv(argv[0])
+                                 : std::filesystem::path(player_data_dir)) /
+        "screenshots");
 #if NDS_COMPANION
     if (interactive && !rom.empty() && frontend_options.companion_enabled) {
         NdsCompanionConfig config;

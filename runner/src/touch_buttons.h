@@ -21,14 +21,14 @@
 
 // Where a button sits. BottomRight ones make a row from the bottom right
 // corner leftwards, in the order they were registered; LeftMiddle and
-// RightMiddle sit halfway down the left or right edge, TopCenter and
-// BottomCenter halfway along the top or bottom edge. TopCenterNext sits on
-// the top edge right of the TopCenter button (the fast-forward one), for a
-// button that must stay clear of what a title draws at the bottom; the two
-// are centred together, as a pair, so neither moves when only one shows.
+// RightMiddle sit halfway down the left or right edge, BottomCenter halfway
+// along the bottom edge. TopCenter (a title's), TopCenterNext (screenshot)
+// and TopCenterLast (fast-forward), one button each, make a row a little below
+// the top edge, in that order; the shown ones are centred together, so they
+// move when one shows or hides.
 enum class NdsTouchButtonPlace : uint8_t {
     BottomRight, LeftMiddle, RightMiddle, TopCenter, BottomCenter,
-    TopCenterNext
+    TopCenterNext, TopCenterLast
 };
 
 // Each button, and the room between buttons and to the screen's edges.
@@ -73,10 +73,13 @@ int nds_touch_button_chat();
 // being typed (in the chat panel or the title's own text entry): sends it.
 int nds_touch_button_send();
 
-// The runner's fast-forward button, top center: a press turns fast-forward
+// The runner's fast-forward button, in the top row: a press turns fast-forward
 // on or off (as holding Tab does while held). Hidden unless a title gives
 // it a query (nds_touch_button_set_query).
 int nds_touch_button_fast_forward();
+// The runner's screenshot button, left of the fast-forward one: a press
+// takes one, as Print Screen (screenshot.h). Hidden without a query, too.
+int nds_touch_button_screenshot();
 
 // Gives a button (one of the runner's, say) a query that
 // nds_touch_buttons_update asks in place of its spec's.

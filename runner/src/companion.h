@@ -46,11 +46,12 @@ int nds_companion_menu_is_enabled(const NdsMenuItem* item);
 void nds_companion_menu_tick();
 
 // A screenshot of the main view as the window shows it, at its size there
-// (nds_compute_host_request_capture): the game (the 3D and the 2D behind it)
+// (screenshot.h): the game (the 3D and the 2D behind it)
 // and, as a separate layer, everything drawn over it: the 2D in front of the
 // 3D, the second screen's inset, a title's fixed-size UI and the host's own
-// overlay. Without the GPU presenter, the native main screen, whole.
-// Taken on a following host frame: Print Screen, or a title on an event of its own (kind
+// overlay. Without the GPU presenter, both native screens.
+// Taken on a following host frame: Print Screen and the left stick's press
+// (which also save a file), or a title on an event of its own (kind
 // RCOMP_SHOT_AUTO with a trigger id). The app's own requests are served the
 // same way. Any thread.
 void nds_companion_screenshot(int kind, const char* trigger,

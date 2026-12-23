@@ -124,6 +124,24 @@ bool Test() {
     nds_touch_buttons_layout(256, &out);
     ok = require(out.empty() && nds_touch_buttons_hit(256, 240.0f, 180.0f) ==
                                     -1, "hidden again") && ok;
+
+    // The top row: the shown ones centred together, below the edge.
+    static const NdsTouchButtonSpec kFirst = {
+        {"#"}, NdsTouchButtonPlace::TopCenter, 2, nullptr};
+    const int first = nds_touch_button_register(&kFirst);
+    const int fast = nds_touch_button_fast_forward();
+    const int shot = nds_touch_button_screenshot();
+    nds_touch_button_set_shown(first, true);
+    ok = require(nds_touch_buttons_hit(256, 128.0f, 32.0f) == first &&
+                     nds_touch_buttons_hit(256, 104.0f, 32.0f) == -1 &&
+                     nds_touch_buttons_hit(256, 128.0f, 4.0f) == -1,
+                 "top row: one alone") && ok;
+    nds_touch_button_set_shown(fast, true);
+    nds_touch_button_set_shown(shot, true);
+    ok = require(nds_touch_buttons_hit(256, 104.0f, 32.0f) == first &&
+                     nds_touch_buttons_hit(256, 128.0f, 32.0f) == shot &&
+                     nds_touch_buttons_hit(256, 152.0f, 32.0f) == fast,
+                 "top row") && ok;
     return ok;
 }
 
