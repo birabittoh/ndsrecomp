@@ -75,6 +75,14 @@ void nds_close_prompt_set_load(NdsLoadPrompter prompter);
 bool nds_close_prompt_begin_load(unsigned slot);
 unsigned nds_close_prompt_slot();
 
+// A title's own yes or no question, from any of its threads: `prompt`'s lines,
+// confirm and cancel over the game, which plays on behind it as for a close.
+// `yes` runs once if the player confirms, on the frontend's thread, and must not
+// call back into this file; nothing runs on a no. False when another prompt is
+// up: nothing is asked. A close asked for meanwhile takes its place (a no).
+using NdsPromptYes = void (*)();
+bool nds_close_prompt_ask(const NdsClosePrompt& prompt, NdsPromptYes yes);
+
 // Registers a title's prompt and its quick save (static initializers, like a
 // setting or a touch button; null clears). Safe from any thread.
 void nds_close_prompt_set(NdsClosePrompter prompter);

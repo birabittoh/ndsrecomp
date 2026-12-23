@@ -6419,7 +6419,13 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // while the prompt is up, and a quick save may have run first. Cancelling
     // carries on; closing ends the game as its window's close button would
     // (pending saves written).
+    bool close_prompt_shown = false;
     auto serve_close_prompt = [&]() {
+        // One the title put up itself (nds_close_prompt_ask): the press that
+        // led to it is let go, as its release will not reach the game.
+        const bool shown = nds_close_prompt_active();
+        if (shown && !close_prompt_shown) release_held_input();
+        close_prompt_shown = shown;
         switch (nds_close_prompt_result()) {
             case NdsCloseResult::None:
                 break;

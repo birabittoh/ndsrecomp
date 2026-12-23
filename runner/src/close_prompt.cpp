@@ -56,6 +56,7 @@ struct State {
     bool second = false;                // the "are you sure" prompt after Quit
     bool load = false;                  // it asks about a slot's load, not a close
     unsigned slot = 0;                  // that slot
+    NdsPromptYes yes = nullptr;         // it is a title's own question
     bool dirty = false;                 // the highlight moved since
     Clock::time_point save_started{};   // when the quick save was asked for
 };
@@ -441,10 +442,31 @@ bool nds_close_prompt_begin_load(unsigned slot) {
     if (s.prompt.cancel.empty()) s.prompt.cancel = "No";
     s.prompt.offer_save = false;
     s.load = true;
+    s.yes = nullptr;
     s.slot = slot;
     s.dirty = true;
     s.phase = Phase::Showing;
     std::fprintf(stderr, "[load] prompt shown for slot %u\n", slot);
+    return true;
+}
+
+bool nds_close_prompt_ask(const NdsClosePrompt& prompt, NdsPromptYes yes) {
+    if (!yes || prompt.lines.empty()) return false;
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::None || s.pending != NdsCloseResult::None) return false;
+    s.prompt = prompt;
+    if (s.prompt.confirm.empty()) s.prompt.confirm = "Yes";
+    if (s.prompt.cancel.empty()) s.prompt.cancel = "No";
+    s.prompt.offer_save = false;
+    s.row = static_cast<int>(NdsCloseRow::Cancel);
+    s.second = false;
+    s.load = false;
+    s.yes = yes;
+    s.dirty = true;
+    s.bands.clear();  // a tap before the first drawing hits no old row
+    s.phase = Phase::Showing;
+    std::fprintf(stderr, "[ask] prompt shown\n");
     return true;
 }
 
@@ -495,9 +517,10 @@ bool nds_close_prompt_begin() {
 
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    // One at a time, but a close takes the place of a load's question.
-    if (s.phase != Phase::None && !s.load) return true;
+    // One at a time, but a close takes the place of a load's or a title's question.
+    if (s.phase != Phase::None && !s.load && !s.yes) return true;
     s.load = false;
+    s.yes = nullptr;
     s.dirty = true;
     s.prompt = {};
     s.row = 0;
@@ -561,8 +584,17 @@ namespace {
 void Take(State& s, NdsCloseRow row) {
     if (row == NdsCloseRow::Cancel || (!s.prompt.offer_save && row == NdsCloseRow::Save)) {
         s.phase = Phase::None;
-        std::fprintf(stderr, "[%s] cancelled\n", s.load ? "load" : "close");
+        std::fprintf(stderr, "[%s] cancelled\n", 
+                     s.yes ? "ask" : s.load ? "load" : "close");
+        s.yes = nullptr;
         return;  // the game carries on
+    }
+
+    if (s.yes) {  // asked once
+        s.phase = Phase::None;
+        std::fprintf(stderr, "[ask] confirmed\n");
+        std::exchange(s.yes, nullptr)();
+        return;
     }
 
     if (s.load) {  // asked once
