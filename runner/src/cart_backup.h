@@ -24,5 +24,11 @@ struct NdsCartBackup {
 uint8_t nds_cart_backup_spi_write(NdsCartBackup& chip, uint8_t value,
                                   uint32_t pos, bool last);
 
+// Whether the transfer whose last byte is about to be fed is a write or an
+// erase the chip will carry out (its write-enable latch is set), even one that
+// changes no byte. Ask before feeding that byte, which clears the latch.
+bool nds_cart_backup_ends_write(const NdsCartBackup& chip, uint32_t pos,
+                                bool last);
+
 // Clears the latched command state; call on reset.
 void nds_cart_backup_reset_command(NdsCartBackup& chip);

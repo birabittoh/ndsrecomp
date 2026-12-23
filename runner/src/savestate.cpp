@@ -612,14 +612,14 @@ std::vector<uint8_t> encode_io_peripherals(
     put_u8(out, state.backup_status);
     put_u32(out, state.backup_addr);
     put_u8(out, state.backup_dirty);
-    put_u8(out, state.backup_persistence_detached);
+    put_u8(out, 0u);  // unused
 
     put_u32(out, state.spicnt);
     put_u8(out, state.spi_response);
     put_u64(out, state.spi_deadline);
     put_vec8(out, state.firmware_data);
     put_u8(out, state.firmware_dirty);
-    put_u8(out, state.firmware_persistence_detached);
+    put_u8(out, 0u);  // unused
     put_u8(out, state.firmware_hold);
     put_u8(out, state.firmware_cmd);
     put_u8(out, state.firmware_status);
@@ -668,6 +668,7 @@ bool decode_io_peripherals(const std::vector<uint8_t>& payload,
         *value = static_cast<uint16_t>(wide);
         return true;
     };
+    uint8_t unused = 0;
     if (!read_u32(payload, pos, &state->romctrl) ||
         !read_u32(payload, pos, &state->card_transfer_pos) ||
         !read_u32(payload, pos, &state->card_transfer_len) ||
@@ -696,13 +697,13 @@ bool decode_io_peripherals(const std::vector<uint8_t>& payload,
         !read_u8(payload, pos, &state->backup_status) ||
         !read_u32(payload, pos, &state->backup_addr) ||
         !read_u8(payload, pos, &state->backup_dirty) ||
-        !read_u8(payload, pos, &state->backup_persistence_detached) ||
+        !read_u8(payload, pos, &unused) ||
         !u16(&state->spicnt) ||
         !read_u8(payload, pos, &state->spi_response) ||
         !read_u64(payload, pos, &state->spi_deadline) ||
         !read_vec8(payload, pos, &state->firmware_data) ||
         !read_u8(payload, pos, &state->firmware_dirty) ||
-        !read_u8(payload, pos, &state->firmware_persistence_detached) ||
+        !read_u8(payload, pos, &unused) ||
         !read_u8(payload, pos, &state->firmware_hold) ||
         !read_u8(payload, pos, &state->firmware_cmd) ||
         !read_u8(payload, pos, &state->firmware_status) ||
@@ -1604,12 +1605,10 @@ bool nds_savestate_load_core(const std::string& path,
         set_error(error, "SPU section is missing or corrupt");
         return false;
     }
-    // Historical mutable flash is session-local after load. This override is
-    // applied after decoding so no state file can opt itself back into
-    // replacing canonical battery files. Rollback still restores the prior
-    // live flags from the separately exported `previous` snapshot below.
-    loaded.peripherals.backup_persistence_detached = 1u;
-    loaded.peripherals.firmware_persistence_detached = 1u;
+    // Loading a state does not write its older save over the player's files by
+    // itself: only what the game saves from then on does.
+    loaded.peripherals.backup_dirty = 0u;
+    loaded.peripherals.firmware_dirty = 0u;
     if (!validate_core_state(loaded, error)) return false;
 
     CoreState previous{};

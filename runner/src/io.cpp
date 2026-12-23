@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -137,8 +138,9 @@ NdsCartBackup g_cart_backup;
 bool     g_cart_has_ir = false;
 uint8_t  g_cart_ir_cmd = 0;
 std::string g_cart_save_path;
-bool g_cart_persistence_detached = false;
-bool g_cart_detached_warning_emitted = false;
+// A savestate was loaded and the battery file not written since: the file the
+// next save replaces is kept first (keep_replaced_save).
+bool g_cart_state_loaded = false;
 // The title's blocks (title_save.h): in the save, and the running game's.
 NdsSaveBlocks g_save_blocks;
 NdsSaveBlocks g_live_save_blocks;
@@ -1079,8 +1081,6 @@ void dma_reg_write(int cpu, uint32_t addr, uint32_t value, uint32_t width) {
 std::vector<uint8_t> g_fw;
 std::string g_fw_save_path;
 bool g_fw_dirty = false;
-bool g_fw_persistence_detached = false;
-bool g_fw_detached_warning_emitted = false;
 uint16_t g_spicnt = 0;       // 0x040001C0
 uint8_t  g_spi_resp = 0;     // byte clocked back on the next SPIDATA read
 uint64_t g_spi_deadline = UINT64_MAX;
@@ -1711,8 +1711,12 @@ void queue_cartridge_save();  // below, with nds_io_flush_cartridge_save
 // The AUXSPI backup-chip protocol itself lives in cart_backup.cpp so it can be
 // pinned by cart_backup_test; this only adds the write-through to disk.
 uint8_t cart_sram_spi_write(uint8_t val, uint32_t pos, bool last) {
+    const bool writes = nds_cart_backup_ends_write(g_cart_backup, pos, last);
     const uint8_t result =
         nds_cart_backup_spi_write(g_cart_backup, val, pos, last);
+    // After a savestate load the image differs from the file as a whole, so a
+    // save is written even when it changes no byte of it.
+    if (writes && g_cart_state_loaded) g_cart_backup.dirty = true;
     if (last && g_cart_backup.dirty && !g_cart_save_path.empty())
         queue_cartridge_save();
     return result;
@@ -1956,8 +1960,6 @@ void nds_io_debug_history_reset() {
 void nds_io_load_firmware(const uint8_t* p, uint32_t n) {
     g_fw.assign(p, p + n);
     g_fw_dirty = false;
-    g_fw_persistence_detached = false;
-    g_fw_detached_warning_emitted = false;
     nds_wifi_load_firmware(p, n);
 }
 
@@ -1976,15 +1978,6 @@ void nds_io_set_firmware_save_path(const char* path) {
 
 bool nds_io_flush_firmware_save() {
     if (!g_fw_dirty || g_fw_save_path.empty()) return true;
-    if (g_fw_persistence_detached) {
-        if (!g_fw_detached_warning_emitted) {
-            std::fprintf(stderr,
-                         "[firmware] historical savestate session is detached; "
-                         "canonical firmware was not replaced\n");
-            g_fw_detached_warning_emitted = true;
-        }
-        return true;
-    }
     std::string error;
     if (!nds_battery_save_write_atomic(
             g_fw_save_path, g_fw.data(), g_fw.size(), &error)) {
@@ -2034,8 +2027,7 @@ bool nds_io_load_cartridge(const uint8_t* rom, uint32_t rom_size,
     if (g_cart_backup.sram.size() != g_cart_backup.config.size) {
         g_cart_backup.sram.assign(g_cart_backup.config.size, 0xFFu);
         g_cart_backup.dirty = false;
-        g_cart_persistence_detached = false;
-        g_cart_detached_warning_emitted = false;
+        g_cart_state_loaded = false;
         if (!g_cart_save_path.empty()) {
             std::string error;
             std::vector<uint8_t> tail;
@@ -2244,23 +2236,45 @@ void save_writer_loop() {
     }
 }
 
-// The backup is about to be written out: false (and the warning, once) while
-// this session is detached from the file.
-bool cartridge_save_attached() {
-    if (!g_cart_persistence_detached) return true;
-    if (!g_cart_detached_warning_emitted) {
-        std::fprintf(stderr,
-                     "[save] historical savestate session is detached; "
-                     "canonical cartridge save was not replaced\n");
-        g_cart_detached_warning_emitted = true;
+// The save about to be written is the first since a savestate load: the file it
+// replaces is kept beside it, as it may hold later progress than the state did.
+void keep_replaced_save() {
+    if (!g_cart_state_loaded) return;
+    g_cart_state_loaded = false;
+    // A save made before the load may still be on its way to the file.
+    SaveWriter& w = save_writer();
+    std::vector<uint8_t> file;
+    {
+        std::unique_lock<std::mutex> lock(w.queue_mutex);
+        w.idle.wait(lock, [&w] { return !w.in_flight; });
+        if (w.has_pending) file = w.pending;
     }
-    return false;
+    const std::string kept = g_cart_save_path + ".before-state";
+    std::string error;
+    bool ok = true;
+    if (!file.empty()) {
+        ok = nds_battery_save_write_atomic(kept, file.data(), file.size(),
+                                           &error);
+    } else {
+        std::error_code ec;
+        if (std::filesystem::exists(g_cart_save_path, ec))
+            std::filesystem::copy_file(
+                g_cart_save_path, kept,
+                std::filesystem::copy_options::overwrite_existing, ec);
+        ok = !ec;
+        if (ec) error = ec.message();
+    }
+    std::fprintf(stderr,
+                 "[save] saving after a savestate load; the previous save %s "
+                 "%s%s%s\n",
+                 ok ? "is kept as" : "could not be copied to", kept.c_str(),
+                 ok ? "" : ": ", error.c_str());
 }
 
 // A transaction changed the backup: its image goes to the writer thread.
 void queue_cartridge_save() {
     if (!g_cart_backup.dirty || g_cart_save_path.empty()) return;
-    if (!cartridge_save_attached()) return;
+    keep_replaced_save();
     SaveWriter& w = save_writer();
     {
         std::lock_guard<std::mutex> lock(w.queue_mutex);
@@ -2280,6 +2294,7 @@ void queue_cartridge_save() {
 }  // namespace
 
 bool nds_io_flush_cartridge_save() {
+    if (g_cart_backup.dirty && !g_cart_save_path.empty()) keep_replaced_save();
     SaveWriter& w = save_writer();
     // An image the writer has not taken yet: written here instead, unless
     // the backup has changed since (then that is written).
@@ -2297,12 +2312,10 @@ bool nds_io_flush_cartridge_save() {
     }
     bool ok = true;
     if (g_cart_backup.dirty && !g_cart_save_path.empty()) {
-        if (cartridge_save_attached()) {
-            const std::vector<uint8_t> file = nds_io_cartridge_save_file();
-            ok = write_cartridge_image(g_cart_save_path, file.data(), file.size(),
-                                       ++w.next_seq);
-            if (ok) g_cart_backup.dirty = false;
-        }
+        const std::vector<uint8_t> file = nds_io_cartridge_save_file();
+        ok = write_cartridge_image(g_cart_save_path, file.data(), file.size(),
+                                   ++w.next_seq);
+        if (ok) g_cart_backup.dirty = false;
     } else if (queued_seq != 0) {
         ok = write_cartridge_image(queued_path, queued.data(), queued.size(),
                                    queued_seq);
@@ -2364,10 +2377,6 @@ bool nds_io_replace_cartridge_save(const uint8_t* data, uint32_t size,
     std::copy(data, data + chip, g_cart_backup.sram.begin());
     g_save_blocks = std::move(blocks);
     g_cart_backup.dirty = true;
-    // A save the player picked is the canonical one again, even after a
-    // historical savestate load detached this session from the file.
-    g_cart_persistence_detached = false;
-    g_cart_detached_warning_emitted = false;
     if (!nds_io_flush_cartridge_save()) {
         if (error) *error = "could not write " + g_cart_save_path;
         return false;
@@ -2386,7 +2395,10 @@ bool nds_io_cartridge_save_patch(uint32_t offset, const uint8_t* data,
     return true;
 }
 
-void nds_io_cartridge_save_commit() { queue_cartridge_save(); }
+void nds_io_cartridge_save_commit() {
+    if (g_cart_state_loaded) g_cart_backup.dirty = true;
+    queue_cartridge_save();
+}
 
 bool nds_io_cartridge_save_snapshot(const uint8_t** data, uint32_t* size,
                                     bool* dirty) {
@@ -3106,8 +3118,6 @@ bool io_peripheral_savestate_export(NdsIoPeripheralSaveState* out) {
     out->backup_status = g_cart_backup.status;
     out->backup_addr = g_cart_backup.addr;
     out->backup_dirty = g_cart_backup.dirty ? 1u : 0u;
-    out->backup_persistence_detached =
-        g_cart_persistence_detached ? 1u : 0u;
     out->save_blocks = nds_save_blocks_encode(g_save_blocks);
     out->live_save_blocks = nds_save_blocks_encode(g_live_save_blocks);
 
@@ -3116,8 +3126,6 @@ bool io_peripheral_savestate_export(NdsIoPeripheralSaveState* out) {
     out->spi_deadline = g_spi_deadline;
     out->firmware_data = g_fw;
     out->firmware_dirty = g_fw_dirty ? 1u : 0u;
-    out->firmware_persistence_detached =
-        g_fw_persistence_detached ? 1u : 0u;
     out->firmware_hold = g_fw_hold ? 1u : 0u;
     out->firmware_cmd = g_fw_cmd;
     out->firmware_status = g_fw_status;
@@ -3160,9 +3168,7 @@ bool io_peripheral_savestate_validate(const NdsIoPeripheralSaveState& in,
         in.card_data_mode > 2u || !binary(in.key1_available) ||
         !binary(in.card_has_ir) || !binary(in.auxspi_hold) ||
         !binary(in.backup_dirty) ||
-        !binary(in.backup_persistence_detached) ||
         !binary(in.firmware_dirty) ||
-        !binary(in.firmware_persistence_detached) ||
         !binary(in.firmware_hold))
         return fail("savestate cartridge/SPI flag is invalid");
     if (in.card_transfer_len > 0x4000u ||
@@ -3246,22 +3252,17 @@ bool io_peripheral_savestate_import(const NdsIoPeripheralSaveState& in,
     g_cart_backup.status = in.backup_status;
     g_cart_backup.addr = in.backup_addr;
     g_cart_backup.dirty = in.backup_dirty != 0u;
-    g_cart_persistence_detached =
-        in.backup_persistence_detached != 0u;
+    g_cart_state_loaded = true;
     nds_save_blocks_decode(in.save_blocks.data(), in.save_blocks.size(),
                            &g_save_blocks);
     nds_save_blocks_decode(in.live_save_blocks.data(),
                            in.live_save_blocks.size(), &g_live_save_blocks);
-    g_cart_detached_warning_emitted = false;
 
     g_spicnt = in.spicnt;
     g_spi_resp = in.spi_response;
     g_spi_deadline = in.spi_deadline;
     g_fw = in.firmware_data;
     g_fw_dirty = in.firmware_dirty != 0u;
-    g_fw_persistence_detached =
-        in.firmware_persistence_detached != 0u;
-    g_fw_detached_warning_emitted = false;
     g_fw_hold = in.firmware_hold != 0u;
     g_fw_cmd = in.firmware_cmd;
     g_fw_status = in.firmware_status;

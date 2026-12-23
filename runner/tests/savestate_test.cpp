@@ -895,15 +895,12 @@ bool same_peripherals(const NdsIoPeripheralSaveState& a,
         a.backup_data == b.backup_data && a.backup_cmd == b.backup_cmd &&
         a.backup_status == b.backup_status &&
         a.backup_addr == b.backup_addr && a.backup_dirty == b.backup_dirty &&
-        a.backup_persistence_detached == b.backup_persistence_detached &&
         a.save_blocks == b.save_blocks &&
         a.live_save_blocks == b.live_save_blocks &&
         a.spicnt == b.spicnt && a.spi_response == b.spi_response &&
         a.spi_deadline == b.spi_deadline &&
         a.firmware_data == b.firmware_data &&
         a.firmware_dirty == b.firmware_dirty &&
-        a.firmware_persistence_detached ==
-            b.firmware_persistence_detached &&
         a.firmware_hold == b.firmware_hold &&
         a.firmware_cmd == b.firmware_cmd &&
         a.firmware_status == b.firmware_status &&
@@ -960,15 +957,15 @@ bool peripheral_roundtrip_rollback_and_deadlines() {
                error);
     NdsIoPeripheralSaveState actual{};
     NdsIoPeripheralSaveState expected = saved;
-    expected.backup_persistence_detached = 1u;
-    expected.firmware_persistence_detached = 1u;
+    expected.backup_dirty = 0u;
+    expected.firmware_dirty = 0u;
     ok &= expect(io_peripheral_savestate_export(&actual),
                  "export loaded peripheral state");
     ok &= expect(same_peripherals(actual, expected),
                  "gamecard, backup, firmware SPI, and RTC roundtrip");
-    ok &= expect(actual.backup_persistence_detached != 0u &&
-                 actual.firmware_persistence_detached != 0u,
-                 "historical mutable flash is detached from canonical files");
+    ok &= expect(actual.backup_dirty == 0u &&
+                 actual.firmware_dirty == 0u,
+                 "loading a state leaves nothing to write to the save files");
 
     ok &= expect(io_peripheral_savestate_import(current, &error),
                  "restore current peripheral state before apply failure");

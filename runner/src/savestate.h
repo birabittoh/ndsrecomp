@@ -157,9 +157,7 @@ struct NdsIoCoreSaveState {
 };
 
 // Gamecard, SPI-firmware, and RTC state owned by io.cpp. Paths and host file
-// handles are deliberately absent. The persistence-detached flags are host
-// policy state: a historical load may restore guest-visible flash contents,
-// but must not silently replace a newer canonical battery file.
+// handles are deliberately absent.
 struct NdsIoPeripheralSaveState {
     uint32_t romctrl = 0;
     uint32_t card_transfer_pos = 0;
@@ -190,7 +188,6 @@ struct NdsIoPeripheralSaveState {
     uint8_t backup_status = 0;
     uint32_t backup_addr = 0;
     uint8_t backup_dirty = 0;
-    uint8_t backup_persistence_detached = 0;
     // The title's save blocks (save_blocks.h), those in the save and the
     // running game's; empty without any.
     std::vector<uint8_t> save_blocks;
@@ -201,7 +198,6 @@ struct NdsIoPeripheralSaveState {
     uint64_t spi_deadline = UINT64_MAX;
     std::vector<uint8_t> firmware_data;
     uint8_t firmware_dirty = 0;
-    uint8_t firmware_persistence_detached = 0;
     uint8_t firmware_hold = 0;
     uint8_t firmware_cmd = 0;
     uint8_t firmware_status = 0;

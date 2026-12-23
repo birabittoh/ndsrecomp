@@ -286,9 +286,7 @@ bool io_peripheral_savestate_validate(const NdsIoPeripheralSaveState& in,
         in.card_command_mode > 2u || in.card_data_mode > 2u ||
         !binary(in.key1_available) || !binary(in.card_has_ir) ||
         !binary(in.auxspi_hold) || !binary(in.backup_dirty) ||
-        !binary(in.backup_persistence_detached) ||
         !binary(in.firmware_dirty) ||
-        !binary(in.firmware_persistence_detached) ||
         !binary(in.firmware_hold) || in.card_transfer_len > 0x4000u ||
         in.card_response.size() != in.card_transfer_len ||
         in.card_transfer_pos > in.card_transfer_len ||

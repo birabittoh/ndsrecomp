@@ -177,9 +177,35 @@ void test_reads_do_not_need_write_enable() {
     check(!chip.dirty, "a read does not dirty the image");
 }
 
+// What counts as the game saving, after a savestate load.
+void test_only_enabled_writes_end_a_write() {
+    NdsCartBackup chip = make_chip(NdsCartridgeSaveType::Eeprom, 65536u);
+    const auto ends_write = [&chip](const std::vector<uint8_t>& bytes) {
+        bool writes = false;
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            const bool last = i + 1u == bytes.size();
+            const uint32_t pos = static_cast<uint32_t>(i);
+            writes |= nds_cart_backup_ends_write(chip, pos, last);
+            nds_cart_backup_spi_write(chip, bytes[i], pos, last);
+        }
+        return writes;
+    };
+    check(!ends_write({0x02u, 0x00u, 0x10u, 0x11u}),
+          "a write without WREN is not a save");
+    check(!ends_write({0x06u}), "WREN alone is not a save");
+    check(!ends_write({0x05u, 0x00u}), "a status poll is not a save");
+    check(!ends_write({0x03u, 0x00u, 0x10u, 0x00u}), "a read is not a save");
+    check(ends_write({0x02u, 0x00u, 0x10u, 0x11u}), "an enabled write is a save");
+    chip.dirty = false;
+    write_enable(chip);
+    check(ends_write({0x02u, 0x00u, 0x10u, 0x11u}) && !chip.dirty,
+          "a write of the same bytes is still a save");
+}
+
 }  // namespace
 
 int main() {
+    test_only_enabled_writes_end_a_write();
     test_flash_write_survives_separate_wren_transfer();
     test_status_poll_between_wren_and_write();
     test_flash_program_versus_write_and_erase();

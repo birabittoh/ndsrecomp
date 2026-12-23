@@ -151,6 +151,24 @@ uint8_t flash_spi_write(NdsCartBackup& chip, uint8_t val, uint32_t pos,
 
 }  // namespace
 
+bool nds_cart_backup_ends_write(const NdsCartBackup& chip, uint32_t pos,
+                                bool last) {
+    if (!last || pos == 0 || chip.sram.empty() || !(chip.status & 0x02u))
+        return false;
+    switch (chip.config.type) {
+        case NdsCartridgeSaveType::Eeprom:
+            return chip.cmd == 0x02;
+        case NdsCartridgeSaveType::EepromTiny:
+            return chip.cmd == 0x02 || chip.cmd == 0x0A;
+        case NdsCartridgeSaveType::Flash:
+            return chip.cmd == 0x02 || chip.cmd == 0x0A || chip.cmd == 0xD8 ||
+                   chip.cmd == 0xDB;
+        case NdsCartridgeSaveType::None:
+            return false;
+    }
+    return false;
+}
+
 void nds_cart_backup_reset_command(NdsCartBackup& chip) {
     chip.cmd = 0;
     chip.status = 0;
