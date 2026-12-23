@@ -126,6 +126,15 @@ void nds_close_prompt_ready();
 
 constexpr int kNdsClosePromptSaveTimeoutMs = 10000;
 
+// For a title's thread, when the quick save is no longer possible (the game
+// plays on behind the prompt): a prompt still showing one asks the title again
+// what to show, and drops the save's row whatever it answers. Nothing when no
+// prompt offers one, or once the save was chosen.
+void nds_close_prompt_withdraw_save();
+// The quick save chosen was not made: nothing closes, and the question comes
+// back without it, as above.
+void nds_close_prompt_save_refused();
+
 // A save the title makes on its own while the game plays on (an autosave):
 // its saving animation alone (no panel) in the bottom-right corner of the
 // prompt's screen, with nothing dimmed and no input taken. A prompt, when one is up,

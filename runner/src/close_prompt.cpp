@@ -454,6 +454,40 @@ unsigned nds_close_prompt_slot() {
     return s.slot;
 }
 
+// Back to the first question, asked again and without the save's row. The
+// caller holds the mutex.
+static void AskWithoutSave(State& s) {
+    const NdsClosePrompter prompter = g_prompter.load(std::memory_order_acquire);
+    NdsClosePrompt prompt;
+    if (prompter && prompter(&prompt) && !prompt.lines.empty()) {
+        if (prompt.confirm.empty()) prompt.confirm = s.prompt.confirm;
+        if (prompt.cancel.empty()) prompt.cancel = s.prompt.cancel;
+        s.prompt = std::move(prompt);
+    }
+    s.prompt.offer_save = false;
+    s.row = static_cast<int>(NdsCloseRow::Cancel);
+    s.second = false;
+    s.dirty = true;
+    s.bands.clear();  // a tap before the next drawing hits no old row
+    s.phase = Phase::Showing;
+}
+
+void nds_close_prompt_withdraw_save() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::Showing || s.load || !s.prompt.offer_save) return;
+    std::fprintf(stderr, "[close] quick save no longer available\n");
+    AskWithoutSave(s);
+}
+
+void nds_close_prompt_save_refused() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.phase != Phase::Saving) return;
+    std::fprintf(stderr, "[close] quick save refused, asking again\n");
+    AskWithoutSave(s);
+}
+
 bool nds_close_prompt_begin() {
     const NdsClosePrompter prompter =
         g_prompter.load(std::memory_order_acquire);
