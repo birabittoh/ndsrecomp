@@ -315,6 +315,44 @@ void test_fast_turn() {
     check(std::abs(best - expected) < 2, "not shrunk");
 }
 
+// HiresZ: finer than FinalZ's 0x200 steps under a perspective projection,
+// never far from it, and equal to it under any other.
+void test_hires_z() {
+    Engine e;
+    auto image = [&](bool perspective, int32_t z) {
+        Builder b;
+        b.begin();
+        if (perspective) {
+            // near 1/16, far 48: Z = -1.0026 z - 0.1252, W = -z
+            b.mode(0);
+            b.cmd(0x16, {uint32_t(kOne), 0, 0, 0, 0, uint32_t(kOne), 0, 0, 0, 0,
+                         uint32_t(-4107), uint32_t(-kOne), 0, 0, uint32_t(-513), 0});
+            b.mode(2);
+        }
+        b.identity();
+        b.translate(0, 0, z);
+        b.triangle();
+        b.swap();
+        e.frame(b, nullptr);
+        return e.g.RenderNumPolygons == 1 ? e.g.RenderPolygonRAM[0] : nullptr;
+    };
+    int32_t last = -1;
+    bool rises = true, near_final = true, finer = false;
+    for (int32_t w = 0x4000; w < 0x4100; ++w) {
+        const Polygon* p = image(true, -w);
+        if (!p) { check(false, "the perspective triangle is drawn"); return; }
+        rises &= p->HiresZ[0] > last;
+        near_final &= std::abs(p->HiresZ[0] - p->FinalZ[0]) <= 3 * 0x200;
+        finer |= (p->HiresZ[0] & 0x1FF) != (last & 0x1FF);
+        last = p->HiresZ[0];
+    }
+    check(rises, "every step away is deeper");
+    check(near_final, "HiresZ stays within FinalZ's rounding");
+    check(finer, "HiresZ has more than 15 bits");
+    const Polygon* flat = image(false, 0x123);
+    check(flat && flat->HiresZ[0] == flat->FinalZ[0], "no perspective: HiresZ is FinalZ");
+}
+
 void test_start_needs_a_swap() {
     melonDS::NDS nds;
     GPU3D& g = nds.GPU.GPU3D;
@@ -342,6 +380,7 @@ int main() {
     test_other_mesh();
     test_jump();
     test_fast_turn();
+    test_hires_z();
     test_start_needs_a_swap();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

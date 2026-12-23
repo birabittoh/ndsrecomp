@@ -82,6 +82,9 @@ struct Polygon
 
     s32 FinalZ[10];
     s32 FinalW[10];
+    // Host-only, not hardware state and not serialized: FinalZ without the
+    // 15-bit rounding, same 24-bit scale (see SubmitPolygon).
+    s32 HiresZ[10];
     bool WBuffer;
 
     u32 Attr;
@@ -245,6 +248,7 @@ private:
     void NextVertexSlot() noexcept;
     void StallPolygonPipeline(s32 delay, s32 nonstalldelay) noexcept;
     void SubmitPolygon() noexcept;
+    void ComputeHiresZ(Polygon* poly) const noexcept;
     bool StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) const noexcept;
     void SubmitVertex() noexcept;
     void CalculateLighting() noexcept;

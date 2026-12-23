@@ -629,7 +629,7 @@ GxVertex make_vertex(const Polygon* poly, int vid, const Vertex* vtx, uint32_t v
     GxVertex v;
     v.x = float(vtx->HiresPosition[0]) * scale.x;
     v.y = float(vtx->HiresPosition[1]) * scale.y;
-    v.z = uint32_t(poly->FinalZ[vid]);
+    v.z = uint32_t(poly->HiresZ[vid]);
     v.w = uint32_t(poly->FinalW[vid]);
     v.r = uint8_t(vtx->FinalColor[0] >> 1);
     v.g = uint8_t(vtx->FinalColor[1] >> 1);
@@ -713,8 +713,8 @@ void build_polygons(Renderer& r, Scale scale) {
                 cy += float(vtx->HiresPosition[1]);
                 const float fw = float(poly->FinalW[j]) * float(n);
                 cw += 1.0f / fw;
-                if (poly->WBuffer) cz += float(poly->FinalZ[j]) / fw;
-                else cz += float(poly->FinalZ[j]);
+                if (poly->WBuffer) cz += float(poly->HiresZ[j]) / fw;
+                else cz += float(poly->HiresZ[j]);
                 cr += float(vtx->FinalColor[0] >> 1) / fw;
                 cg += float(vtx->FinalColor[1] >> 1) / fw;
                 cb += float(vtx->FinalColor[2] >> 1) / fw;

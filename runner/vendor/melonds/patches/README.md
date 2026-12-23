@@ -570,3 +570,11 @@ the FIFO and PIPE. The runner calls it only in instant geometry
 (`nds_gpu3d_set_instant_geometry`) on an idle engine. The FIFO DMA and IRQ
 checks run once per call. A `SwapBuffers` ends the run, and what follows it in
 its word is queued as before. No existing path changes.
+
+## 0032-gpu3d-hires-z.patch
+
+2026-12-23: adds `Polygon::HiresZ`, the vertex depths without `FinalZ`'s 15-bit
+rounding, computed from W and the projection matrix (`ComputeHiresZ`). Only the
+Plume renderer reads it, against z-fighting between close surfaces; `FinalZ`
+and what the other renderers draw are unchanged. Host-only: not serialized, a
+loaded state starts from `FinalZ`.

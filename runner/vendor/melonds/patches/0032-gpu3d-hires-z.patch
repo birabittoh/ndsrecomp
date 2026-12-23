@@ -1,0 +1,100 @@
+diff --git a/runner/vendor/melonds/GPU3D.cpp b/runner/vendor/melonds/GPU3D.cpp
+index 7539498..3a4550e 100644
+--- a/runner/vendor/melonds/GPU3D.cpp
++++ b/runner/vendor/melonds/GPU3D.cpp
+@@ -19,6 +19,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include <algorithm>
++#include <cmath>
+ #include <cstdlib>
+ #include "NDS.h"
+ #include "GPU.h"
+@@ -614,6 +615,7 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
+ 
+         file->VarArray(poly->FinalZ, sizeof(s32)*10);
+         file->VarArray(poly->FinalW, sizeof(s32)*10);
++        if (!file->Saving) memcpy(poly->HiresZ, poly->FinalZ, sizeof(poly->HiresZ));
+         file->Bool32(&poly->WBuffer);
+ 
+         file->Var32(&poly->Attr);
+@@ -1276,6 +1278,49 @@ bool GPU3D::StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) con
+     return true;
+ }
+ 
++// FinalZ is 15 bits of a Z that is itself rounded to 1/4096, which leaves a
++// few steps between two surfaces of one model: they fight, and the winner
++// changes as the vertices move. Under a perspective projection Z is a linear
++// function of W, clip Z = k * W + c, so the depth is k + c / W, where W's own
++// rounding weighs only c / W as much as Z's. Polygons this does not hold for
++// keep FinalZ.
++void GPU3D::ComputeHiresZ(Polygon* poly) const noexcept
++{
++    memcpy(poly->HiresZ, poly->FinalZ, sizeof(poly->HiresZ));
++    if (poly->WBuffer || !poly->PerspectiveProjection) return;
++
++    double zw = 0, ww = 0;
++    for (int row = 0; row < 12; row += 4)
++    {
++        zw += (double)ProjMatrix[row+2] * ProjMatrix[row+3];
++        ww += (double)ProjMatrix[row+3] * ProjMatrix[row+3];
++    }
++    if (ww == 0) return;
++    const double k = zw / ww;
++    for (int row = 0; row < 12; row += 4)
++    {
++        // more than the matrix entries' own rounding: not linear
++        if (std::abs(ProjMatrix[row+2] - k * ProjMatrix[row+3]) > 2.0) return;
++    }
++    const double c = ProjMatrix[14] - k * ProjMatrix[15];
++
++    s32 hires[10];
++    for (u32 i = 0; i < poly->NumVertices; i++)
++    {
++        const s32 w = poly->Vertices[i]->Position[3];
++        if (w <= 0) return;
++        // FinalZ's scale, half a step down as its rounding is on average
++        const double z = (k + c / w) * 0x800000 + (0x3FFF * 0x200 - 0x100);
++        // No further from FinalZ than rounding explains: its own two steps,
++        // and up to 32/4096 in clip Z and W from the matrices.
++        const double tolerance = (2.0 + 32.0 * 0x4000 / w) * 0x200;
++        const double clamped = std::clamp(z, 0.0, (double)0xFFFFFF);
++        if (std::abs(clamped - poly->FinalZ[i]) > tolerance) return;
++        hires[i] = (s32)clamped;
++    }
++    memcpy(poly->HiresZ, hires, poly->NumVertices * sizeof(s32));
++}
++
+ void GPU3D::SubmitPolygon() noexcept
+ {
+     Vertex clippedvertices[10];
+@@ -1644,6 +1689,7 @@ void GPU3D::SubmitPolygon() noexcept
+         poly->FinalZ[i] = z;
+         poly->FinalW[i] = w;
+     }
++    ComputeHiresZ(poly);
+ 
+     if (PolygonMode >= 2)
+         LastStripPolygon = poly;
+diff --git a/runner/vendor/melonds/GPU3D.h b/runner/vendor/melonds/GPU3D.h
+index 399f9f2..26735f0 100644
+--- a/runner/vendor/melonds/GPU3D.h
++++ b/runner/vendor/melonds/GPU3D.h
+@@ -82,6 +82,9 @@ struct Polygon
+ 
+     s32 FinalZ[10];
+     s32 FinalW[10];
++    // Host-only, not hardware state and not serialized: FinalZ without the
++    // 15-bit rounding, same 24-bit scale (see SubmitPolygon).
++    s32 HiresZ[10];
+     bool WBuffer;
+ 
+     u32 Attr;
+@@ -245,6 +248,7 @@ private:
+     void NextVertexSlot() noexcept;
+     void StallPolygonPipeline(s32 delay, s32 nonstalldelay) noexcept;
+     void SubmitPolygon() noexcept;
++    void ComputeHiresZ(Polygon* poly) const noexcept;
+     bool StretchBackdropPolygon(Vertex* verts, int nverts, int clipstart) const noexcept;
+     void SubmitVertex() noexcept;
+     void CalculateLighting() noexcept;
