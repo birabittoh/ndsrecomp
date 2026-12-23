@@ -1595,6 +1595,10 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
             RenderTextureBarrier(r.tex_pal.get(), RenderTextureLayout::COPY_DEST),
         };
         commands.barriers(RenderBarrierStage::COPY, to_copy, 2);
+    }
+    // Only what this frame wrote to the slot's staging: the rest of it is from
+    // an older frame, and copying it would bring that frame's textures back.
+    if (upload) {
         commands.copyTextureRegion(
             RenderTextureCopyLocation::Subresource(r.tex_mem.get()),
             RenderTextureCopyLocation::PlacedFootprint(
