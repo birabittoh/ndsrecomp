@@ -100,8 +100,11 @@ bool nds_close_prompt_active();
 
 // The prompt's rects over a `width`-wide screen in DS pixels, drawn in order
 // (empty when there is nothing to show), and the row at a point of it (-1 when
-// none): taps on a row take it.
-void nds_close_prompt_rects(int width, std::vector<NdsClosePromptRect>* out);
+// none): taps on a row take it. `top` and `bottom` are the lines the dimmed
+// background spans, beyond the screen's own 0 and 192 where the window is
+// taller; the panel stays in the middle of the screen.
+void nds_close_prompt_rects(int width, int top, int bottom,
+                            std::vector<NdsClosePromptRect>* out);
 int nds_close_prompt_row_at(int width, int x, int y);
 
 // The player's answer: a key or a pad press (`Up`/`Down` move the highlight),

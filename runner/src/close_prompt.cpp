@@ -252,8 +252,7 @@ const std::vector<std::string>& Asked(const State& s) {
     return s.second && !s.prompt.again.empty() ? s.prompt.again : s.prompt.lines;
 }
 
-// Fills `s.rects` and `s.bands`: the screen behind the prompt, the panel and
-// its edge, the question, then its rows.
+// Fills `s.rects` and `s.bands`: the panel and its edge, the question, then its rows.
 void Layout(State& s, int width) {
     const int room = std::max(width - 2 * kPad, kCellWidth * 8);
 
@@ -287,7 +286,6 @@ void Layout(State& s, int width) {
     s.bands.clear();
     s.layout_width = width;
     s.dirty = false;
-    s.rects.push_back({0, 0, width, kScreenHeight, kDim});
     s.rects.push_back({x, y, panel_width, height, kPanelBack});
     for (const NdsClosePromptRect& edge : {NdsClosePromptRect{x, y, panel_width, 1},
                                            {x, y + height - 1, panel_width, 1},
@@ -320,7 +318,7 @@ void Layout(State& s, int width) {
     }
 }
 
-// While the quick save runs: the screen dimmed, a small panel with a spinner
+// While the quick save runs: a small panel with a spinner
 // (eight squares round a ring, one bright with a tail) and the label. Redrawn
 // every frame, as it moves.
 long long ms_since(const State& s) {
@@ -370,8 +368,6 @@ void LayoutSaving(const State& s, int width, std::vector<NdsClosePromptRect>* ou
     const int panel_h = kPad * 3 + spinner + m.cell;
     const int x = std::max((width - panel_w) / 2, 0);
     const int y = std::max((kScreenHeight - panel_h) / 2, 0);
-    out->clear();
-    out->push_back({0, 0, width, kScreenHeight, kDim});
     out->push_back({x, y, panel_w, panel_h, kPanelBack});
     for (const NdsClosePromptRect& edge : {NdsClosePromptRect{x, y, panel_w, 1},
                                            {x, y + panel_h - 1, panel_w, 1},
@@ -448,7 +444,7 @@ bool nds_close_prompt_begin_load(unsigned slot) {
     s.slot = slot;
     s.dirty = true;
     s.phase = Phase::Showing;
-    std::fprintf(stderr, "[load] asking about slot %u\n", slot);
+    std::fprintf(stderr, "[load] prompt shown for slot %u\n", slot);
     return true;
 }
 
@@ -480,11 +476,8 @@ bool nds_close_prompt_begin() {
     if (s.prompt.confirm.empty()) s.prompt.confirm = "Yes";
     if (s.prompt.cancel.empty()) s.prompt.cancel = "No";
     s.phase = Phase::Showing;
-    if (!s.prompt.lines.empty()) {
-        std::fprintf(stderr, "[close] asking: %s\n", s.prompt.lines[0].c_str());
-        for (size_t i = 1; i < s.prompt.lines.size(); ++i)
-            std::fprintf(stderr, "         %s\n", s.prompt.lines[i].c_str());
-    }
+    std::fprintf(stderr, "[close] prompt shown, quick save %s\n",
+                 s.prompt.offer_save ? "offered" : "not available");
     return true;
 }
 
@@ -493,10 +486,13 @@ bool nds_close_prompt_active() {
     return s.phase == Phase::Showing || s.phase == Phase::Saving;
 }
 
-void nds_close_prompt_rects(int width, std::vector<NdsClosePromptRect>* out) {
+void nds_close_prompt_rects(int width, int top, int bottom,
+                            std::vector<NdsClosePromptRect>* out) {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    const NdsClosePromptRect dim{0, top, width, bottom - top, kDim};
     if (s.phase == Phase::Saving) {
+        out->assign(1, dim);
         LayoutSaving(s, width, out);
         return;
     }
@@ -507,7 +503,8 @@ void nds_close_prompt_rects(int width, std::vector<NdsClosePromptRect>* out) {
         return;
     }
     if (width != s.layout_width || s.dirty || s.rects.empty()) Layout(s, width);
-    out->assign(s.rects.begin(), s.rects.end());
+    out->assign(1, dim);
+    out->insert(out->end(), s.rects.begin(), s.rects.end());
 }
 
 int nds_close_prompt_row_at(int width, int x, int y) {
@@ -530,7 +527,7 @@ namespace {
 void Take(State& s, NdsCloseRow row) {
     if (row == NdsCloseRow::Cancel || (!s.prompt.offer_save && row == NdsCloseRow::Save)) {
         s.phase = Phase::None;
-        std::fprintf(stderr, "[%s] turned away\n", s.load ? "load" : "close");
+        std::fprintf(stderr, "[%s] cancelled\n", s.load ? "load" : "close");
         return;  // the game carries on
     }
 
@@ -546,7 +543,6 @@ void Take(State& s, NdsCloseRow row) {
         s.second = true;
         s.row = static_cast<int>(NdsCloseRow::Cancel);  // the safe one is picked
         s.dirty = true;
-        std::fprintf(stderr, "[close] asking again\n");
         return;
     }
 
@@ -560,18 +556,18 @@ void Take(State& s, NdsCloseRow row) {
             g_save_handler.load(std::memory_order_acquire);
         if (!save) {
             // Nothing was registered to quick save with: close anyway.
-            std::fprintf(stderr, "[close] no quick save registered\n");
+            std::fprintf(stderr, "[close] no quick save registered, quitting\n");
             s.phase = Phase::None;
             s.pending = NdsCloseResult::Close;
             return;
         }
-        std::fprintf(stderr, "[close] quick saving before quitting\n");
+        std::fprintf(stderr, "[close] quick save started\n");
         save();
         return;
     }
 
     s.phase = Phase::None;
-    std::fprintf(stderr, "[close] closing\n");
+    std::fprintf(stderr, "[close] quitting without a quick save\n");
     s.pending = NdsCloseResult::Close;
 }
 }  // namespace
@@ -625,8 +621,8 @@ NdsCloseResult nds_close_prompt_result() {
     if (!ready && !timed_out) return NdsCloseResult::None;
     s.phase = Phase::None;
     s.pending = NdsCloseResult::None;
-    if (!ready)
-        std::fprintf(stderr, "[close] quick save did not finish in time\n");
+    std::fprintf(stderr, "[close] quick save %s after %lld ms, quitting\n",
+                 ready ? "done" : "timed out", ms_since(s));
     return NdsCloseResult::Close;
 }
 

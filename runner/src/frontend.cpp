@@ -3485,11 +3485,17 @@ void draw_screenshot_flash(const DsTarget& target,
 
 // The confirmation before a close (close_prompt.h), over one screen in DS
 // pixels: the same list of filled rectangles as the chat's and the buttons'.
-void draw_close_prompt(const DsTarget& target) {
+// Its dimming reaches the window's top and bottom edges (touch_button_frame),
+// a line past them for the part of one the frame rounds off.
+void draw_close_prompt(const DsTarget& target,
+                       const NdsTouchButtonFrame& frame) {
     if ((!target.renderer && !target.pixels)) return;
     static std::vector<NdsClosePromptRect> rects;
     rects.clear();
-    nds_close_prompt_rects(target.canvas.width, &rects);
+    nds_close_prompt_rects(
+        target.canvas.width, frame.top < 0 ? frame.top - 1 : 0,
+        frame.bottom > kScreenHeight ? frame.bottom + 1 : kScreenHeight,
+        &rects);
     if (rects.empty()) return;
     DsTarget t = target;
     if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_BLEND);
@@ -3534,15 +3540,15 @@ void draw_companion_qr(const DsTarget& target) {
 // nothing to show. `want` says whether something besides the chat shows.
 // `frame` is the buttons' (touch_button_frame): its top and bottom grow the
 // buffer by rows above and below the screen's, to what fits, and come back as
-// what they got; those rows show only while a button does, and keep the chat
-// at the screen's own pixels. The screenshot's flash has them too, but not
+// what they got; those rows show only while a button or the close prompt does,
+// and keep the chat at the screen's own pixels. The screenshot's flash has them too, but not
 // while the chat shows, whose text would change for its moment.
 DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
                         bool* want_chat, std::vector<uint32_t>* buffer,
                         NdsTouchButtonFrame* frame) {
     const bool rows = frame->top < 0 || frame->bottom > kScreenHeight;
     const bool grown =
-        rows && (nds_touch_buttons_any() ||
+        rows && (nds_touch_buttons_any() || nds_close_prompt_active() ||
                  (nds_screenshot_flash() &&
                   !chat_overlay_rects(ds_width, true, chat)));
     if (!grown) {
@@ -3558,6 +3564,10 @@ DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
     int up = (-frame->top * h + kScreenHeight - 1) / kScreenHeight;
     int down = ((frame->bottom - kScreenHeight) * h + kScreenHeight - 1) /
                kScreenHeight;
+    // A spare line at each end, over the part of one the frame rounds off.
+    const int spare = grown ? 1 : 0;
+    up += spare;
+    down += spare;
     const int room = std::max(
         int(nds_compute_host_overlay_max_scale()) * kScreenHeight - h, 0);
     if (up + down > room) {
@@ -3565,8 +3575,9 @@ DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
         down = room - up > down ? down : room - up;
     }
     // What the rows cover, in lines, so the buttons stay inside them.
-    frame->top = -(up * kScreenHeight / h);
-    frame->bottom = kScreenHeight + down * kScreenHeight / h;
+    frame->top = -std::max(up * kScreenHeight / h - spare, 0);
+    frame->bottom =
+        kScreenHeight + std::max(down * kScreenHeight / h - spare, 0);
     buffer->assign(size_t(w) * (up + h + down), 0u);
     target.pixels = buffer->data();
     target.pixels_width = w;
@@ -4087,7 +4098,7 @@ void draw_separate_screen(FrontendPresentation& presentation, int screen,
             presentation, presentation.screen_widths[0]);
         draw_touch_buttons(target, frame);
         // The confirmation before a close, on the screen with the game's keys.
-        draw_close_prompt(target);
+        draw_close_prompt(target, frame);
         draw_companion_qr(target);
         draw_screenshot_flash(target, frame);
     }
@@ -4200,7 +4211,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
                                     virtual_stylus_y);
             if (want_chat) draw_chat_overlay(target, chat);
             draw_touch_buttons(target, buttons);
-            draw_close_prompt(target);
+            draw_close_prompt(target, buttons);
             draw_companion_qr(target);
             draw_savestate_notice(target, savestate_notice);
             draw_fps_counter(target, fps_counter);
@@ -4321,7 +4332,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
     draw_chat_overlay(target);
     const NdsTouchButtonFrame buttons = touch_button_frame(presentation, width);
     draw_touch_buttons(target, buttons);
-    draw_close_prompt(target);
+    draw_close_prompt(target, buttons);
     draw_companion_qr(target);
     draw_savestate_notice(target, savestate_notice);
     draw_fps_counter(target, fps_counter);
@@ -4528,7 +4539,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
                                 virtual_stylus_y);
         if (want_chat) draw_chat_overlay(top_target, chat);
         draw_touch_buttons(top_target, buttons);
-        draw_close_prompt(top_target);
+        draw_close_prompt(top_target, buttons);
         draw_companion_qr(top_target);
         draw_screenshot_flash(top_target, buttons);
         nds_compute_host_set_overlay(
@@ -4606,7 +4617,7 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
         const NdsTouchButtonFrame buttons = touch_button_frame(
             presentation, presentation.screen_widths[0]);
         draw_touch_buttons(top_target, buttons);
-        draw_close_prompt(top_target);
+        draw_close_prompt(top_target, buttons);
         draw_companion_qr(top_target);
         draw_screenshot_flash(top_target, buttons);
         const DsTarget target = sdl_ds_target(
