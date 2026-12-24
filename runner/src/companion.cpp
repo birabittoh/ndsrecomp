@@ -19,6 +19,7 @@
 #include <SDL.h>
 #endif
 
+#include "close_prompt.h"
 #include "io.h"
 #include "screenshot.h"
 #include "title_save.h"
@@ -225,6 +226,8 @@ struct Cloud {
     std::array<char, 96> label{};
     Clock::time_point confirm_until{};
     bool install_req = false;
+    int64_t asked_rev = 0;       // the server save last asked about, 0 none
+    bool answered = false;       // and whether the player chose
     rcomp_save_status status{};
 };
 
@@ -234,6 +237,11 @@ Cloud& cloud() {
 }
 
 std::atomic<NdsCompanionSaveGate> g_save_gate{nullptr};
+std::atomic<NdsCompanionSavePrompter> g_save_prompter{nullptr};
+
+// The question's answer: set by the prompt, taken by cloud_tick.
+enum class Answer { None, Load, Keep };
+std::atomic<Answer> g_save_answer{Answer::None};
 
 // When the save file was written, Unix seconds; 0 when unknown.
 int64_t save_file_time() {
@@ -263,7 +271,7 @@ void cloud_label(Cloud& c) {
     case RCOMP_SAVE_UPLOADING: label = "Cloud save: waiting to upload"; break;
     case RCOMP_SAVE_NEWER:
         label = Clock::now() < c.confirm_until ? std::string("Press again: unsaved play is lost")
-                                               : fill("Load the newer save ({})", st.device_name);
+                                               : fill("Load the cloud save ({})", st.device_name);
         break;
     case RCOMP_SAVE_ELSEWHERE: label = fill("Cloud save: playing on {}", st.device_name); break;
     case RCOMP_SAVE_LOCKED: label = "Cloud save: off, the game is open twice"; break;
@@ -289,10 +297,33 @@ void cloud_install() {
     nds_title_request_reset();
 }
 
+// Asks which save to play. False when another prompt is up.
+bool cloud_ask(const rcomp_save_status& st) {
+    NdsCompanionOtherSave save;
+    save.device = st.device_name[0] ? fit(st.device_name, 18) : std::string();
+    save.cloud_at = st.saved_at;
+    save.local_at = st.local_at;
+    save.has_local = st.local_at != 0;
+    save.older = st.local_newer != 0;
+    NdsClosePrompt prompt;
+    if (const NdsCompanionSavePrompter fill_in = g_save_prompter.load()) fill_in(save, &prompt);
+    if (prompt.lines.empty())
+        prompt.lines.push_back(save.older ? "The cloud save is older than the one on this device. Load it?"
+                                          : "There is a newer save in the cloud. Load it?");
+    g_save_answer.store(Answer::None);
+    if (!nds_close_prompt_ask(prompt, [] { g_save_answer.store(Answer::Load); },
+                              [] { g_save_answer.store(Answer::Keep); }))
+        return false;
+    std::fprintf(stderr, "[companion] asking about cloud save %lld, %s than this one\n",
+                 static_cast<long long>(st.rev), save.older ? "older" : "newer");
+    return true;
+}
+
 // Once per host frame, frontend thread.
 void cloud_tick() {
     Cloud& c = cloud();
-    bool install = false;
+    bool install = false, ask = false;
+    rcomp_save_status asked{};
     {
         std::lock_guard<std::mutex> lock(c.mutex);
         if (!c.enabled) return;
@@ -308,13 +339,33 @@ void cloud_tick() {
         }
         rcomp_save_get_status(&c.status);
         if (c.status.state == RCOMP_SAVE_NEWER) {
+            const Answer answer = g_save_answer.exchange(Answer::None);
+            // An answer is for the save asked about: another came meanwhile.
+            if (answer != Answer::None && c.asked_rev == c.status.rev) {
+                c.answered = true;
+                if (answer == Answer::Load) {
+                    install = true;
+                } else {
+                    const int rc = rcomp_save_keep();
+                    std::fprintf(stderr, "[companion] keeping this save (%d)\n", rc);
+                }
+            }
+            install = install || c.install_req;
             const NdsCompanionSaveGate gate = g_save_gate.load();
-            install = c.install_req || (gate && gate());
+            // Asked again after a close request took the question's place.
+            ask = !install && !(c.answered && c.asked_rev == c.status.rev) &&
+                  !nds_close_prompt_active() && gate && gate();
+            asked = c.status;
         }
         c.install_req = false;
         cloud_label(c);
     }
     if (install) cloud_install();
+    if (ask && cloud_ask(asked)) {
+        std::lock_guard<std::mutex> lock(c.mutex);
+        c.asked_rev = asked.rev;
+        c.answered = false;
+    }
 }
 }  // namespace
 
@@ -499,6 +550,10 @@ void nds_companion_save_observe(const uint8_t* image, size_t size) {
 }
 
 void nds_companion_set_save_gate(NdsCompanionSaveGate gate) { g_save_gate.store(gate); }
+
+void nds_companion_set_save_prompter(NdsCompanionSavePrompter prompter) {
+    g_save_prompter.store(prompter);
+}
 
 void nds_companion_save_in_play() {
     if (!nds_companion_available()) return;

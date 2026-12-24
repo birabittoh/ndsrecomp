@@ -66,15 +66,30 @@ void nds_companion_set_tick(NdsCompanionTick tick);
 
 // Cloud save (rcomp_save_*): the runner reports the cartridge save file to
 // the client when it is loaded and each time it is written
-// (nds_title_save_observe calls nds_companion_save_observe), and installs a
-// newer save from the server (writing the file and resetting the console, as
-// an imported save) when the title's gate says nothing would be lost, or when
-// the player picks the "companion.cloud" row. Without a gate only the row
-// installs one. The title says when the game loads the save into play, which
-// makes this device the one playing it.
+// (nds_title_save_observe calls nds_companion_save_observe). When the server
+// has another save, and the title's gate says nothing would be lost, the player
+// is asked (close_prompt.h) which one to play: the server's is installed
+// (writing the file and resetting the console, as an imported save), or this
+// one is kept. Asked once a run for each of the server's saves; the
+// "companion.cloud" row installs it too, and is the only way without a gate.
+// The title says when the game loads the save into play, which makes this
+// device the one playing it.
 void nds_companion_save_observe(const uint8_t* image, size_t size);
 using NdsCompanionSaveGate = bool (*)();
 void nds_companion_set_save_gate(NdsCompanionSaveGate gate);  // static init
+// The question in the title's language: fills in `prompt`'s lines, confirm (load
+// the server's save) and cancel (keep this one). English without one.
+struct NdsClosePrompt;
+struct NdsCompanionOtherSave {
+    std::string device;      // who made the server's; empty when it was restored
+    int64_t cloud_at = 0;    // when each was written, Unix seconds, 0 unknown
+    int64_t local_at = 0;
+    bool has_local = false;  // there is a save here
+    bool older = false;      // the server's is the older one
+};
+using NdsCompanionSavePrompter = void (*)(const NdsCompanionOtherSave& save,
+                                          NdsClosePrompt* prompt);
+void nds_companion_set_save_prompter(NdsCompanionSavePrompter prompter);  // static init
 void nds_companion_save_in_play();  // any thread
 
 // The QR code over one screen, in its DS pixels: filled rectangles like the

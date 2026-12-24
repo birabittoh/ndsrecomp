@@ -57,6 +57,7 @@ struct State {
     bool load = false;                  // it asks about a slot's load, not a close
     unsigned slot = 0;                  // that slot
     NdsPromptYes yes = nullptr;         // it is a title's own question
+    NdsPromptYes no = nullptr;          // and what its no runs
     bool dirty = false;                 // the highlight moved since
     Clock::time_point save_started{};   // when the quick save was asked for
 };
@@ -450,7 +451,8 @@ bool nds_close_prompt_begin_load(unsigned slot) {
     return true;
 }
 
-bool nds_close_prompt_ask(const NdsClosePrompt& prompt, NdsPromptYes yes) {
+bool nds_close_prompt_ask(const NdsClosePrompt& prompt, NdsPromptYes yes,
+                          NdsPromptYes no) {
     if (!yes || prompt.lines.empty()) return false;
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -463,6 +465,7 @@ bool nds_close_prompt_ask(const NdsClosePrompt& prompt, NdsPromptYes yes) {
     s.second = false;
     s.load = false;
     s.yes = yes;
+    s.no = no;
     s.dirty = true;
     s.bands.clear();  // a tap before the first drawing hits no old row
     s.phase = Phase::Showing;
@@ -586,7 +589,9 @@ void Take(State& s, NdsCloseRow row) {
         s.phase = Phase::None;
         std::fprintf(stderr, "[%s] cancelled\n", 
                      s.yes ? "ask" : s.load ? "load" : "close");
+        const NdsPromptYes no = s.yes ? s.no : nullptr;
         s.yes = nullptr;
+        if (no) no();
         return;  // the game carries on
     }
 
