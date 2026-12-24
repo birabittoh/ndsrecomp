@@ -120,6 +120,18 @@ bool TestLayout() {
     nds_chat_overlay_layout(256, 192, lines, closed, 1000 + 10000, &out);
     ok = require(out.empty(), "gone after the show time") && ok;
 
+    // A line that shows longer outlasts a newer one.
+    NdsChatLine longer = Line("Ally", "stays", 1000);
+    longer.show_ms = 20000;
+    nds_chat_overlay_layout(256, 192, {longer, Line("Ally", "goes", 2000)},
+                            closed, 1000 + 15000, &out);
+    ok = require(!out.empty() && out[0].argb == 0xA0000000u &&
+                     out[0].y == 192 - 2 - kNdsChatCellHeight,
+                 "only the longer line shows") && ok;
+    out.clear();
+    nds_chat_overlay_layout(256, 192, {longer}, closed, 1000 + 20000, &out);
+    ok = require(out.empty(), "gone after its own show time") && ok;
+
     // A long line wraps and stays on screen, on a narrow screen too.
     const std::string long_text(240, 'w');
     out.clear();

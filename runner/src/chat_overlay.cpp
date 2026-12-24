@@ -533,8 +533,8 @@ void nds_chat_overlay_layout(int width, int height,
         double alpha = 1.0;
         if (!input.open) {
             const int64_t age = now_ms - it->at_ms;
-            if (age >= kNdsChatShowMs) break;  // older ones are older still
-            const int64_t left = kNdsChatShowMs - age;
+            if (age >= it->show_ms) continue;  // an older one may show longer
+            const int64_t left = it->show_ms - age;
             if (left < kNdsChatFadeMs) alpha = double(left) / kNdsChatFadeMs;
         }
         Row cells;
@@ -637,8 +637,7 @@ bool nds_chat_overlay_frame(int width, int height,
     const int64_t now_ms =
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-    // Most frames: no chat open and nothing recent. Checked on the newest
-    // line alone, before copying the list.
+    // Most frames: no chat open and nothing recent.
     static uint64_t cached_id = ~0ull;
     static std::vector<NdsChatLine> cached;
     const uint64_t last = nds_netplay_chat_last_id();
@@ -648,7 +647,9 @@ bool nds_chat_overlay_frame(int width, int height,
         cached_id = last;
     }
     if (!input.open &&
-        (cached.empty() || now_ms - cached.back().at_ms >= kNdsChatShowMs))
+        std::none_of(cached.begin(), cached.end(), [&](const NdsChatLine& l) {
+            return now_ms - l.at_ms < l.show_ms;
+        }))
         return false;
     nds_chat_overlay_layout(width, height, cached, input, now_ms, out,
                             keep_clear);

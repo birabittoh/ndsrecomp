@@ -45,6 +45,7 @@ struct NdsChatLine {
     std::string text;   // masked
     std::string mid;    // the server's id, Online lines only
     int64_t at_ms = 0;  // when listed, steady_clock milliseconds
+    int64_t show_ms = 10000;  // how long it shows while the chat is closed
 };
 
 enum class NdsChatSendResult : uint8_t {

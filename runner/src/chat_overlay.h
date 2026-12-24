@@ -44,8 +44,7 @@ void nds_chat_edit_key(NdsChatOverlayInput* input, NdsChatEditKey key);
 // Glyph cell: 5x8 pixels (7 above the baseline, 1 below) in a 6x9 cell.
 constexpr int kNdsChatCellWidth = 6;
 constexpr int kNdsChatCellHeight = 9;
-// A line shows this long once it has arrived, fading over the last second.
-constexpr int64_t kNdsChatShowMs = 10000;
+// A line shows for its show_ms once it has arrived, fading over the last second.
 constexpr int64_t kNdsChatFadeMs = 1000;
 
 // Rows of the 8 glyph rows of `cp`, bit 4 = leftmost pixel.
