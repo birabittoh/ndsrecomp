@@ -1938,6 +1938,11 @@ int main(int argc, char** argv) {
     const unsigned host_threads = std::thread::hardware_concurrency();
     unsigned gpu2d_adaptive_workers =
         host_threads >= 8u ? 3u : (host_threads >= 4u ? 1u : 0u);
+#if defined(__SWITCH__)
+    // hardware_concurrency() is 0 here. Three cores, and the emulation thread
+    // alone fills one: it runs this pass while the others are nearly idle.
+    gpu2d_adaptive_workers = 2u;
+#endif
     if (const char* value = std::getenv("NDS_GPU2D_ADAPTIVE_WORKERS")) {
         char* end = nullptr;
         const unsigned long parsed = std::strtoul(value, &end, 10);

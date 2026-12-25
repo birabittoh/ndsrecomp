@@ -91,6 +91,9 @@ bool g_soft_threaded = false;
 // refreshed; the live counter starts at 1).
 uint64_t g_texture_flat_gen = 0;
 uint64_t g_texpal_flat_gen = 0;
+// Moves only when those views' bytes do: a write of the same data, which
+// moves the two above, is no new texture for the Plume raster.
+uint64_t g_texture_content_gen = 1;
 
 // ~7 frames of scheduler rounds at the 64-cycle rendezvous grid.
 constexpr uint32_t kGxRunTraceSize = 65536;
@@ -506,14 +509,13 @@ void plume_render_frame() {
         nds_plume3d_invalidate();
         return;
     }
-    // Both views are refreshed from one VRAM generation counter.
     // smooth_3d's halfway image is drawn here only: the faithful renderer
     // above drew the real list.
     melonDS::Polygon* const* list = g3.RenderPolygonRAM.data();
     uint32_t count = g3.RenderNumPolygons;
     nds_gx_interp_presented(&list, &count);
     nds_plume3d_render(g_nds.GPU, list, count,
-                       g_texture_flat_gen * 0x9E3779B97F4A7C15ull ^ g_texpal_flat_gen);
+                       g_texture_content_gen);
 }
 
 // True from a deferred VCount215 until the frame is drawn or dropped. The
@@ -652,6 +654,7 @@ bool GPU::MakeVRAMFlat_TextureCoherent(
                     VRAMDirtyGranularity);
         changed = true;
     }
+    if (changed) ++g_texture_content_gen;
 #if defined(NDS_CAPTURE_VIEW_REUSE)
     if (changed) ++TextureViewVersion;
 #endif
@@ -677,6 +680,7 @@ bool GPU::MakeVRAMFlat_TexPalCoherent(
                     VRAMDirtyGranularity);
         changed = true;
     }
+    if (changed) ++g_texture_content_gen;
 #if defined(NDS_CAPTURE_VIEW_REUSE)
     if (changed) ++TexPalViewVersion;
 #endif
@@ -1283,6 +1287,7 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
     // restored render list; never persist handles, PBO fences, or pointers.
     g_texture_flat_gen = 0;
     g_texpal_flat_gen = 0;
+    ++g_texture_content_gen;
     std::memset(g_nds.GPU.VRAMFlat_Texture, 0,
                 sizeof g_nds.GPU.VRAMFlat_Texture);
     std::memset(g_nds.GPU.VRAMFlat_TexPal, 0,
@@ -1347,6 +1352,7 @@ void nds_gpu3d_reset() {
     std::memset(g_nds.GPU.VRAMFlat_TexPal, 0, sizeof g_nds.GPU.VRAMFlat_TexPal);
     g_texture_flat_gen = 0;
     g_texpal_flat_gen = 0;
+    ++g_texture_content_gen;
     std::memset(g_gx_run_trace, 0, sizeof g_gx_run_trace);
     g_gx_run_trace_count = 0;
     std::memset(g_gx_write_trace, 0, sizeof g_gx_write_trace);

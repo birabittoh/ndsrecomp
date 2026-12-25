@@ -311,6 +311,17 @@ struct Renderer {
     uint64_t uploaded_generation = ~0ull;
     uint32_t uploaded_pages = ~0u;
     bool valid = false;
+    // What the raster in targets.output was drawn from (same_frame).
+    struct Drawn {
+        melonDS::Polygon* const* list = nullptr;
+        uint32_t count = 0;
+        uint64_t textures = 0;
+        const void* pages = nullptr;
+        uint32_t page_generation = 0;
+        uint32_t render_width = 0;
+        GxConfig config{};
+    } drawn;
+    uint64_t reused = 0;
     uint64_t frames = 0;
 
     RendererPolygon polygons[melonDS::kMaxPolygons];
@@ -1767,6 +1778,19 @@ bool ensure_capture_outputs(Renderer& r) {
     return true;
 }
 
+// Whether the raster already shows this frame: a game that draws 3D at half
+// the screen's rate presents every image twice.
+bool same_frame(const Renderer& r, const Renderer::Drawn& now, const melonDS::GPU3D& g3) {
+    const Renderer::Drawn& was = r.drawn;
+    // Only the real list: smooth_3d puts its own images in between.
+    return r.valid && r.targets.output && g3.RenderFrameIdentical && !r.debug_textures &&
+           g_capture_state.load() != 1 && now.list == g3.RenderPolygonRAM.data() &&
+           was.list == now.list && was.count == now.count && was.textures == now.textures &&
+           was.pages == now.pages && was.page_generation == now.page_generation &&
+           was.render_width == now.render_width &&
+           std::memcmp(&was.config, &now.config, sizeof(now.config)) == 0;
+}
+
 void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygons, uint32_t count,
                         uint64_t texture_generation) {
     if (!g_renderer) return;
@@ -1798,6 +1822,15 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
             return;
         }
     }
+
+    Renderer::Drawn now{polygons, count, texture_generation, g3.TexPageData.get(),
+                        g3.TexPageGeneration, g3.GetShownWidth(), {}};
+    fill_config(now.config, g3, r.targets, r.edge_pixels);
+    if (!resized && same_frame(r, now, g3)) {
+        ++r.reused;
+        return;
+    }
+    r.drawn = now;
 
     bool failed = draw_pass(r, gpu, polygons, count, texture_generation, kAllPolygons,
                             r.targets.final.get(), r.targets.output.get());
@@ -1843,9 +1876,10 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
                      static_cast<unsigned long long>(r.frames), frame_ms, r.built_this_frame,
                      resized ? ", raster resized" : "", r.num_polys);
     if (r.frames == 1 || r.frames % 3600 == 0)
-        std::fprintf(stderr, "[plume3d] frame %llu: %d polygons, %u vertices, %zu pipelines%s\n",
+        std::fprintf(stderr, "[plume3d] frame %llu: %d polygons, %u vertices, %zu pipelines, "
+                             "%llu more shown again%s\n",
                      static_cast<unsigned long long>(r.frames), r.num_polys, r.num_vertices,
-                     pipelines, failed ? ", a pipeline failed" : "");
+                     pipelines, static_cast<unsigned long long>(r.reused), failed ? ", a pipeline failed" : "");
     // New pipelines reach the disk cache once the warm-up is through, then
     // whenever more have been built (checked every ten seconds or so).
     if (r.warm_done.load() && r.frames % 600 == 0) save_pipeline_cache(r);

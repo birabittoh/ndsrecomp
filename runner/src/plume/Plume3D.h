@@ -32,8 +32,9 @@ void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pix
 
 // Draws a render list (the one GPU3D latched at VBlank, or smooth_3d's
 // halfway list) after the faithful renderer's RenderFrame, which made the
-// flat texture views coherent. texture_generation changes whenever those
-// views were refreshed.
+// flat texture views coherent. texture_generation changes whenever
+// those views' bytes did, and on a savestate load. A frame with no new list
+// keeps the raster it has.
 void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygons,
                         uint32_t count, uint64_t texture_generation);
 

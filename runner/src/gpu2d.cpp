@@ -1681,7 +1681,7 @@ uint64_t ns_since(std::chrono::steady_clock::time_point a,
 // stands HD down anyway shows a fallback without 3D once, after which the
 // present counter stops the skipping. Capture never goes through here.
 // Frames by the first reason a line of theirs read the CPU raster instead:
-// 1 HD emit off or skybox fill, 2 no recent HD present, 3 wide output,
+// 1 HD emit off or skybox fill, 2 no recent HD present, 3 centred native,
 // 4 engine A not on the HD screen, 5 capture, 6 display mode, 7 3D scroll,
 // 8 title policy, 9 a BG that is not text. Logged by nds_gpu2d_start_frame.
 uint32_t g_cpu_3d_reason_frames[10] = {};
@@ -1691,7 +1691,14 @@ int hd_line_reject(const LineJob& job) {
     const Unit& u = job.unit[0];
     if (!g_hd_emit_enabled || g_adaptive_skybox_fill) return 1;
     if (g_frames_since_hd_present > 2u) return 2;
-    if (nds_gpu3d_output_width() != 256u) return 3;
+    // A widened frame is shown from the HD raster like a native one, except
+    // where nds_gpu2d_adaptive_framebuffer() centres the native image.
+    if (nds_gpu3d_output_width() != 256u &&
+        (g_adaptive_center_native ||
+         (g_adaptive_center_max_polygons != 0u &&
+          nds_gpu3d_render_polygon_count() <= g_adaptive_center_max_polygons &&
+          !nds_gpu3d_projection_has_perspective())))
+        return 3;
     if (g_route_main_screen[job.buffer] != static_cast<uint8_t>(g_hd_screen))
         return 4;
     if (job.cap || g_frame_capture_active || u.capture_latch ||
@@ -2561,7 +2568,7 @@ void nds_gpu2d_start_frame(){
             const uint32_t* const r = g_cpu_3d_reason_frames;
             std::fprintf(stderr,
                 "[gpu2d] frames reading CPU 3D, by reason: emit %u, no HD "
-                "present %u, wide %u, screen %u, capture %u, mode %u, "
+                "present %u, centred %u, screen %u, capture %u, mode %u, "
                 "scroll %u, title %u, BG kind %u (none: %u)\n",
                 r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[0]);
             std::fill_n(g_cpu_3d_reason_frames, 10, 0u);

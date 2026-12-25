@@ -88,6 +88,15 @@ constexpr RenderFormat kSwapChainFormat = RenderFormat::B8G8R8A8_UNORM;
 constexpr RenderFormat kImageFormat = RenderFormat::B8G8R8A8_UNORM;
 constexpr uint32_t kSwapChainBuffers = 3;
 constexpr uint32_t kFramesInFlight = 2;
+// Where a present waits for the frame that last used its slot: at the end of
+// the one before it, so that input is read late, or only when it needs the
+// slot. The Switch's emulation thread stops for the 3D draw until this thread
+// is free, and a slow GPU held it for a fifth of every frame.
+#if defined(__SWITCH__)
+constexpr bool kWaitBeforePresent = true;
+#else
+constexpr bool kWaitBeforePresent = false;
+#endif
 constexpr uint32_t kNativeWidth = 256;
 constexpr uint32_t kMaxWidth = 448;
 constexpr uint32_t kHeight = 192;
@@ -1682,6 +1691,11 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
 
     FrameSlot& slot = g_backend.slots[g_backend.slot];
     unsigned long long start = SDL_GetPerformanceCounter();
+    if (kWaitBeforePresent) {
+        wait_slot(slot);
+        ticks->swap += SDL_GetPerformanceCounter() - start;
+        start = SDL_GetPerformanceCounter();
+    }
     if (ticks->diagnostic) ticks->setup = start - diagnostic_begin;
     auto* staging = static_cast<uint8_t*>(slot.staging->map());
     if (!staging) return false;
@@ -1822,7 +1836,7 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     // Frames in flight: the next slot's last frame has had a whole frame of
     // CPU time to finish, and only it is waited on.
     g_backend.slot = (g_backend.slot + 1u) % kFramesInFlight;
-    wait_slot(g_backend.slots[g_backend.slot]);
+    if (!kWaitBeforePresent) wait_slot(g_backend.slots[g_backend.slot]);
     ticks->swap += SDL_GetPerformanceCounter() - start;
     if (++g_presented % 3600 == 0 && g_dropped != 0)
         std::fprintf(stderr, "[plume] presented %llu frames, %llu dropped\n",

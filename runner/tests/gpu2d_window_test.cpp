@@ -24,6 +24,9 @@ std::array<uint8_t, 0x20000> g_capture_bank{};
 bool g_lcdc_mapped = false;
 uint16_t g_3d_output_width = 256;
 uint64_t g_wide_line_reads = 0;
+uint64_t g_3d_line_reads = 0;
+uint64_t g_3d_deferred_draws = 0;
+bool g_3d_deferred = false;
 uint16_t g_3d_render_xpos = 0;
 uint32_t g_3d_render_polygon_count = 0;
 bool g_3d_projection_has_perspective = false;
@@ -749,6 +752,52 @@ bool test_native_aspect_hd_keeps_native_fallback() {
            require(width == 256u);
 }
 
+// A widened frame the presenter shows from the HD raster asks for no CPU 3D,
+// and its layer surfaces are the ones of a frame that had it.
+bool test_wide_hd_skips_cpu_3d() {
+    AdaptiveRun drawn{};
+    run_adaptive_frame(drawn);
+    if (!require(drawn.width == 448u) || !require(drawn.hd_valid)) return false;
+    const auto frame = [] {
+        nds_gpu2d_note_owned_hd_presented();
+        g_3d_line_reads = g_wide_line_reads = g_3d_deferred_draws = 0;
+        nds_gpu2d_start_frame();
+        for (int y = 0; y < 192; ++y) nds_gpu2d_render_scanline(y);
+        nds_gpu2d_finish_frame();
+        nds_gpu2d_invalidate_hd_frame();
+    };
+    nds_gpu2d_set_hd_emit(true);
+    g_3d_deferred = true;
+    frame();
+    uint16_t width = 0;
+    nds_gpu2d_adaptive_framebuffer(0, &width);
+    NdsGpu2dHdFrame hd{};
+    bool ok = require(!nds_gpu2d_expects_cpu_3d()) && require(width == 448u) &&
+        require(g_3d_line_reads == 0u) && require(g_wide_line_reads == 0u) &&
+        require(g_3d_deferred_draws == 0u) &&
+        require(nds_gpu2d_hd_frame_peek(&hd)) && require(hd.width == 448u) &&
+        require(std::equal(drawn.hd_top.begin(), drawn.hd_top.end(),
+                           hd.top_pixels)) &&
+        require(std::equal(drawn.hd_below.begin(), drawn.hd_below.end(),
+                           hd.below_pixels));
+    // Shown as the centred native image: the CPU raster is needed.
+    nds_gpu2d_set_adaptive_center_native(true);
+    frame();
+    ok = ok && require(nds_gpu2d_expects_cpu_3d()) &&
+         require(g_3d_line_reads == 192u);
+    nds_gpu2d_set_adaptive_center_native(false);
+    // A capture goes back to the game: always the CPU raster.
+    g_unit[0].capture = 0x80000000u | (3u << 20) | (1u << 24);
+    frame();
+    ok = ok && require(nds_gpu2d_expects_cpu_3d()) &&
+         require(g_3d_deferred_draws != 0u);
+    g_unit[0].capture = 0;
+    g_unit[0].capture_latch = false;
+    g_3d_deferred = false;
+    nds_gpu2d_set_hd_emit(false);
+    return ok;
+}
+
 bool test_adaptive_helpers_match_serial() {
     AdaptiveRun serial{};
     nds_gpu2d_set_adaptive_workers(0);
@@ -833,15 +882,15 @@ bool nds_vram_lcdc_mapped(unsigned) { return g_lcdc_mapped; }
 uint8_t* nds_vram_bank_data(unsigned) { return g_capture_bank.data(); }
 void nds_vram_note_capture_write() {}
 uint32_t nds_video_read(int, uint32_t, uint32_t) { return 0; }
-const uint32_t* nds_gpu3d_line(int) { return g_3d_line.data(); }
+const uint32_t* nds_gpu3d_line(int) { ++g_3d_line_reads; return g_3d_line.data(); }
 const uint32_t* nds_gpu3d_capture_line(int) {
     return g_capture_reference_override ? g_capture_reference_line.data() : g_3d_line.data();
 }
 uint16_t nds_gpu3d_output_width() { return g_3d_output_width; }
 uint16_t nds_gpu3d_output_view_width() { return g_3d_output_width; }
 uint16_t nds_gpu3d_output_height() { return 192; }
-bool nds_gpu3d_cpu_frame_deferred() { return false; }
-void nds_gpu3d_draw_deferred_frame(bool) {}
+bool nds_gpu3d_cpu_frame_deferred() { return g_3d_deferred; }
+void nds_gpu3d_draw_deferred_frame(bool) { ++g_3d_deferred_draws; }
 const uint32_t* nds_gpu3d_wide_line(int) {
     ++g_wide_line_reads;
     return g_3d_line.data();
@@ -913,6 +962,7 @@ int main() {
     if (!test_capture_uses_reference()) return 15;
     if (!test_direct_window_scanline_latch()) return 16;
     if (!test_native_aspect_hd_keeps_native_fallback()) return 17;
+    if (!test_wide_hd_skips_cpu_3d()) return 18;
     return 0;
 }
 #endif
