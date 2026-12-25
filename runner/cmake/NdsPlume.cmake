@@ -33,6 +33,22 @@ function(nds_add_plume_renderer target)
     endif()
     add_subdirectory("${_plume_dir}" "${CMAKE_BINARY_DIR}/plume" EXCLUDE_FROM_ALL)
 
+    if(NDS_SWITCH)
+        # Plume only offers its SDL3 window on Linux.
+        find_package(SDL3 CONFIG REQUIRED)
+        target_compile_definitions(plume PUBLIC PLUME_SDL3_VULKAN_ENABLED)
+        target_link_libraries(plume PUBLIC SDL3::Headers)
+        target_include_directories(plume PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/switch/include")
+        # volk's function pointers have the names of the functions in the
+        # statically linked driver. Only plume_vulkan.cpp uses them: keep
+        # them inside its object.
+        add_custom_command(TARGET nds_runner PRE_LINK
+            COMMAND ${CMAKE_OBJCOPY} --wildcard "--localize-symbol=vk[A-Z]*"
+                    $<TARGET_FILE:plume>
+            VERBATIM)
+    endif()
+
     # Plume's D3D12 backend names D3D12_HEAP_TYPE_GPU_UPLOAD unguarded, which
     # only exists in Windows SDK 10.0.26100+ or the Agility SDK. Supply the one
     # enumerator, and only after checking it is really missing, so this goes
@@ -63,6 +79,12 @@ function(nds_add_plume_renderer target)
         plume_build_file_to_c()
         file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/shaders")
     else()
+        if(NDS_SWITCH)
+            # CMake exports the cross compiler as $CXX, and the nested build of the
+            # host's file_to_c would pick it up.
+            unset(ENV{CC})
+            unset(ENV{CXX})
+        endif()
         plume_shaders_init()
     endif()
 

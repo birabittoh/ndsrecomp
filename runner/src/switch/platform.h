@@ -1,0 +1,31 @@
+// platform.h -- what the Nintendo Switch build adds around the runner.
+//
+// GPL-3.0-or-later; see ../../THIRD_PARTY_ATTRIBUTION.md.
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+// Settings, saves, logs and the unpacked ROM. No "sdmc:" device prefix:
+// std::filesystem would not take that for an absolute path, and the card is
+// the default device.
+inline constexpr const char* kNdsSwitchDataDir = "/switch/DQ9Recompiled";
+
+// The runner's main(), renamed by main.cpp and called from platform.cpp on a
+// thread with a stack deep enough for it.
+int nds_switch_runner_main(int argc, char** argv);
+
+// Shows `message` as text until the player presses +. Only before the game's
+// window exists.
+void nds_switch_show_error(const std::string& message);
+
+// Runs `work` on a thread of its own under a text screen with its progress
+// (progress.h). Only before the game's window exists.
+bool nds_switch_run_with_progress(const std::string& title,
+                                  const std::string& note,
+                                  const std::function<bool()>& work);
+
+// The screen in pixels: 1280x720 in the hands, 1920x1080 docked.
+void nds_switch_screen_size(int* width, int* height);

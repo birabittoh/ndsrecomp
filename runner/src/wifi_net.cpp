@@ -21,9 +21,9 @@
 #include "emu_profile.h"
 #include "network_savestate_guard.h"
 #include "savestate.h"
+#include "net/netplay_chat.h"
 #if NDS_ONLINE
 #include "net/ice_link.h"
-#include "net/netplay_chat.h"
 #include "net/online_lobby.h"
 #endif
 

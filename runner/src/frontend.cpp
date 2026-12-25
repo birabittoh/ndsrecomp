@@ -54,6 +54,9 @@
 #include "discord_rpc.h"
 #include "title_presence.h"
 #include "update/self_update.h"
+#if defined(__SWITCH__)
+#include "switch/platform.h"
+#endif
 #include "wifi_net.h"
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 #include "melonds_compute/ComputeHost.h"
@@ -2350,7 +2353,7 @@ bool presenter_composes_3d(const FrontendPresentation& presentation) {
 // D3D12 on the plain HWND, and a Vulkan-flagged window would make SDL require
 // a Vulkan loader there for nothing.
 uint64_t accelerated_window_flag() {
-#if defined(NDS_USE_PLUME) && defined(__linux__)
+#if defined(NDS_USE_PLUME) && (defined(__linux__) || defined(__SWITCH__))
     return static_cast<uint64_t>(SDL_WINDOW_VULKAN);
 #elif defined(NDS_USE_PLUME) && defined(__APPLE__)
     return static_cast<uint64_t>(SDL_WINDOW_METAL);
@@ -2516,6 +2519,9 @@ SDL_Window* create_window(const char* title, int x, int y, int w, int h,
     if (const char* hidden = std::getenv("NDS_FRONTEND_HIDDEN");
         hidden && std::strcmp(hidden, "1") == 0)
         flags |= SDL_WINDOW_HIDDEN;
+#if defined(__SWITCH__)
+    nds_switch_screen_size(&w, &h);
+#endif
 #if defined(NDS_HAVE_SDL3)
     SDL_Window* window = SDL_CreateWindow(
         title, w, h, static_cast<SDL_WindowFlags>(flags));
@@ -4677,6 +4683,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // has no window to size, so settings.toml's fullscreen is not read and
     // Alt+Enter does not toggle it.
     options.fullscreen = NdsFullscreenMode::Borderless;
+#endif
+#if defined(__SWITCH__)
+    // One window, always the size of the screen: SDL resizes it when the
+    // console is docked, but only while it is not "fullscreen".
+    options.screen_layout = NdsScreenLayout::Single;
+    options.fullscreen = NdsFullscreenMode::Off;
+    options.window_scale = 0;
+    options.window_width = 0;
+    options.window_height = 0;
 #endif
     SDL_SetMainReady();
     // SDL_INIT_TIMER matters on Windows: it raises the OS timer resolution

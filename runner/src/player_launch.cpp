@@ -1,4 +1,7 @@
 #include "player_launch.h"
+#if defined(__SWITCH__)
+#include "switch/platform.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -101,7 +104,9 @@ std::string env_or_empty(const char* name) {
 }
 
 fs::path executable_dir() {
-#if defined(__linux__)
+#if defined(__SWITCH__)
+    return fs::path(kNdsSwitchDataDir);  // wherever the .nro itself is
+#elif defined(__linux__)
     std::error_code error;
     const fs::path exe = fs::read_symlink("/proc/self/exe", error);
     if (!error) return exe.parent_path();
@@ -120,7 +125,9 @@ fs::path executable_dir() {
 fs::path data_directory(const std::string& app) {
     const fs::path exe_dir = executable_dir();
     if (fs::exists(exe_dir / "portable.txt")) return exe_dir;
-#if defined(_WIN32)
+#if defined(__SWITCH__)
+    return fs::path(kNdsSwitchDataDir);
+#elif defined(_WIN32)
 #if defined(NDS_HAVE_SDL3)
     if (const char* documents = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS))
         return fs::path(documents) / app;
@@ -481,7 +488,13 @@ DialogResult pick_folder(const std::string&, std::string*) {
 // (progress.h), titled `title`; closing the window quits (what the work
 // leaves half done is removed by the next run). Without a window to show
 // (no SDL video, Android) the work runs here.
-#if defined(NDS_HAVE_SDL3) && !defined(__ANDROID__)
+#if defined(__SWITCH__)
+bool run_with_progress(const std::string& title,
+                       const std::function<bool()>& work) {
+    return nds_switch_run_with_progress(
+        title, "This happens once. Please do not close the game.", work);
+}
+#elif defined(NDS_HAVE_SDL3) && !defined(__ANDROID__)
 bool run_with_progress(const std::string& title,
                        const std::function<bool()>& work) {
     nds_progress_reset();
@@ -976,6 +989,21 @@ bool resolve_rom(const fs::path& root, const fs::path& settings,
             }
         }
     }
+#if defined(__SWITCH__)
+    // No file picker: the ROM has one place on the card, and is only read
+    // until it is unpacked.
+    const std::string fixed = (root / "dq9.nds").string();
+    if (!argument) {
+        std::error_code ec;
+        if (!fs::is_regular_file(fixed, ec)) {
+            nds_player_error("Copy your " + nds_game_display_name(options) +
+                             " ROM to the SD card as\n" + fixed +
+                             "\nand start the game again.");
+            return false;
+        }
+        argument = fixed.c_str();
+    }
+#endif
     std::string candidate = argument ? argument : "";
 #if defined(NDS_HAVE_SDL3)
     bool asked_before = false;
@@ -1243,7 +1271,9 @@ bool nds_player_requested(int argc, char** argv) {
 
 void nds_player_error(const std::string& message) {
     std::fprintf(stderr, "%s\n", message.c_str());
-#if defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
+#if defined(__SWITCH__)
+    nds_switch_show_error(message);
+#elif defined(NDS_HAVE_SDL3) || defined(NDS_HAVE_SDL2)
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
                              tr(Text::ErrorTitle).c_str(), message.c_str(),
                              nullptr);

@@ -129,6 +129,8 @@ namespace nds_dispatch_timing_detail {
 // steady_clock went through clock_gettime: ~3.5 percent of the emulation
 // thread on a Cortex-A720, for these always-on regions alone. The count runs
 // at CNTFRQ_EL0 (19.2 MHz on Qualcomm), so ns_per_tick is ~52 rather than ~1.
+// Horizon traps an EL0 read of CNTVCT_EL0 but allows the physical count,
+// which is what libnx's armGetSystemTick reads.
 #define NDS_DISPATCH_TIMING_CNTVCT 1
 #endif
 
@@ -139,7 +141,11 @@ inline uint64_t tick_now() {
     return __builtin_ia32_rdtsc();
 #elif defined(NDS_DISPATCH_TIMING_CNTVCT)
     uint64_t t;
+#if defined(__SWITCH__)
+    asm volatile("mrs %0, cntpct_el0" : "=r"(t));
+#else
     asm volatile("mrs %0, cntvct_el0" : "=r"(t));
+#endif
     return t;
 #else
     return tick_now_slow();

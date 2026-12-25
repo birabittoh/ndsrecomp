@@ -447,7 +447,7 @@ add_library(nds_banks STATIC
     ${FW_BANK_DISPATCH}
     ${SM64DS_BANK_SOURCES}
     ${TITLE_BANK_SOURCES})
-if(ANDROID)
+if(ANDROID OR NDS_SWITCH)
     # The NDK's default, and nothing in a bank indexes a host array by a guest
     # value: the only ones are the fixed register lists of block stores.
     target_compile_options(nds_banks PRIVATE -fno-stack-protector)
@@ -752,6 +752,11 @@ target_include_directories(nds_support PUBLIC
 # Net_Slirp.h/.cpp guard socket includes on) is defined by this mingw-w64
 # installation's own g++ (verified via `g++ -dM -E -`, not assumed).
 add_subdirectory(vendor/melonds/net/libslirp EXCLUDE_FROM_ALL)
+if(NDS_SWITCH)
+    # The POSIX headers newlib lacks (sys/uio.h, net/if.h, ...).
+    target_include_directories(slirp PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/switch/include")
+endif()
 if(NOT MSVC)
     # libslirp's own CMakeLists.txt does not set its own warning posture, so
     # it inherits this project's top-level -Wall -Wextra (add_compile_options
@@ -880,7 +885,20 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     vendor/melonds/net/PacketDispatcher.cpp
     vendor/melonds/net/Net_Slirp.cpp)
 set_target_properties(nds_runner PROPERTIES ENABLE_EXPORTS ON)
-find_package(Threads REQUIRED)
+if(NDS_SWITCH)
+    # newlib has pthreads in libc: no library to find.
+    add_library(Threads::Threads INTERFACE IMPORTED)
+    target_sources(nds_runner PRIVATE
+        src/switch/platform.cpp src/switch/runtime_stubs.c)
+    target_include_directories(nds_runner PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/switch/include")
+    # src/switch/platform.cpp says why.
+    target_link_options(nds_runner PRIVATE
+        -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach
+        -Wl,--wrap=rename -Wl,--wrap=abort)
+else()
+    find_package(Threads REQUIRED)
+endif()
 target_link_libraries(nds_runner PRIVATE Threads::Threads)
 if(NDS_MPH_MATH_IMPLEMENTATION STREQUAL "HLE")
     target_sources(nds_runner PRIVATE src/hle_mph_math.cpp)
@@ -1534,7 +1552,7 @@ endif()
 if(NDS_ENABLE_COMPUTE_RENDERER AND NDS_SDL_BACKEND STREQUAL "NONE")
     message(FATAL_ERROR "NDS_ENABLE_COMPUTE_RENDERER requires NDS_SDL_BACKEND=SDL3 or SDL2")
 endif()
-if(CMAKE_DL_LIBS)
+if(CMAKE_DL_LIBS AND NOT NDS_SWITCH)
     target_link_libraries(nds_runner PRIVATE ${CMAKE_DL_LIBS})
 endif()
 if(WIN32)
@@ -1622,10 +1640,24 @@ endif()
 
 target_sources(nds_runner PRIVATE
     src/title_update.cpp
-    src/update/self_update.cpp
-    src/update/archive.cpp
     vendor/miniz/miniz.c)
-if(WIN32)
+if(NDS_SWITCH)
+    # Always off: a running .nro cannot replace itself.
+    target_sources(nds_runner PRIVATE src/switch/update_stub.cpp)
+else()
+    target_sources(nds_runner PRIVATE
+        src/update/self_update.cpp
+        src/update/archive.cpp)
+endif()
+if(NDS_SWITCH)
+    if(NDS_ACCELERATED_RENDERER STREQUAL "PLUME" AND NDS_ENABLE_COMPUTE_RENDERER)
+        # Mesa's NVK, a static library with no loader. After SDL, which asks
+        # it for vkGetInstanceProcAddr.
+        find_package(Vulkan CONFIG REQUIRED)
+        target_link_libraries(nds_runner PRIVATE Vulkan::Vulkan)
+    endif()
+    target_link_libraries(nds_runner PRIVATE nx)
+elseif(WIN32)
     # A GUI program, so that no console window opens with the game; main()
     # stays the entry point (log_file.cpp reattaches a launching terminal).
     set_target_properties(nds_runner PROPERTIES WIN32_EXECUTABLE ON)

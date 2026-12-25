@@ -40,6 +40,9 @@
 #define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#if defined(__SWITCH__)
+#include <SDL3/SDL_vulkan.h>
+#endif
 #if defined(__APPLE__)
 #include <SDL3/SDL_metal.h>
 #include <dlfcn.h>
@@ -63,7 +66,7 @@
 
 namespace plume {
 extern std::unique_ptr<RenderInterface> CreateVulkanInterface();
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__SWITCH__)
 void SetVulkanGetInstanceProcAddr(void* getInstanceProcAddr);
 #endif
 #if defined(_WIN32)
@@ -577,6 +580,11 @@ bool create_interface() {
     }
     return g_backend.render_interface != nullptr;
 #elif defined(__ANDROID__) || defined(PLUME_SDL3_VULKAN_ENABLED)
+#if defined(__SWITCH__)
+    // The driver is linked in: there is no library for volk to open.
+    SetVulkanGetInstanceProcAddr(
+        reinterpret_cast<void*>(SDL_Vulkan_GetVkGetInstanceProcAddr()));
+#endif
     g_backend.render_interface = CreateVulkanInterface();
     g_backend.api = "Vulkan";
     return g_backend.render_interface != nullptr;

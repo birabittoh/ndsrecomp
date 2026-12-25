@@ -411,6 +411,12 @@ void forward_stdio_to_logcat() {
 }  // namespace
 #endif
 
+#if defined(__SWITCH__)
+// The platform layer (src/switch/platform.cpp) owns the real main().
+#include "switch/platform.h"
+#define main nds_switch_runner_main
+#endif
+
 int main(int argc, char** argv) {
 #if defined(__ANDROID__)
     forward_stdio_to_logcat();
@@ -422,7 +428,9 @@ int main(int argc, char** argv) {
     // savestate load as never-happened during the 2026-08-31 Kanden A/B and
     // cost the session an hour of phantom debugging. Unbuffered is what the C
     // standard promises for stderr anyway; pay the syscall per line.
+#if !defined(__SWITCH__)  // src/switch/platform.cpp flushes it
     setvbuf(stderr, nullptr, _IONBF, 0);
+#endif
     // Developer entry: rebuild a release's code with a recipe file
     // (release_recipe.h) and exit. The player flow does the same with the
     // recipes built in.
@@ -2052,7 +2060,16 @@ int main(int argc, char** argv) {
         NdsRomFolderInfo folder_info;
         if (nds_rom_folder_info(rom_path, &folder_info, &folder_error))
             rom_identity = folder_info.identity;
-        if (!nds_rom_folder_pack(rom_path, &rom, &folder_error)) {
+#if defined(__SWITCH__)
+        // Thousands of files off the SD card: say so instead of a black
+        // screen.
+        const bool packed = nds_switch_run_with_progress("Loading", "", [&] {
+            return nds_rom_folder_pack(rom_path, &rom, &folder_error);
+        });
+#else
+        const bool packed = nds_rom_folder_pack(rom_path, &rom, &folder_error);
+#endif
+        if (!packed) {
             std::fprintf(stderr, "refusing to start: %s\n",
                          folder_error.c_str());
             startup_failure("The game files in " + rom_path +
