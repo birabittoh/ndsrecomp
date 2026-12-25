@@ -403,6 +403,7 @@ bool nds_rom_folder_pack(const fs::path& dir, std::vector<uint8_t>* rom,
         Placed file{*name, static_cast<uint32_t>(*offset), {}};
         if (!read_file(dir / file.name, &file.data))
             return fail(error, "cannot read " + (dir / file.name).string());
+        nds_progress_step(files.size() + 1, fat->size());
         end = std::max<uint64_t>(end, uint64_t{file.offset} + *slot);
         slots.push_back(static_cast<uint32_t>(*slot));
         files.push_back(std::move(file));

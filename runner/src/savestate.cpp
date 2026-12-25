@@ -1048,7 +1048,11 @@ bool atomic_write_file(const std::string& path,
         }
         return true;
 #else
+#if defined(__SWITCH__)
+        const int fd = open(file.c_str(), O_RDWR);  // to flush, it must write
+#else
         const int fd = open(file.c_str(), O_RDONLY);
+#endif
         if (fd < 0) {
             set_error(error, "failed to reopen temporary savestate file");
             return false;
@@ -1083,6 +1087,7 @@ bool atomic_write_file(const std::string& path,
         std::filesystem::remove(tmp, ec);
         return false;
     }
+#if !defined(__SWITCH__)  // where a directory cannot be opened as a file
     const std::filesystem::path parent =
         dst.parent_path().empty() ? std::filesystem::path(".")
                                   : dst.parent_path();
@@ -1097,6 +1102,7 @@ bool atomic_write_file(const std::string& path,
         set_error(error, "failed to flush savestate directory");
         return false;
     }
+#endif
 #endif
     return true;
 }

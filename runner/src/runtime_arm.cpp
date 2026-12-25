@@ -156,6 +156,12 @@ extern "C" unsigned long long g_nds_fast_limit = 0;
 // data so runtime_unwinding() is a load in the caller instead of a call.
 extern "C" unsigned char g_nds_unwinding = 0;
 
+// Code-store diagnostics state, defined in bus.cpp. Declared at global scope:
+// an extern "C" declaration inside the anonymous namespace below would get
+// internal linkage and be emitted as (anonymous namespace)::g_code_diag_watch_*.
+extern "C" uint32_t g_code_diag_watch_pc, g_code_diag_watch_addr,
+    g_code_diag_watch_size;
+
 // ── Per-CPU dispatch registration ───────────────────────────────────────
 // DispatchEntry is declared in state.h (layout-matches the generated table).
 
@@ -556,9 +562,6 @@ bool cache_page_generation(CachedStaticLookup& slot, uint32_t page,
     }
     return true;
 }
-
-extern "C" uint32_t g_code_diag_watch_pc, g_code_diag_watch_addr,
-    g_code_diag_watch_size;
 
 bool cache_validation_pages(CachedStaticLookup& slot,
                             const NdsStaticValidation* validation) {
