@@ -29,3 +29,9 @@ bool nds_switch_run_with_progress(const std::string& title,
 
 // The screen in pixels: 1280x720 in the hands, 1920x1080 docked.
 void nds_switch_screen_size(int* width, int* height);
+
+// profiler.cpp: NDS_SWITCH_PROFILE and NDS_EMU_THREAD. The placement is for the
+// emulation thread to call on itself.
+void nds_switch_start_profiler();
+void nds_switch_stop_profiler();
+void nds_switch_place_emulation_thread();

@@ -344,6 +344,7 @@ int main(int argc, char** argv) {
     // The game must not be suspended or dimmed mid-write, and HOME has to
     // give the runner a chance to flush the save.
     appletLockExit();
+    nds_switch_start_profiler();
     Run run{static_cast<int>(words.size()), args.data(), 1};
     Thread thread;
     Result rc = threadCreate(&thread, run_runner, &run, nullptr, kRunnerStack,
@@ -356,6 +357,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[switch] cannot start the runner: 0x%x\n", rc);
     }
     std::fprintf(stderr, "[switch] runner returned %d\n", run.result);
+    nds_switch_stop_profiler();
     flushing.store(false);
     flusher.join();
     std::fflush(nullptr);

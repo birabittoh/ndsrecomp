@@ -890,13 +890,23 @@ if(NDS_SWITCH)
     # newlib has pthreads in libc: no library to find.
     add_library(Threads::Threads INTERFACE IMPORTED)
     target_sources(nds_runner PRIVATE
-        src/switch/platform.cpp src/switch/runtime_stubs.c)
+        src/switch/platform.cpp src/switch/profiler.cpp
+        src/switch/runtime_stubs.c)
     target_include_directories(nds_runner PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/switch/include")
     # src/switch/platform.cpp says why.
     target_link_options(nds_runner PRIVATE
         -Wl,--wrap=pthread_create -Wl,--wrap=pthread_detach
-        -Wl,--wrap=rename -Wl,--wrap=abort)
+        -Wl,--wrap=rename -Wl,--wrap=abort
+        -Wl,--wrap=threadCreate -Wl,--wrap=threadClose)
+    set(NDS_SWITCH_HOT_ORDER "" CACHE FILEPATH
+        "Section order from tools/switch_hot_order.py, or empty")
+    if(NDS_SWITCH_HOT_ORDER)
+        target_link_options(nds_runner PRIVATE
+            "-Wl,--section-ordering-file=${NDS_SWITCH_HOT_ORDER}")
+        set_property(TARGET nds_runner APPEND PROPERTY
+            LINK_DEPENDS "${NDS_SWITCH_HOT_ORDER}")
+    endif()
 else()
     find_package(Threads REQUIRED)
 endif()

@@ -8,6 +8,9 @@
 #endif
 #include <windows.h>
 #endif
+#if defined(__SWITCH__)
+#include "switch/platform.h"
+#endif
 
 namespace {
 thread_local NdsCpuRenderHandoff* owner = nullptr;
@@ -116,6 +119,9 @@ void NdsCpuRenderHandoff::Main(std::function<void()> action) {
 }
 void NdsCpuRenderHandoff::Produce() {
     NdsHostProfThreadScope profile(NDS_HOSTPROF_ROLE_EMU);
+#if defined(__SWITCH__)
+    nds_switch_place_emulation_thread();
+#endif
     owner = this;
     std::unique_lock lock(mutex);
     for (;;) {
