@@ -857,6 +857,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/relative_mouse_touch.cpp
     src/frontend.cpp
     src/chat_overlay.cpp
+    src/status_icon.cpp
     src/touch_buttons.cpp
     src/rom_icon.cpp
     src/rom_title.cpp

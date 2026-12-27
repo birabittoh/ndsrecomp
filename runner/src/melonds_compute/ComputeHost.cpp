@@ -54,6 +54,7 @@ const uint32_t* g_overlay_pixels = nullptr;
 unsigned g_overlay_width = 0;
 unsigned g_overlay_margin_up = 0;
 unsigned g_overlay_margin_down = 0;
+unsigned g_overlay_margin_left = 0;
 GLuint g_inset_texture = 0;
 int g_inset_texture_width = 0;
 const uint32_t* g_inset_pixels = nullptr;
@@ -490,15 +491,18 @@ bool nds_compute_host_read_presented(std::vector<uint32_t>& pixels,
 
 void nds_compute_host_set_overlay(const uint32_t* argb, unsigned width,
                                   unsigned height, unsigned margin_up,
-                                  unsigned margin_down)
+                                  unsigned margin_down,
+                                  unsigned margin_left)
 {
     g_overlay_pixels =
         width > 0 && width <= 448 && margin_up <= 2048 &&
-        margin_down <= 2048 && height == 192 + margin_up + margin_down
+        margin_down <= 2048 && margin_left < width &&
+        height == 192 + margin_up + margin_down
             ? argb : nullptr;
     g_overlay_width = g_overlay_pixels ? width : 0;
     g_overlay_margin_up = g_overlay_pixels ? margin_up : 0;
     g_overlay_margin_down = g_overlay_pixels ? margin_down : 0;
+    g_overlay_margin_left = g_overlay_pixels ? margin_left : 0;
 }
 
 unsigned nds_compute_host_overlay_max_scale()
@@ -797,12 +801,17 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     }
     if (g_overlay_pixels) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        // Grown by its margin rows, out into the window's bars.
+        // Grown by its margin rows and columns, out into the window's bars.
         const int up = static_cast<int>(g_overlay_margin_up);
         const int down = static_cast<int>(g_overlay_margin_down);
         const int up_px = (up * rect.h + 96) / 192;
         const int down_px = (down * rect.h + 96) / 192;
-        glViewport(rect.x, viewport_y - down_px, rect.w,
+        const int columns =
+            static_cast<int>(g_overlay_width - g_overlay_margin_left);
+        const int left_px =
+            (static_cast<int>(g_overlay_margin_left) * rect.w + columns / 2) /
+            columns;
+        glViewport(rect.x - left_px, viewport_y - down_px, rect.w + left_px,
                    rect.h + up_px + down_px);
         glActiveTexture(GL_TEXTURE7);
         glBindTexture(GL_TEXTURE_2D, g_overlay_texture);

@@ -109,8 +109,11 @@ struct NdsTouchButtonRect {
 // below it (a portrait phone), so the top-center buttons sit at the top of the
 // window and the bottom-right ones at its bottom; and the rect the title's
 // inset (the map, the other screen) covers, which a bottom button moves up
-// above rather than hide behind (inset_w 0: none).
+// above rather than hide behind (inset_w 0: none). `left` is the window's left
+// edge (0 or less), for the status icon (status_icon.h); the buttons stay on
+// the screen.
 struct NdsTouchButtonFrame {
+    int left = 0;
     int top = 0;
     int bottom = 192;
     int inset_x = 0, inset_y = 0, inset_w = 0, inset_h = 0;
