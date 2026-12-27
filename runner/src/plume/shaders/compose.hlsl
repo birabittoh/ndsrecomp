@@ -168,6 +168,18 @@ float4 PSMain(VSOutput input) : SV_TARGET {
     const uint2 topTexel = layers.xy;
     Layer top = UnpackLayer(topTexel);
     Layer below = UnpackLayer(layers.zw);
+    const bool effects = top.effects;
+    // The 3D layer's place in the stack: a 2D layer ahead of it is UI.
+    Layer place = (Layer)0;
+    place.priority = constants.priority3d;
+    place.order = constants.order3d;
+    if (constants.capture == 1u) {
+        // The UI goes before the 3D comes in: with two UI layers here (text
+        // over its box) the 3D would be third, and dropped.
+        const Layer back = UnpackLayer(uint2(constants.backdrop, constants.backdropMeta));
+        if (Ahead(below, place)) below = back;
+        if (Ahead(top, place)) { top = below; below = back; }
+    }
     // Capture 2: whether the 3D here is the UI's (tex3d) or the world's.
     bool ui3d = false;
     if (!off && (topTexel.y & 64u) == 0u) {
@@ -184,7 +196,7 @@ float4 PSMain(VSOutput input) : SV_TARGET {
             Layer l3;
             l3.color = uint3(round(hi.rgb * 63.0));
             l3.target = 1u;          // BG0 / 3D is BLDCNT first target 0
-            l3.effects = top.effects;
+            l3.effects = effects;
             l3.alpha = 0u;
             l3.alpha5 = a5;
             l3.priority = constants.priority3d;
@@ -198,22 +210,13 @@ float4 PSMain(VSOutput input) : SV_TARGET {
     float alpha = 1.0;
     float scale = 1.0;   // the colour's weight against its coverage
     uint3 c;
-    if (constants.capture == 0u) {
+    if (constants.capture != 2u) {
         c = ComposeLayers(top, below);
     } else {
         // A 2D layer (not the 3D, alpha5 0) ahead of the 3D layer's place.
-        Layer place = (Layer)0;
-        place.priority = constants.priority3d;
-        place.order = constants.order3d;
         const bool topUi = top.alpha5 == 0u ? Ahead(top, place) : ui3d;
         const bool belowUi = below.alpha5 == 0u ? Ahead(below, place) : ui3d;
-        if (constants.capture == 1u) {
-            Layer back = UnpackLayer(uint2(constants.backdrop, constants.backdropMeta));
-            if (topUi && belowUi) { top = back; below = back; }
-            else if (topUi) { top = below; below = back; }
-            else if (belowUi) { below = back; }
-            c = ComposeLayers(top, below);
-        } else if (!topUi) {
+        if (!topUi) {
             return float4(0.0, 0.0, 0.0, 0.0);
         } else if (belowUi) {
             c = ComposeLayers(top, below);
