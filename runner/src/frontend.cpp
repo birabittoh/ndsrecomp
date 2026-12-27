@@ -3469,8 +3469,11 @@ void draw_touch_buttons(const DsTarget& target,
     if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_NONE);
 }
 
+// The FPS counter's place from the window's top-left corner, in DS pixels.
+constexpr int kFpsMargin = 2, kFpsHeight = 11;
+
 // The title's status icon (status_icon.h), in the window's top-left corner,
-// below the FPS counter where that is in the way.
+// below the FPS counter when that shows.
 void draw_status_icon(const DsTarget& target, const NdsTouchButtonFrame& frame,
                       const char* fps_counter) {
     if (!target.renderer && !target.pixels) return;
@@ -3478,12 +3481,9 @@ void draw_status_icon(const DsTarget& target, const NdsTouchButtonFrame& frame,
     if (!nds_status_icon_pixels(pixels)) return;
     constexpr int kSize = kNdsStatusIconSize;
     constexpr int kMargin = 6;  // clear of a phone's rounded corners
-    constexpr int kFpsLeft = 2, kFpsTop = 2, kFpsBottom = 13;
     const int x = frame.left + kMargin;
-    int y = frame.top + kMargin;
-    if (fps_counter && *fps_counter && x + kSize > kFpsLeft &&
-        y + kSize > kFpsTop && y < kFpsBottom)
-        y = kFpsBottom + 2;
+    const int y = frame.top + (fps_counter && *fps_counter
+                                   ? kFpsMargin + kFpsHeight + 2 : kMargin);
     DsTarget t = target;
     for (int row = 0; row < kSize; ++row) {
         for (int column = 0; column < kSize;) {
@@ -3578,20 +3578,23 @@ void draw_companion_qr(const DsTarget& target) {
 // buffer by rows above and below the screen's, to what fits, and come back as
 // what they got; those rows show only while a button or the close prompt does,
 // and keep the chat at the screen's own pixels. The screenshot's flash has them too, but not
-// while the chat shows, whose text would change for its moment. Its left
-// grows the buffer by columns the same way, for the status icon only.
+// while the chat shows, whose text would change for its moment. The FPS
+// counter (`fps`: it shows) alone has the rows above only, and leaves the chat
+// its finer pixels. Its left grows the buffer by columns the same way, for the
+// status icon and the counter only.
 constexpr int kOverlayMaxColumns = 448;  // at one overlay pixel per DS pixel
 DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
                         bool* want_chat, std::vector<uint32_t>* buffer,
-                        NdsTouchButtonFrame* frame) {
+                        NdsTouchButtonFrame* frame, bool fps = false) {
     const bool rows = frame->top < 0 || frame->bottom > kScreenHeight;
     const bool grown =
         rows && (nds_touch_buttons_any() || nds_status_icon_shown() ||
                  nds_close_prompt_active() ||
                  (nds_screenshot_flash() &&
                   !chat_overlay_rects(ds_width, true, chat)));
+    const bool fps_rows = !grown && fps && frame->top < 0;
     if (!grown) {
-        frame->top = 0;
+        if (!fps_rows) frame->top = 0;
         frame->bottom = kScreenHeight;
     }
     *want_chat = chat_overlay_rects(
@@ -3604,7 +3607,7 @@ DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
     int down = ((frame->bottom - kScreenHeight) * h + kScreenHeight - 1) /
                kScreenHeight;
     // A spare line at each end, over the part of one the frame rounds off.
-    const int spare = grown ? 1 : 0;
+    const int spare = grown || fps_rows ? 1 : 0;
     up += spare;
     down += spare;
     const int room = std::max(
@@ -3618,7 +3621,7 @@ DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
     frame->bottom =
         kScreenHeight + std::max(down * kScreenHeight / h - spare, 0);
     int left = 0;
-    if (frame->left < 0 && nds_status_icon_shown()) {
+    if (frame->left < 0 && (nds_status_icon_shown() || fps)) {
         const int most =
             int(nds_compute_host_overlay_max_scale()) * kOverlayMaxColumns;
         left = std::clamp((-frame->left * w + ds_width - 1) / ds_width, 0,
@@ -3695,14 +3698,19 @@ void draw_savestate_notice(DsTarget target, const char* text) {
     }
 }
 
-void draw_fps_counter(DsTarget target, const char* text) {
+// In the window's top-left corner with the buttons' frame, in the screen's
+// without one.
+void draw_fps_counter(DsTarget target, const char* text,
+                      const NdsTouchButtonFrame& frame = {}) {
     if ((!target.renderer && !target.pixels) || !text || !*text) return;
     constexpr int kGlyphWidth = 6;
     const int columns = static_cast<int>(std::strlen(text));
-    draw_text_back(target, 2, 2, columns * kGlyphWidth + 3, 11);
+    const int x = frame.left + kFpsMargin, y = frame.top + kFpsMargin;
+    draw_text_back(target, x, y, columns * kGlyphWidth + 3, kFpsHeight);
     target.set_color(255, 255, 255);
     for (int column = 0; column < columns; ++column)
-        draw_notice_glyph(target, 4 + column * kGlyphWidth, 4, text[column]);
+        draw_notice_glyph(target, x + 2 + column * kGlyphWidth, y + 2,
+                          text[column]);
 }
 
 // The stylus lives in the 256x192 touch space spread over the screen's rect.
@@ -4256,7 +4264,8 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
                 nds_status_icon_shown() ||
                 nds_close_prompt_drawing() || companion_qr_drawing() ||
                 nds_screenshot_flash(),
-            &chat, &want_chat, &overlay, &buttons);
+            &chat, &want_chat, &overlay, &buttons,
+            fps_counter && *fps_counter);
         const bool want_overlay = target.pixels != nullptr;
         if (want_overlay) {
             if (stylus)
@@ -4268,7 +4277,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
             draw_close_prompt(target, buttons);
             draw_companion_qr(target);
             draw_savestate_notice(target, savestate_notice);
-            draw_fps_counter(target, fps_counter);
+            draw_fps_counter(target, fps_counter, buttons);
             draw_screenshot_flash(target, buttons);
         }
         nds_compute_host_set_overlay(
@@ -4391,7 +4400,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
     draw_close_prompt(target, buttons);
     draw_companion_qr(target);
     draw_savestate_notice(target, savestate_notice);
-    draw_fps_counter(target, fps_counter);
+    draw_fps_counter(target, fps_counter, buttons);
     draw_screenshot_flash(target, buttons);
     ticks.draw += SDL_GetPerformanceCounter() - start;
     start = SDL_GetPerformanceCounter();
