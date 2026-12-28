@@ -351,6 +351,16 @@ bool nds_title_zoom_add(int delta);
 // mode (then nds_title_zoom_add changes nothing).
 int nds_title_zoom_value();
 
+// Gives a title the mouse wheel before the zoom binding: `handler` gets each
+// wheel event in notches (up positive, fractions from a hi-res wheel) and
+// answers true to keep it, so it does not zoom. It runs on the frontend
+// thread and may only touch host state. Call from a static initializer, like
+// a setting. None by default.
+typedef bool (*NdsTitleWheelHandler)(float up);
+void nds_title_set_wheel_handler(NdsTitleWheelHandler handler);
+// For the frontend: the handler's answer, false with none.
+bool nds_title_wheel(float up);
+
 // Binds the gamepad's right stick to keys a title turns its camera with:
 // while `query` answers true, stick X past a dead zone holds `left_keys` or
 // `right_keys`, on top of whatever else presses them (the pad's own buttons

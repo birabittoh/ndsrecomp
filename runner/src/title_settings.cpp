@@ -117,6 +117,20 @@ int nds_title_zoom_value() {
 }
 
 namespace {
+std::atomic<NdsTitleWheelHandler> g_wheel_handler{nullptr};
+}  // namespace
+
+void nds_title_set_wheel_handler(NdsTitleWheelHandler handler) {
+    g_wheel_handler.store(handler, std::memory_order_relaxed);
+}
+
+bool nds_title_wheel(float up) {
+    const NdsTitleWheelHandler handler =
+        g_wheel_handler.load(std::memory_order_relaxed);
+    return handler && handler(up);
+}
+
+namespace {
 std::atomic<NdsTitleStackedLayoutQuery> g_stacked_layout_query{nullptr};
 std::atomic<int> g_title_language{-1};
 }  // namespace

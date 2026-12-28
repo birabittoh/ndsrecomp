@@ -7265,7 +7265,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     publish_keys();
                 }
             }
-            // Wheel up/down raises/lowers a title's zoom value (title_settings.h).
+            // Wheel up/down is the title's if it takes it, else it raises/lowers
+            // its zoom value (title_settings.h).
             if (event.type == SDL_MOUSEWHEEL) {
                 // Scroll up lowers the value (zooms in), down raises it.
                 const float wheel = static_cast<float>(event.wheel.y) *
@@ -7273,7 +7274,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 // 50 units (5%) per notch, smaller for a hi-res wheel's fractions.
                 int delta = static_cast<int>(std::lround(-wheel * 50.0f));
                 if (delta == 0 && wheel != 0.0f) delta = wheel > 0.0f ? -1 : 1;
-                if (nds_title_zoom_add(delta))
+                if (!nds_title_wheel(wheel) && nds_title_zoom_add(delta))
                     runtime_menu_save(&runtime_menu_state);
             }
             if ((event.type == SDL_MOUSEBUTTONDOWN ||
