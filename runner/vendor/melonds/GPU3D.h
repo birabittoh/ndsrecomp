@@ -52,6 +52,16 @@ constexpr u32 kTexPageBytes = kTexPageTexBytes + kTexPagePalBytes;
 constexpr u32 TexPageOfAttr(u32 attr) { return ((attr >> 21) & 7) | ((attr >> 27) & 0x18); }
 constexpr u32 TexPageAttrBits(u32 page) { return ((page & 7) << 21) | ((page & 0x18) << 27); }
 constexpr u32 kTexPageAttrMask = TexPageAttrBits(kTexPages - 1);
+
+// A title's mark in POLYGON_ATTR (a bit the DS ignores): while translucent,
+// only the nearest of the marked polygons is drawn at each pixel, as if they
+// were solid, and not the first of each polygon ID.
+constexpr u32 kNearestAttrBit = 1u << 8;
+constexpr bool NearestOfAttr(u32 attr)
+{
+    const u32 alpha = (attr >> 16) & 0x1F;
+    return (attr & kNearestAttrBit) && alpha > 0 && alpha < 31 && (attr & 0x30) != 0x30;
+}
 class GPU;
 
 struct Vertex

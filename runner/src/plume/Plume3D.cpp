@@ -580,6 +580,7 @@ void setup_polygon(RendererPolygon* rp, const Polygon* polygon) {
             rp->render_key |= (polygon->Attr >> 13) & 0x4;
             rp->render_key |= (polygon->Attr & 0x3F000000) >> 16;
             if ((polygon->Attr & 0x001F0000) == 0x001F0000) rp->render_key |= 0x4000;
+            if (melonDS::NearestOfAttr(polygon->Attr)) rp->render_key |= 0x40000;
         } else {
             if ((polygon->Attr & 0x001F0000) == 0) rp->render_key |= 0x2;
             rp->render_key |= (polygon->Attr & 0x3F000000) >> 16;
@@ -867,8 +868,26 @@ private:
 using Cmp = RenderComparisonFunction;
 using Op = RenderStencilOp;
 
+// The depth of the translucent polygons marked with melonDS::kNearestAttrBit,
+// from the first one on: drawn after it with LESS_EQUAL, by the same program,
+// only the nearest passes. Leaves blending off.
+void nearest_depth(Renderer& r, Scene& gl, int first) {
+    gl.program(kTrans);
+    gl.blend(false);
+    gl.color_mask(false);
+    gl.attr_mask(false, false, false, false);
+    gl.depth_mask(true);
+    gl.depth_func(false);
+    gl.stencil_func(Cmp::ALWAYS, 0, 0xFF);
+    gl.stencil_op(Op::KEEP, Op::KEEP, Op::KEEP);
+    gl.stencil_mask(0xFF);
+    for (int i = first; i < r.num_polys;)
+        i += (r.polygons[i].render_key & 0x40000) ? gl.batch(i) : 1;
+}
+
 void render_scene(Renderer& r, Scene& gl, uint32_t disp_cnt, uint32_t clear_attr1) {
     const bool fog = (disp_cnt & (1 << 7)) != 0;
+    bool nearest_done = false;
 
     // Pass 1: opaque pixels.
     gl.program(kOpaque);
@@ -910,7 +929,12 @@ void render_scene(Renderer& r, Scene& gl, uint32_t disp_cnt, uint32_t clear_attr
                 } else if (rp.poly->Translucent) {
                     const bool need_opaque = (attr & 0x001F0000) == 0x001F0000;
                     const uint32_t polyid = (attr >> 24) & 0x3F;
-                    gl.depth_func((attr & (1 << 14)) != 0);
+                    const bool nearest = melonDS::NearestOfAttr(attr);
+                    if (nearest && !nearest_done) {
+                        nearest_depth(r, gl, i);
+                        nearest_done = true;
+                    }
+                    gl.depth_func(nearest || (attr & (1 << 14)) != 0);
                     if (need_opaque) {
                         gl.program(kOpaque);
                         gl.blend(false);
@@ -981,7 +1005,12 @@ void render_scene(Renderer& r, Scene& gl, uint32_t disp_cnt, uint32_t clear_attr
             } else if (rp.poly->Translucent) {
                 const bool need_opaque = (attr & 0x001F0000) == 0x001F0000;
                 const uint32_t polyid = (attr >> 24) & 0x3F;
-                gl.depth_func((attr & (1 << 14)) != 0);
+                const bool nearest = melonDS::NearestOfAttr(attr);
+                if (nearest && !nearest_done) {
+                    nearest_depth(r, gl, i);
+                    nearest_done = true;
+                }
+                gl.depth_func(nearest || (attr & (1 << 14)) != 0);
                 if (need_opaque) {
                     gl.program(kOpaque);
                     gl.blend(false);
@@ -1082,6 +1111,10 @@ std::vector<DrawState> warm_states(Renderer& r) {
                     for (uint32_t depth = 0; depth < 2; ++depth)
                         add((alpha << 16) | (equal << 14) | (fog << 15) | (depth << 11),
                             true, false, shadow != 0);
+    for (uint32_t fog = 0; fog < 2; ++fog)
+        for (uint32_t depth = 0; depth < 2; ++depth)
+            add((15u << 16) | (fog << 15) | (depth << 11) | melonDS::kNearestAttrBit, true, false,
+                false);
 
     std::vector<DrawState> states;
     for (uint32_t clear_id : {0u, 63u}) {

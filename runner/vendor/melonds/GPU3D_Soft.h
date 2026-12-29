@@ -467,7 +467,10 @@ private:
     void SetupPolygonRightEdge(RendererPolygon* rp, s32 y) const;
     void SetupPolygon(RendererPolygon* rp, Polygon* polygon) const;
     void RenderShadowMaskScanline(const GPU3D& gpu3d, RendererPolygon* rp, s32 y);
-    void RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s32 y);
+    // Polygons marked with kNearestAttrBit are gone over twice: for their depth
+    // alone, then drawn where they are what was nearest.
+    enum class Nearest { None, Depth, Draw };
+    void RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s32 y, Nearest nearest = Nearest::None);
     void RenderScanline(const GPU& gpu, s32 y, int npolys);
     u32 CalculateFogDensity(const GPU3D& gpu3d, u32 pixeladdr) const;
     void ScanlineFinalPass(const GPU3D& gpu3d, s32 y);

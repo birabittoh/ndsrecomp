@@ -449,6 +449,11 @@ bool DepthTest_Equal_W(s32 dstz, s32 z, u32 dstattr)
     return false;
 }
 
+bool DepthTest_LessOrSame(s32 dstz, s32 z, u32 dstattr)
+{
+    return z <= dstz;
+}
+
 bool DepthTest_LessThan(s32 dstz, s32 z, u32 dstattr)
 {
     if (z < dstz)
@@ -989,7 +994,7 @@ void SoftRenderer::RenderShadowMaskScanline(const GPU3D& gpu3d, RendererPolygon*
     rp->XR = rp->SlopeR.Step();
 }
 
-void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s32 y)
+void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s32 y, Nearest nearest)
 {
     Polygon* polygon = rp->PolyData;
 
@@ -1006,6 +1011,7 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
         fnDepthTest = DepthTest_LessThan_FrontFacing;
     else
         fnDepthTest = DepthTest_LessThan;
+    if (nearest == Nearest::Draw) fnDepthTest = DepthTest_LessOrSame;
 
     PrevIsShadowMask = false;
 
@@ -1246,6 +1252,12 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
         }
         else
         {
+            if (nearest == Nearest::Depth)
+            {
+                DepthBuffer[pixeladdr] = z;
+                continue;
+            }
+
             if (!(polygon->Attr & (1<<11))) z = -1;
             PlotTranslucentPixel(gpu.GPU3D, pixeladdr, color, z, polyattr, polygon->IsShadow);
 
@@ -1335,6 +1347,12 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
         }
         else
         {
+            if (nearest == Nearest::Depth)
+            {
+                DepthBuffer[pixeladdr] = z;
+                continue;
+            }
+
             if (!(polygon->Attr & (1<<11))) z = -1;
             PlotTranslucentPixel(gpu.GPU3D, pixeladdr, color, z, polyattr, polygon->IsShadow);
 
@@ -1434,6 +1452,12 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
         }
         else
         {
+            if (nearest == Nearest::Depth)
+            {
+                DepthBuffer[pixeladdr] = z;
+                continue;
+            }
+
             if (!(polygon->Attr & (1<<11))) z = -1;
             PlotTranslucentPixel(gpu.GPU3D, pixeladdr, color, z, polyattr, polygon->IsShadow);
 
@@ -1449,15 +1473,34 @@ void SoftRenderer::RenderPolygonScanline(const GPU& gpu, RendererPolygon* rp, s3
 
 void SoftRenderer::RenderScanline(const GPU& gpu, s32 y, int npolys)
 {
+    const auto onLine = [y](const Polygon* polygon)
+    {
+        return y >= polygon->YTop && (y < polygon->YBottom || (y == polygon->YTop && polygon->YBottom == polygon->YTop));
+    };
+
+    bool nearestDone = false;
     for (int i = 0; i < npolys; i++)
     {
         RendererPolygon* rp = &PolygonList[i];
         Polygon* polygon = rp->PolyData;
 
-        if (y >= polygon->YTop && (y < polygon->YBottom || (y == polygon->YTop && polygon->YBottom == polygon->YTop)))
+        if (onLine(polygon))
         {
             if (polygon->IsShadowMask)
                 RenderShadowMaskScanline(gpu.GPU3D, rp, y);
+            else if (NearestOfAttr(polygon->Attr))
+            {
+                // Before the first of them, the depth of all. On copies: a
+                // polygon steps down its edges as it is drawn.
+                for (int j = i; !nearestDone && j < npolys; j++)
+                {
+                    if (!onLine(PolygonList[j].PolyData) || !NearestOfAttr(PolygonList[j].PolyData->Attr)) continue;
+                    RendererPolygon copy = PolygonList[j];
+                    RenderPolygonScanline(gpu, &copy, y, Nearest::Depth);
+                }
+                nearestDone = true;
+                RenderPolygonScanline(gpu, rp, y, Nearest::Draw);
+            }
             else
                 RenderPolygonScanline(gpu, rp, y);
         }
