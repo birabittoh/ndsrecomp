@@ -16,15 +16,16 @@
 //   1 attributes, RGBA8_UNORM: r opaque polygon ID / 63, g opaque edge flag,
 //     b fog flag, a 1
 //   2 depth copy, R32_FLOAT, written wherever depth is, read by the final
-//     pass (the depth/stencil target itself is never sampled)
+//     pass (left out where that pass samples the depth target: Plume3D.cpp
+//     kReadDepthTarget)
 
 struct GxConfig {
     float2 screenSize;   // raster size in pixels
     uint dispCnt;        // DISP3DCNT as latched for this frame
     uint alphaRef;       // RenderAlphaRef, 0..31
-    uint4 toon[8];       // 32 BGR555 toon/highlight colours
+    uint4 toon[4];       // 32 BGR555 toon/highlight colours, two to a word
     uint4 edge[2];       // 8 BGR555 edge colours
-    uint4 fogDensity[9]; // the 34 entry density table, 0..127
+    uint4 fogDensity[3]; // the 34 entry density table, 0..127, four to a word
     uint fogColor;       // RenderFogColor (BGR555 | alpha << 16)
     uint fogOffset;      // RenderFogOffset, already * 0x200
     uint fogShift;
@@ -39,8 +40,22 @@ struct GxConfig {
 
 [[vk::binding(2, 0)]] ConstantBuffer<GxConfig> config : register(b2);
 
+// Word `i` (0..15) of four constants, by selecting: indexing a constant buffer
+// with an index that differs between neighbouring pixels makes some GPUs
+// (NVIDIA's Maxwell, the Switch) take the pixels one after another.
+uint PickTable(uint4 a, uint4 b, uint4 c, uint4 d, uint i) {
+    const uint4 low = (i & 4u) != 0u ? b : a;
+    const uint4 high = (i & 4u) != 0u ? d : c;
+    const uint4 row = (i & 8u) != 0u ? high : low;
+    const uint2 pair = (i & 2u) != 0u ? row.zw : row.xy;
+    return (i & 1u) != 0u ? pair.y : pair.x;
+}
+
 uint FogDensity(uint index) {
-    return config.fogDensity[index >> 2][index & 3];
+    const uint4 last = uint4(config.fogDensity[2].x, 0u, 0u, 0u);
+    const uint word = PickTable(config.fogDensity[0], config.fogDensity[1], last, last,
+                                index >> 2);
+    return (word >> ((index & 3u) * 8u)) & 255u;
 }
 
 uint EdgeColor(uint index) {
@@ -53,7 +68,9 @@ float3 Bgr555(uint c) {
 
 float3 ToonColor(int index) {
     const uint i = uint(clamp(index, 0, 31));
-    return Bgr555(config.toon[i >> 2][i & 3]);
+    const uint word = PickTable(config.toon[0], config.toon[1],
+                                config.toon[2], config.toon[3], i >> 1);
+    return Bgr555((i & 1u) != 0u ? word >> 16 : word);
 }
 
 // ── Polygon passes ──────────────────────────────────────────────────────
@@ -106,6 +123,16 @@ VSOutput VSMainW(VSInput input) { return RenderVertex(input, true); }
 // ranges come from its rows below the texture / palette memory.
 static uint gTexPage = 0;
 
+// Integer multiplication is avoided in all of these shaders: Mesa's compiler
+// for Maxwell (the Switch) uses an instruction for it that takes many times
+// what a shift or a float takes.
+static uint gWidthShift = 3;   // the texture's width is 1 << this
+
+// The texel's place in the texture.
+int TexelIndex(int2 s) {
+    return (s.y << gWidthShift) + s.x;
+}
+
 uint TexByte(int addr) {
     if (gTexPage != 0u) {
         const uint4 page = config.texPages[gTexPage];
@@ -140,7 +167,7 @@ int2 WrapST(int4 st, int wrapmode) {
 
 float4 FetchA3I5(int2 addr, int4 st, int wrapmode) {
     const int2 s = WrapST(st, wrapmode);
-    const int pixel = int(TexByte(addr.x + s.y * st.z + s.x));
+    const int pixel = int(TexByte(addr.x + TexelIndex(s)));
     int alpha = pixel & 0xE0;
     alpha = (alpha >> 3) + (alpha >> 6);
     const float4 color = PalColor((addr.y << 3) + (pixel & 0x1F));
@@ -149,7 +176,7 @@ float4 FetchA3I5(int2 addr, int4 st, int wrapmode) {
 
 float4 FetchI2(int2 addr, int4 st, int wrapmode, float alpha0) {
     const int2 s = WrapST(st, wrapmode);
-    int pixel = int(TexByte(addr.x + ((s.y * st.z + s.x) >> 2)));
+    int pixel = int(TexByte(addr.x + (TexelIndex(s) >> 2)));
     pixel = (pixel >> (2 * (s.x & 3))) & 0x03;
     const float4 color = PalColor((addr.y << 2) + pixel);
     return float4(color.rgb, pixel > 0 ? 1.0 : alpha0);
@@ -157,7 +184,7 @@ float4 FetchI2(int2 addr, int4 st, int wrapmode, float alpha0) {
 
 float4 FetchI4(int2 addr, int4 st, int wrapmode, float alpha0) {
     const int2 s = WrapST(st, wrapmode);
-    int pixel = int(TexByte(addr.x + ((s.y * st.z + s.x) >> 1)));
+    int pixel = int(TexByte(addr.x + (TexelIndex(s) >> 1)));
     pixel = (s.x & 1) != 0 ? (pixel >> 4) : (pixel & 0x0F);
     const float4 color = PalColor((addr.y << 3) + pixel);
     return float4(color.rgb, pixel > 0 ? 1.0 : alpha0);
@@ -165,14 +192,14 @@ float4 FetchI4(int2 addr, int4 st, int wrapmode, float alpha0) {
 
 float4 FetchI8(int2 addr, int4 st, int wrapmode, float alpha0) {
     const int2 s = WrapST(st, wrapmode);
-    const int pixel = int(TexByte(addr.x + s.y * st.z + s.x));
+    const int pixel = int(TexByte(addr.x + TexelIndex(s)));
     const float4 color = PalColor((addr.y << 3) + pixel);
     return float4(color.rgb, pixel > 0 ? 1.0 : alpha0);
 }
 
 float4 FetchCompressed(int2 addr, int4 st, int wrapmode) {
     const int2 s = WrapST(st, wrapmode);
-    addr.x += ((s.y & 0x3FC) * (st.z >> 2)) + (s.x & 0x3FC) + (s.y & 0x3);
+    addr.x += (TexelIndex(int2(0, s.y & 0x3FC)) >> 2) + (s.x & 0x3FC) + (s.y & 0x3);
     const int val = (int(TexByte(addr.x)) >> (2 * (s.x & 0x3))) & 0x3;
 
     int slot1addr = 0x20000 + ((addr.x & 0x1FFFC) >> 1);
@@ -199,14 +226,14 @@ float4 FetchCompressed(int2 addr, int4 st, int wrapmode) {
 
 float4 FetchA5I3(int2 addr, int4 st, int wrapmode) {
     const int2 s = WrapST(st, wrapmode);
-    const int pixel = int(TexByte(addr.x + s.y * st.z + s.x));
+    const int pixel = int(TexByte(addr.x + TexelIndex(s)));
     const float4 color = PalColor((addr.y << 3) + (pixel & 0x07));
     return float4(color.rgb, float((pixel & 0xF8) >> 3) / 31.0);
 }
 
 float4 FetchDirect(int2 addr, int4 st, int wrapmode) {
     const int2 s = WrapST(st, wrapmode);
-    const int base = addr.x + ((s.y * st.z + s.x) << 1);
+    const int base = addr.x + (TexelIndex(s) << 1);
     const int lo = int(TexByte(base));
     const int hi = int(TexByte(base + 1));
     return float4(float(lo & 0x1F) / 31.0,
@@ -220,6 +247,7 @@ float4 TextureLookup(float2 st, uint3 attr) {
     const int texparam = int(attr.y);
     const int paladdr = int(attr.z);
     const float alpha0 = (texparam & (1 << 29)) != 0 ? 0.0 : 1.0;
+    gWidthShift = 3u + uint((texparam >> 20) & 0x7);
     const int tw = int(8) << ((texparam >> 20) & 0x7);
     const int th = int(8) << ((texparam >> 23) & 0x7);
     const int4 full = int4(int2(st), tw, th);
@@ -300,13 +328,16 @@ struct PSOutputW {
 // Texels inside the polygon that border its transparent holes are not edges,
 // so a font quad's glyphs are not outlined.
 bool OnOutline(float3 edge) {
-    const float3 grad = sqrt(ddx(edge) * ddx(edge) + ddy(edge) * ddy(edge));
+    const float3 dx = ddx(edge), dy = ddy(edge);
+    const float3 grad2 = dx * dx + dy * dy;   // squared, sparing the roots
     const float width = float(max(config.edgeDistance, 1u));
-    return any(edge <= 0.0) || any(edge < grad * width);
+    return any(edge <= 0.0) || any(edge * edge < grad2 * (width * width));
 }
 
 PSOutput Opaque(VSOutput input, float depth, bool decoded) {
-    const bool outline = OnOutline(input.edge);
+    // Only edge marking reads it.
+    bool outline = false;
+    if ((config.dispCnt & (1u << 5)) != 0u) outline = OnOutline(input.edge);
     const float4 col = FinalColor(input, decoded);
     if (col.a < 30.5 / 31.0 || AlphaTested(col.a)) discard;
     PSOutput output;
@@ -416,10 +447,17 @@ float4 PSFinal(FullscreenOutput input) : SV_Target {
     const uint4 bytes = uint4(round(saturate(colorBuffer.Load(int3(p, 0))) * 255.0));
     uint3 rgb = bytes.rgb >> 2u;
     uint alpha = bytes.a >> 3u;
-    const float4 attr = attrBuffer.Load(int3(p, 0));
-    const uint depth = DepthAt(p);
+    // Fetched only where they are looked at: most pixels need neither.
+    const bool edges = (config.dispCnt & (1u << 5)) != 0u;
+    const bool fog = (config.dispCnt & (1u << 7)) != 0u;
+    float4 attr = float4(0.0, 0.0, 0.0, 0.0);
+    [branch] if (edges || fog) attr = attrBuffer.Load(int3(p, 0));
+    const bool edge = edges && attr.g > 0.5;
+    const bool fogged = fog && attr.b > 0.5;
+    uint depth = 0u;
+    [branch] if (edge || fogged) depth = DepthAt(p);
 
-    if ((config.dispCnt & (1u << 5)) != 0u && attr.g > 0.5) {
+    [branch] if (edge) {
         // Edge marking: an opaque pixel on its polygon's outline whose
         // neighbour one outline width away has another polygon ID and lies behind it.
         const uint polyid = uint(round(attr.r * 63.0));
@@ -428,13 +466,13 @@ float4 PSFinal(FullscreenOutput input) : SV_Target {
             EdgeAgainst(p + int2(d, 0), polyid, depth) ||
             EdgeAgainst(p + int2(0, -d), polyid, depth) ||
             EdgeAgainst(p + int2(0, d), polyid, depth)) {
-            const uint3 edge = Rgb6(EdgeColor(polyid >> 3));
+            const uint3 line_color = Rgb6(EdgeColor(polyid >> 3));
             // Antialiasing breaks the edge pixel's coverage to half.
-            rgb = (config.dispCnt & (1u << 4)) != 0u ? (rgb + edge + 1u) >> 1 : edge;
+            rgb = (config.dispCnt & (1u << 4)) != 0u ? (rgb + line_color + 1u) >> 1 : line_color;
         }
     }
 
-    if ((config.dispCnt & (1u << 7)) != 0u && attr.b > 0.5) {
+    [branch] if (fogged) {
         uint id = 0u, frac = 0u;
         if (depth >= config.fogOffset) {
             uint z = ((depth - config.fogOffset) >> 2) << config.fogShift;
@@ -442,12 +480,16 @@ float4 PSFinal(FullscreenOutput input) : SV_Target {
             if (id >= 32u) id = 32u;
             else frac = z & 0x1FFFFu;
         }
-        uint density = (FogDensity(id) * (0x20000u - frac) +
-                        FogDensity(id + 1u) * frac) >> 17;
+        // Whole numbers below 2^24, so exact as floats, which multiply faster.
+        uint density = uint((float(FogDensity(id)) * float(0x20000u - frac) +
+                             float(FogDensity(id + 1u)) * float(frac)) / 131072.0);
         if (density >= 127u) density = 128u;
-        if ((config.dispCnt & (1u << 6)) == 0u)
-            rgb = (Rgb6(config.fogColor) * density + rgb * (128u - density)) >> 7;
-        alpha = (((config.fogColor >> 16) & 0x1Fu) * density + alpha * (128u - density)) >> 7;
+        const uint4 from = uint4(rgb, alpha);
+        const uint4 to = uint4(Rgb6(config.fogColor), (config.fogColor >> 16) & 0x1Fu);
+        const uint4 mixed = uint4((float4(to) * float(density) +
+                                   float4(from) * float(128u - density)) / 128.0);
+        if ((config.dispCnt & (1u << 6)) == 0u) rgb = mixed.rgb;
+        alpha = mixed.a;
     }
 
     return float4(float3(rgb) / 63.0, float(alpha) / 31.0);

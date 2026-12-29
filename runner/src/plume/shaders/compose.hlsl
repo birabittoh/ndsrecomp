@@ -56,24 +56,31 @@ struct Constants {
     uint backdropMeta;   // above and below them
     uint outputViewWidth; // the view's columns; 0 or the surfaces' = theirs
     uint capture;         // 0 the frame, 1 the game only, 2 the UI only
+    uint surfaceWidth;    // the sizes of the 2D surfaces and of the 3D raster:
+    uint surfaceHeight;   // asking the textures is a texture operation each
+    uint rasterWidth;
+    uint rasterHeight;
 } constants;
 
+// The products as floats, exact for numbers this small: integer multiplication
+// is very slow on the Switch (gx.hlsl, gWidthShift). uint() rounds down, as the
+// shifts of the DS's own arithmetic do.
 uint3 Blend16(uint3 a, uint3 b, uint ca, uint cb) {
-    return min((a * ca + b * cb + 8u) >> 4, 63u);
+    return min(uint3((float3(a) * float(ca) + float3(b) * float(cb) + 8.0) / 16.0), 63u);
 }
 
 uint3 Blend5(uint3 a, uint3 b, uint alpha) {
     const uint ca = alpha + 1u;
     if (ca == 32u) return a;
-    return min((a * ca + b * (32u - ca) + 16u) >> 5, 63u);
+    return min(uint3((float3(a) * float(ca) + float3(b) * float(32u - ca) + 16.0) / 32.0), 63u);
 }
 
 uint3 Brighten(uint3 c, uint factor, uint bias) {
-    return min(c + (((63u - c) * factor + bias) >> 4), 63u);
+    return min(c + uint3((float3(63u - c) * float(factor) + float(bias)) / 16.0), 63u);
 }
 
 uint3 Darken(uint3 c, uint factor, uint bias) {
-    return c - ((c * factor + bias) >> 4);
+    return c - uint3((float3(c) * float(factor) + float(bias)) / 16.0);
 }
 
 struct Layer {
@@ -131,9 +138,8 @@ uint3 ComposeLayers(Layer top, Layer below) {
 }
 
 float4 PSMain(VSOutput input) : SV_TARGET {
-    uint nativeW, nativeH, hiW, hiH;
-    texLayers.GetDimensions(nativeW, nativeH);
-    tex3d.GetDimensions(hiW, hiH);
+    const uint nativeW = constants.surfaceWidth, nativeH = constants.surfaceHeight;
+    const uint hiW = constants.rasterWidth, hiH = constants.rasterHeight;
     const float2 nativeSize = float2(nativeW, nativeH);
     const float2 hiSize = float2(hiW, hiH);
     const float viewH = float(max(constants.outputHeight, nativeH));
@@ -166,6 +172,24 @@ float4 PSMain(VSOutput input) : SV_TARGET {
         : uint4(constants.backdrop, constants.backdropMeta,
                 constants.backdrop, constants.backdropMeta);
     const uint2 topTexel = layers.xy;
+    const uint bm = constants.masterBright >> 14;
+    // The 3D where the long way would read it.
+    const bool show3d = !off && (topTexel.y & 64u) == 0u;
+    float4 hi = float4(0.0, 0.0, 0.0, 0.0);
+    [branch] if (show3d) hi = tex3d.Load(int3(sx, dstHi.y, 0));
+    // Most pixels: opaque 3D in front of both 2D layers with no brightness
+    // effect. It hides them whatever the blending (Blend5 at full alpha), and
+    // its RGB6 texel is already the byte the long way ends with.
+    [branch] if (show3d && constants.capture == 0u &&
+                 bm != 1u && bm != 2u && hi.a > 30.5 / 31.0) {
+        const uint priority = (topTexel.y >> 16) & 255u;
+        const uint order = (topTexel.y >> 24) & 255u;
+        const bool ahead = constants.priority3d < priority ||
+                           (constants.priority3d == priority && constants.order3d < order);
+        const bool brightness = (topTexel.y & 128u) != 0u && (constants.bldcnt & 1u) != 0u &&
+                                (constants.bldcnt & 0x80u) != 0u;
+        if (ahead && !brightness) return float4(hi.rgb, 1.0);
+    }
     Layer top = UnpackLayer(topTexel);
     Layer below = UnpackLayer(layers.zw);
     const bool effects = top.effects;
@@ -182,8 +206,7 @@ float4 PSMain(VSOutput input) : SV_TARGET {
     }
     // Capture 2: whether the 3D here is the UI's (tex3d) or the world's.
     bool ui3d = false;
-    if (!off && (topTexel.y & 64u) == 0u) {
-        float4 hi = tex3d.Load(int3(sx, dstHi.y, 0));
+    if (show3d) {
         uint a5 = uint(round(hi.a * 31.0));
         if (constants.capture == 2u) {
             ui3d = a5 != 0u;
@@ -249,7 +272,6 @@ float4 PSMain(VSOutput input) : SV_TARGET {
             }
         }
     }
-    const uint bm = constants.masterBright >> 14;
     const uint bf = min(constants.masterBright & 31u, 16u);
     if (bm == 1u) c = Brighten(c, bf, 0u);
     else if (bm == 2u) c = Darken(c, bf, 15u);

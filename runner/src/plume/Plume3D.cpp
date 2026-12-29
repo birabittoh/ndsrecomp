@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "GpuTimes.h"
 #include "PlumeContext.h"
 #include "GPU.h"
 
@@ -91,6 +92,15 @@ constexpr RenderFormat kDepthCopyFormat = RenderFormat::R32_FLOAT;
 constexpr RenderFormat kDepthFormat = RenderFormat::D32_FLOAT_S8_UINT;
 constexpr RenderFormat kOutputFormat = RenderFormat::R8G8B8A8_UNORM;
 constexpr uint32_t kSlots = 2;
+// How the final pass gets the depth its edges and fog need: from a colour
+// target written beside the others, or from the depth target itself, which
+// saves writing 4 bytes per pixel drawn. The second is only used where it was
+// tried: the Switch (its GPU is short of just that).
+#if defined(__SWITCH__)
+constexpr bool kReadDepthTarget = true;
+#else
+constexpr bool kReadDepthTarget = false;
+#endif
 // Ten vertices plus the centre per polygon, and a triangle per edge.
 constexpr uint32_t kMaxVertices = melonDS::kMaxPolygons * 11u;
 constexpr uint32_t kMaxIndices = melonDS::kMaxPolygons * 10u * 3u;
@@ -145,9 +155,9 @@ struct GxConfig {
     float screen_size[2];
     uint32_t disp_cnt;
     uint32_t alpha_ref;
-    uint32_t toon[32];
+    uint32_t toon[16];         // packed, two to a word
     uint32_t edge[8];
-    uint32_t fog_density[36];
+    uint32_t fog_density[12];  // packed, four to a word
     uint32_t fog_color;
     uint32_t fog_offset;
     uint32_t fog_shift;
@@ -158,7 +168,7 @@ struct GxConfig {
     // Per texture page: texture byte range (lo, size), palette entry range.
     uint32_t tex_pages[melonDS::kTexPages][4];
 };
-static_assert(sizeof(GxConfig) == 352 + 16 * melonDS::kTexPages);
+static_assert(sizeof(GxConfig) == 192 + 16 * melonDS::kTexPages);
 // D3D12 constant buffer views come in 256 byte units.
 constexpr uint64_t kConfigBytes = 1024;
 static_assert(sizeof(GxConfig) <= kConfigBytes);
@@ -184,6 +194,7 @@ struct DrawState {
     RenderStencilOp fail_op = RenderStencilOp::KEEP;
     RenderStencilOp depth_fail_op = RenderStencilOp::KEEP;
     RenderStencilOp pass_op = RenderStencilOp::KEEP;
+    bool depth_copy = true;   // the third colour target
 
     uint64_t key() const {
         uint64_t k = program;
@@ -201,6 +212,7 @@ struct DrawState {
         k = (k << 4) | uint64_t(fail_op);
         k = (k << 4) | uint64_t(depth_fail_op);
         k = (k << 4) | uint64_t(pass_op);
+        k = (k << 1) | depth_copy;
         return k;
     }
 };
@@ -240,6 +252,7 @@ struct Slot {
     std::unique_ptr<RenderBuffer> staging;   // texture then palette memory
     std::unique_ptr<RenderDescriptorSet> render_set;
     std::unique_ptr<RenderDescriptorSet> final_set;
+    NdsGpuStamps stamps;
     bool submitted = false;
     // Debug textures, by texture_key.
     std::unordered_map<uint64_t, DecodedTexture> decoded;
@@ -250,6 +263,8 @@ struct Slot {
 
 struct Targets {
     std::unique_ptr<RenderTexture> color, attr, depth_copy, depth, output;
+    // The depth plane alone, for sampling: the default view has the stencil too.
+    std::unique_ptr<RenderTextureView> depth_view;
     std::unique_ptr<RenderFramebuffer> main, final;
     // A screenshot's two extra outputs (nds_plume3d_request_capture), made
     // on first use: the scene without the pixel-space polygons, and those
@@ -261,6 +276,7 @@ struct Targets {
     // The framebuffers hold views of the textures, so they go first
     // (assigning a fresh Targets would free the textures first).
     void release() {
+        depth_view.reset();
         main.reset();
         final.reset();
         capture_final[0].reset();
@@ -322,6 +338,10 @@ struct Renderer {
         GxConfig config{};
     } drawn;
     uint64_t reused = 0;
+    bool depth_copy = true;
+    NdsGpuSums times;
+    std::chrono::steady_clock::time_point times_since = std::chrono::steady_clock::now();
+    uint64_t timed_polygons = 0;
     uint64_t frames = 0;
 
     RendererPolygon polygons[melonDS::kMaxPolygons];
@@ -360,6 +380,9 @@ void wait_slot(Slot& slot) {
     if (!slot.submitted) return;
     nds_plume_context()->queue->waitForCommandFence(slot.fence.get());
     slot.submitted = false;
+    double ms[NdsGpuStamps::kMax];
+    if (const uint32_t passes = slot.stamps.read(ms))
+        g_renderer->times.add(ms, passes);
 }
 
 void wait_all(Renderer& r) {
@@ -452,7 +475,7 @@ RenderPipeline* pipeline_for(Renderer& r, const DrawState& s, bool in_frame = tr
     }
     desc.primitiveTopology = RenderPrimitiveTopology::TRIANGLE_LIST;
     desc.cullMode = RenderCullMode::NONE;
-    desc.renderTargetCount = 3;
+    desc.renderTargetCount = s.depth_copy ? 3 : 2;
     desc.renderTargetFormat[0] = kColorFormat;
     desc.renderTargetFormat[1] = kAttrFormat;
     desc.renderTargetFormat[2] = kDepthCopyFormat;
@@ -550,17 +573,22 @@ bool resize_targets(Renderer& r, uint32_t width, uint32_t height) {
     t.release();
     t.color = device().createTexture(RenderTextureDesc::ColorTarget(width, height, kColorFormat));
     t.attr = device().createTexture(RenderTextureDesc::ColorTarget(width, height, kAttrFormat));
-    t.depth_copy = device().createTexture(
-        RenderTextureDesc::ColorTarget(width, height, kDepthCopyFormat));
+    if (r.depth_copy)
+        t.depth_copy = device().createTexture(
+            RenderTextureDesc::ColorTarget(width, height, kDepthCopyFormat));
     t.depth = device().createTexture(RenderTextureDesc::DepthTarget(width, height, kDepthFormat));
+    if (t.depth && !r.depth_copy)
+        t.depth_view = t.depth->createTextureView(RenderTextureViewDesc::Texture2D(kDepthFormat));
     t.output = device().createTexture(
         RenderTextureDesc::ColorTarget(width, height, kOutputFormat));
-    if (!t.color || !t.attr || !t.depth_copy || !t.depth || !t.output) {
+    if (!t.color || !t.attr || !t.depth || !t.output ||
+        (r.depth_copy ? !t.depth_copy : !t.depth_view)) {
         t.release();
         return false;
     }
     const RenderTexture* main_colors[] = {t.color.get(), t.attr.get(), t.depth_copy.get()};
-    t.main = device().createFramebuffer(RenderFramebufferDesc(main_colors, 3, t.depth.get()));
+    t.main = device().createFramebuffer(
+        RenderFramebufferDesc(main_colors, r.depth_copy ? 3 : 2, t.depth.get()));
     const RenderTexture* final_colors[] = {t.output.get()};
     t.final = device().createFramebuffer(RenderFramebufferDesc(final_colors, 1));
     if (!t.main || !t.final) {
@@ -570,9 +598,14 @@ bool resize_targets(Renderer& r, uint32_t width, uint32_t height) {
     t.width = width;
     t.height = height;
     for (Slot& slot : r.slots) {
-        slot.final_set->setTexture(0, t.color.get(), RenderTextureLayout::SHADER_READ);
-        slot.final_set->setTexture(1, t.attr.get(), RenderTextureLayout::SHADER_READ);
-        slot.final_set->setTexture(3, t.depth_copy.get(), RenderTextureLayout::SHADER_READ);
+        RenderDescriptorSet& set = *slot.final_set;
+        set.setTexture(0, t.color.get(), RenderTextureLayout::SHADER_READ);
+        set.setTexture(1, t.attr.get(), RenderTextureLayout::SHADER_READ);
+        if (r.depth_copy)
+            set.setTexture(3, t.depth_copy.get(), RenderTextureLayout::SHADER_READ);
+        else
+            set.setTexture(3, t.depth.get(), RenderTextureLayout::SHADER_READ,
+                           t.depth_view.get());
     }
     std::fprintf(stderr, "[plume3d] 3D raster %ux%u\n", width, height);
     return true;
@@ -772,7 +805,10 @@ public:
     Scene(Renderer& r, RenderCommandList* commands, bool wbuffer,
           std::vector<DrawState>* states = nullptr, RenderDescriptorSet* base_set = nullptr)
         : r_(r), commands_(commands), states_(states), base_set_(base_set),
-          bound_set_(base_set) { s_.wbuffer = wbuffer; }
+          bound_set_(base_set) {
+        s_.wbuffer = wbuffer;
+        s_.depth_copy = r.depth_copy;
+    }
 
     DrawState& state() { return s_; }
     void program(Program p) { s_.program = p; }
@@ -1076,9 +1112,11 @@ void fill_config(GxConfig& c, const melonDS::GPU3D& g, const Targets& t, uint32_
     c.screen_size[1] = float(t.height);
     c.disp_cnt = g.RenderDispCnt;
     c.alpha_ref = g.RenderAlphaRef;
-    for (int i = 0; i < 32; ++i) c.toon[i] = g.RenderToonTable[i];
+    for (int i = 0; i < 32; ++i)
+        c.toon[i / 2] |= uint32_t(g.RenderToonTable[i]) << (16 * (i & 1));
     for (int i = 0; i < 8; ++i) c.edge[i] = g.RenderEdgeTable[i];
-    for (int i = 0; i < 34; ++i) c.fog_density[i] = g.RenderFogDensityTable[i];
+    for (int i = 0; i < 34; ++i)
+        c.fog_density[i / 4] |= (g.RenderFogDensityTable[i] & 0xFFu) << (8 * (i & 3));
     c.fog_color = g.RenderFogColor;
     c.fog_offset = g.RenderFogOffset;
     c.fog_shift = g.RenderFogShift;
@@ -1464,6 +1502,9 @@ bool nds_plume3d_start(const std::string& pipeline_cache_path) {
     };
     const char* debug_textures = std::getenv("NDS_PLUME_DEBUG_TEXTURES");
     r->debug_textures = debug_textures && *debug_textures && std::strcmp(debug_textures, "0") != 0;
+    const char* read_depth = std::getenv("NDS_PLUME_READ_DEPTH");
+    r->depth_copy = !(read_depth && *read_depth ? std::strcmp(read_depth, "0") != 0
+                                                : kReadDepthTarget);
     if (!create_shaders(*r)) return fail("shader creation");
     if (!create_layouts(*r)) return fail("pipeline layout creation");
     r->tex_mem = device().createTexture(
@@ -1522,6 +1563,10 @@ void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pix
     g_renderer->want_edge_pixels = std::min(edge_pixels, 64u);
 }
 
+uint64_t nds_plume3d_frames_drawn() {
+    return g_renderer ? g_renderer->frames : 0;
+}
+
 void nds_plume3d_invalidate() {
     if (g_renderer) g_renderer->valid = false;
 }
@@ -1568,6 +1613,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
     Slot& slot = r.slots[r.slot];
     wait_slot(slot);
     const Targets& t = r.targets;
+    const bool depth_copy = r.depth_copy;
     const uint32_t render_width = g3.GetShownWidth();
 
     // Render list.
@@ -1633,6 +1679,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
 
     RenderCommandList& commands = *slot.commands;
     commands.begin();
+    slot.stamps.begin(device(), commands);
     if (upload || upload_pages) {
         const RenderTextureBarrier to_copy[] = {
             RenderTextureBarrier(r.tex_mem.get(), RenderTextureLayout::COPY_DEST),
@@ -1686,10 +1733,12 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         RenderTextureBarrier(r.tex_pal.get(), RenderTextureLayout::SHADER_READ),
         RenderTextureBarrier(t.color.get(), RenderTextureLayout::COLOR_WRITE),
         RenderTextureBarrier(t.attr.get(), RenderTextureLayout::COLOR_WRITE),
-        RenderTextureBarrier(t.depth_copy.get(), RenderTextureLayout::COLOR_WRITE),
         RenderTextureBarrier(t.depth.get(), RenderTextureLayout::DEPTH_WRITE),
+        RenderTextureBarrier(t.depth_copy.get(), RenderTextureLayout::COLOR_WRITE),
     };
-    commands.barriers(RenderBarrierStage::GRAPHICS, to_draw, uint32_t(std::size(to_draw)));
+    // The depth copy is last, for leaving it out.
+    commands.barriers(RenderBarrierStage::GRAPHICS, to_draw,
+                      uint32_t(std::size(to_draw)) - (depth_copy ? 0u : 1u));
     commands.setFramebuffer(t.main.get());
     commands.setViewports(RenderViewport(0.0f, 0.0f, float(t.width), float(t.height)));
     commands.setScissors(RenderRect(0, 0, int32_t(t.width), int32_t(t.height)));
@@ -1711,7 +1760,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         // Nor any fog over that nothing.
         commands.clearColor(1, RenderColor(polyid, 0.0f, filter == kScreenPolygons ? 0.0f : fog,
                                            1.0f));
-        commands.clearColor(2, RenderColor(depth, 0.0f, 0.0f, 0.0f));
+        if (depth_copy) commands.clearColor(2, RenderColor(depth, 0.0f, 0.0f, 0.0f));
         commands.clearDepthStencil(true, true, depth, 0xFF);
     }
 
@@ -1737,10 +1786,12 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
     const RenderTextureBarrier to_final[] = {
         RenderTextureBarrier(t.color.get(), RenderTextureLayout::SHADER_READ),
         RenderTextureBarrier(t.attr.get(), RenderTextureLayout::SHADER_READ),
-        RenderTextureBarrier(t.depth_copy.get(), RenderTextureLayout::SHADER_READ),
+        RenderTextureBarrier(depth_copy ? t.depth_copy.get() : t.depth.get(),
+                             RenderTextureLayout::SHADER_READ),
         RenderTextureBarrier(output, RenderTextureLayout::COLOR_WRITE),
     };
     commands.barriers(RenderBarrierStage::GRAPHICS, to_final, uint32_t(std::size(to_final)));
+    slot.stamps.mark(commands);
     commands.setFramebuffer(final_fb);
     commands.setViewports(RenderViewport(0.0f, 0.0f, float(t.width), float(t.height)));
     commands.setScissors(RenderRect(0, 0, int32_t(t.width), int32_t(t.height)));
@@ -1750,6 +1801,8 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
     commands.drawInstanced(3, 1, 0, 0);
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(output, RenderTextureLayout::SHADER_READ));
+    slot.stamps.mark(commands);
+    slot.stamps.end(commands);
     commands.end();
 
     const RenderCommandList* submit = slot.commands.get();
@@ -1789,6 +1842,25 @@ bool same_frame(const Renderer& r, const Renderer::Drawn& now, const melonDS::GP
            was.pages == now.pages && was.page_generation == now.page_generation &&
            was.render_width == now.render_width &&
            std::memcmp(&was.config, &now.config, sizeof(now.config)) == 0;
+}
+
+void log_gpu_times(Renderer& r, const melonDS::GPU3D& g3) {
+    if (!nds_gpu_times_on()) return;
+    r.timed_polygons += uint64_t(r.num_polys);
+    const double elapsed = ms_since(r.times_since);
+    if (elapsed < 10000.0) return;
+    const uint32_t frames = r.times.frames;
+    std::fprintf(stderr, "[gpu] 3D %ux%u, %.1f/s, %.0f polygons, edges %s, fog %s, %s: "
+                         "polygons %.2f ms, final %.2f ms\n",
+                 r.targets.width, r.targets.height, frames * 1000.0 / elapsed,
+                 frames ? double(r.timed_polygons) / frames : 0.0,
+                 (g3.RenderDispCnt & (1u << 5)) ? "on" : "off",
+                 (g3.RenderDispCnt & (1u << 7)) ? "on" : "off",
+                 r.num_polys > 0 && r.polygons[0].poly->WBuffer ? "W" : "Z",
+                 r.times.mean(0), r.times.mean(1));
+    r.times = {};
+    r.timed_polygons = 0;
+    r.times_since = Clock::now();
 }
 
 void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygons, uint32_t count,
@@ -1867,6 +1939,7 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
         pipelines = r.pipelines.size();
     }
     ++r.frames;
+    log_gpu_times(r, g3);
     const double frame_ms = ms_since(frame_start);
     // What a freeze looks like from here: the frame's own CPU time, and why.
     if (frame_ms >= 8.0)

@@ -52,6 +52,7 @@
 
 #include "gpu2d.h"
 #include "gpu3d.h"
+#include "GpuTimes.h"
 #include "Plume3D.h"
 #include "PlumeContext.h"
 
@@ -97,6 +98,17 @@ constexpr bool kWaitBeforePresent = true;
 #else
 constexpr bool kWaitBeforePresent = false;
 #endif
+// Whether a present that would show what the window already shows is left out.
+// A game drawing at 30 gives every picture twice, and the second one costs a
+// slow GPU a whole composite. Not where another program's window system wants
+// a steady stream of frames.
+#if defined(__SWITCH__)
+constexpr bool kSkipUnchangedPresents = true;
+#else
+constexpr bool kSkipUnchangedPresents = false;
+#endif
+// One is drawn anyway after this many.
+constexpr uint32_t kMaxSkippedPresents = 30;
 constexpr uint32_t kNativeWidth = 256;
 constexpr uint32_t kMaxWidth = 448;
 constexpr uint32_t kHeight = 192;
@@ -134,6 +146,7 @@ struct ComposeConstants {
     uint32_t backdrop_meta;
     uint32_t output_view_width;
     uint32_t capture;  // 0 the frame, 1 the game only, 2 the UI only
+    uint32_t surface_width, surface_height, raster_width, raster_height;
 };
 
 // The HD surfaces (NdsGpu2dHdFrame), both in one RGBA32UI texture: top
@@ -184,6 +197,7 @@ struct FrameSlot {
     ComposeTarget compose;
     // A fine overlay (g_overlay_height != kHeight): kOverlayBytes.
     std::unique_ptr<RenderBuffer> overlay_staging;
+    NdsGpuStamps stamps;
     bool submitted = false;
 };
 
@@ -279,10 +293,19 @@ const char* vendor_name(RenderDeviceVendor vendor) {
     }
 }
 
+NdsGpuSums g_gpu_times;
+uint64_t g_gpu_times_since = 0;
+uint64_t g_unchanged = 0;
+// Swap chains made so far: a new one shows nothing yet.
+int64_t g_chain_serial = 0;
+
 void wait_slot(FrameSlot& slot) {
     if (!slot.submitted) return;
     g_backend.queue->waitForCommandFence(slot.fence.get());
     slot.submitted = false;
+    double ms[NdsGpuStamps::kMax];
+    if (const uint32_t passes = slot.stamps.read(ms))
+        g_gpu_times.add(ms, passes);
 }
 
 void wait_all_slots() {
@@ -308,6 +331,7 @@ void create_framebuffers_for(
 }
 
 void create_framebuffers() {
+    ++g_chain_serial;
     create_framebuffers_for(*g_backend.swap_chain, g_backend.framebuffers,
                             g_backend.release_semaphores);
 }
@@ -1051,6 +1075,24 @@ bool ensure_compose_target(FrameSlot& slot, uint32_t width, uint32_t height) {
     return true;
 }
 
+ComposeConstants compose_constants(const NdsGpu2dHdFrame& hd, int width) {
+    ComposeConstants constants{};
+    constants.output_width = uint32_t(width);
+    constants.render_xpos = hd.render_xpos;
+    constants.bldcnt = hd.bldcnt;
+    constants.master_bright = hd.master_bright;
+    constants.eva = hd.eva;
+    constants.evb = hd.evb;
+    constants.evy = hd.evy;
+    constants.priority_3d = hd.priority_3d;
+    constants.order_3d = hd.order_3d;
+    constants.output_height = hd.height;
+    constants.output_view_width = hd.view_width;
+    constants.backdrop = hd.backdrop;
+    constants.backdrop_meta = hd.backdrop_meta;
+    return constants;
+}
+
 // The HD compose draw under whatever framebuffer, viewport and scissor are
 // set: the output pixel grid is the viewport, whatever its size.
 void record_compose(FrameSlot& slot, RenderTexture* raster, const NdsGpu2dHdFrame& hd,
@@ -1066,21 +1108,11 @@ void record_compose(FrameSlot& slot, RenderTexture* raster, const NdsGpu2dHdFram
     commands.setGraphicsPipelineLayout(g_backend.compose_layout.get());
     commands.setPipeline(g_backend.compose_pipeline.get());
     commands.setGraphicsDescriptorSet(set, 0);
-    ComposeConstants constants{};
-    constants.output_width = uint32_t(width);
-    constants.render_xpos = hd.render_xpos;
-    constants.bldcnt = hd.bldcnt;
-    constants.master_bright = hd.master_bright;
-    constants.eva = hd.eva;
-    constants.evb = hd.evb;
-    constants.evy = hd.evy;
-    constants.priority_3d = hd.priority_3d;
-    constants.order_3d = hd.order_3d;
-    constants.output_height = hd.height;
-    constants.output_view_width = hd.view_width;
-    constants.backdrop = hd.backdrop;
-    constants.backdrop_meta = hd.backdrop_meta;
+    ComposeConstants constants = compose_constants(hd, width);
     constants.capture = capture;
+    constants.surface_width = uint32_t(slot.hd_width);
+    constants.surface_height = kHeight;
+    nds_plume3d_output(&constants.raster_width, &constants.raster_height);
     commands.setGraphicsPushConstants(0, &constants, 0, sizeof(constants));
     commands.drawInstanced(3, 1, 0, 0);
 }
@@ -1118,10 +1150,135 @@ struct UiImages {
     // The second screen apart from the main one (beside, below): a screenshot
     // keeps it in its game image, not its UI.
     bool inset_apart;
+    bool overlay_extent;  // g_shown knows which part of the overlay is used
 };
 
 bool rects_meet(const NdsPresentRect& a, const NdsPresentRect& b) {
     return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+// What the window shows: everything a present is made of, to tell one that
+// would change nothing.
+struct Shown {
+    bool valid = false;
+    uint32_t skipped = 0;
+    uint64_t raster = 0;   // nds_plume3d_frames_drawn
+    ComposeConstants constants{};
+    // Sizes, rects and modes.
+    std::vector<int64_t> numbers;
+    std::vector<uint32_t> top, below, inset, layer, overlay;
+    // The part of the overlay that is not transparent, in its pixels: empty
+    // for none.
+    int overlay_x0 = 0, overlay_y0 = 0, overlay_x1 = 0, overlay_y1 = 0;
+};
+Shown g_shown;
+
+bool skip_unchanged_presents() {
+    static const bool on = [] {
+        const char* v = std::getenv("NDS_SKIP_PRESENTS");
+        return v && *v ? std::strcmp(v, "0") != 0 : kSkipUnchangedPresents;
+    }();
+    return on;
+}
+
+// Keeps a copy of `now`; true when it is what was there.
+bool same_pixels(std::vector<uint32_t>& was, const uint32_t* now, size_t count) {
+    if (!now) count = 0;
+    if (was.size() == count &&
+        (count == 0 || std::memcmp(was.data(), now, count * 4u) == 0))
+        return true;
+    was.assign(now, now + count);
+    return false;
+}
+
+void find_overlay_extent(Shown& s) {
+    const int width = int(g_overlay_width), height = int(g_overlay_height);
+    s.overlay_x0 = width;
+    s.overlay_y0 = height;
+    s.overlay_x1 = s.overlay_y1 = 0;
+    for (int y = 0; y < height; ++y) {
+        const uint32_t* row = s.overlay.data() + size_t(y) * width;
+        int x0 = 0, x1 = width;
+        while (x0 < width && (row[x0] >> 24) == 0) ++x0;
+        if (x0 == width) continue;
+        while ((row[x1 - 1] >> 24) == 0) --x1;
+        s.overlay_x0 = std::min(s.overlay_x0, x0);
+        s.overlay_x1 = std::max(s.overlay_x1, x1);
+        s.overlay_y0 = std::min(s.overlay_y0, y);
+        s.overlay_y1 = y + 1;
+    }
+}
+
+// Notes what this present is made of; true when the window shows it already.
+bool already_shown(const NdsGpu2dHdFrame& hd, int width, const NdsSingleLayout& layout,
+                   const NdsPresentRect& band, uint32_t fb_width, uint32_t fb_height,
+                   int view_w, int view_h) {
+    Shown& s = g_shown;
+    bool same = s.valid;
+    const uint64_t raster = nds_plume3d_frames_drawn();
+    same &= s.raster == raster;
+    s.raster = raster;
+    const ComposeConstants constants = compose_constants(hd, width);
+    same &= std::memcmp(&s.constants, &constants, sizeof(constants)) == 0;
+    s.constants = constants;
+    static std::vector<int64_t> numbers;
+    numbers.clear();
+    for (const NdsPresentRect& r : {layout.main, layout.inset, band})
+        for (int v : {r.x, r.y, r.w, r.h}) numbers.push_back(v);
+    for (int64_t v : {int64_t(fb_width), int64_t(fb_height), int64_t(view_w), int64_t(view_h),
+                      g_chain_serial, int64_t(g_scaling), int64_t(g_overlay_width), int64_t(g_overlay_height),
+                      int64_t(g_overlay_margin_up), int64_t(g_overlay_margin_down),
+                      int64_t(g_overlay_margin_left), int64_t(g_inset_width),
+                      int64_t(nds_inset_overlay_flag().load(std::memory_order_relaxed))})
+        numbers.push_back(v);
+    const auto bytes = [](const void* from, size_t size) {
+        for (size_t at = 0; at < size; at += sizeof(int64_t)) {
+            int64_t v = 0;
+            std::memcpy(&v, static_cast<const uint8_t*>(from) + at,
+                        std::min(size - at, sizeof(v)));
+            numbers.push_back(v);
+        }
+    };
+    if (g_layer_pixels) bytes(g_layer_rect, sizeof(g_layer_rect));
+    if (g_inset_pixels) {
+        const NdsInsetPieces& pieces = nds_inset_pieces();
+        for (int i = 0; i < pieces.count; ++i) bytes(&pieces.piece[i], sizeof(pieces.piece[i]));
+    }
+    same &= s.numbers == numbers;
+    s.numbers = numbers;
+    const size_t surface = size_t(hd.width) * kHeight * 2u;
+    same &= same_pixels(s.top, hd.top_pixels, surface);
+    same &= same_pixels(s.below, hd.below_pixels, surface);
+    same &= same_pixels(s.inset, g_inset_pixels, size_t(g_inset_width) * kHeight);
+    same &= same_pixels(s.layer, g_layer_pixels, size_t(kNativeWidth) * kHeight);
+    if (!same_pixels(s.overlay, g_overlay_pixels, size_t(g_overlay_width) * g_overlay_height)) {
+        same = false;
+        find_overlay_extent(s);
+    }
+    // Until it is on the way to the screen.
+    s.valid = false;
+    if (same && s.skipped < kMaxSkippedPresents) {
+        ++s.skipped;
+        s.valid = true;
+        return true;
+    }
+    s.skipped = 0;
+    return false;
+}
+
+void log_gpu_times() {
+    if (!nds_gpu_times_on()) return;
+    const uint64_t now = SDL_GetPerformanceCounter();
+    if (!g_gpu_times_since) g_gpu_times_since = now;
+    const double elapsed = double(now - g_gpu_times_since) / double(SDL_GetPerformanceFrequency());
+    if (elapsed < 10.0) return;
+    std::fprintf(stderr, "[gpu] presents %.1f/s, unchanged %.1f/s: upload %.2f ms, composite "
+                         "%.2f ms, UI %.2f ms\n",
+                 g_gpu_times.frames / elapsed, double(g_unchanged) / elapsed,
+                 g_gpu_times.mean(0), g_gpu_times.mean(1), g_gpu_times.mean(2));
+    g_gpu_times = {};
+    g_unchanged = 0;
+    g_gpu_times_since = now;
 }
 
 void record_ui_images(FrameSlot& slot, const UiImages& u, int dx, int dy,
@@ -1205,8 +1362,23 @@ void record_ui_images(FrameSlot& slot, const UiImages& u, int dx, int dy,
             grown.x = band.x - left;
             grown.w = band.w + left;
         }
+        // Only the part with something in it, a texel more all around for the
+        // filter: blending nothing over the whole window costs as much as text.
+        const Shown& s = g_shown;
+        NdsPresentRect used = grown;
+        if (u.overlay_extent) {
+            if (s.overlay_x1 <= s.overlay_x0) return;
+            const auto at = [](int origin, int size, int texel, unsigned texels) {
+                return origin + int(int64_t(size) * texel / int(texels));
+            };
+            used.x = at(grown.x, grown.w, s.overlay_x0 - 1, g_overlay_width) - 1;
+            used.y = at(grown.y, grown.h, s.overlay_y0 - 1, g_overlay_height) - 1;
+            used.w = at(grown.x, grown.w, s.overlay_x1 + 1, g_overlay_width) + 2 - used.x;
+            used.h = at(grown.y, grown.h, s.overlay_y1 + 1, g_overlay_height) + 2 - used.y;
+        }
+        const NdsPresentRect used_at = shift(used);
         record_blit(slot, kOverlay, shift(grown), bilinear, kBlitKeepAlpha,
-                    fb_width, fb_height);
+                    fb_width, fb_height, &used_at);
     }
 }
 
@@ -1689,6 +1861,15 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
                      raster_w, raster_h, rect.w, rect.h);
     }
 
+    log_gpu_times();
+    const bool tracked = hd_active && skip_unchanged_presents();
+    if (tracked && already_shown(hd, width, layout, band, fb_width, fb_height, view_w, view_h) &&
+        !capture_requested()) {
+        ++g_unchanged;
+        return true;
+    }
+    if (!tracked) g_shown.valid = false;
+
     FrameSlot& slot = g_backend.slots[g_backend.slot];
     unsigned long long start = SDL_GetPerformanceCounter();
     if (kWaitBeforePresent) {
@@ -1748,19 +1929,21 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     RenderTexture* backbuffer = chain.getTexture(image_index);
     RenderCommandList& commands = *slot.commands;
     commands.begin();
+    slot.stamps.begin(*g_backend.device, commands);
     if (!hd_active) record_upload(slot, kMain);
     if (inset) record_upload(slot, kInset);
     if (overlay && !fine_overlay) record_upload(slot, kOverlay);
     if (fine_overlay) record_fine_overlay_upload(slot);
     if (layer) record_upload(slot, kLayer);
     if (hd_active) record_hd_upload(slot);
+    slot.stamps.mark(commands);
     if (compose_offscreen)
         record_compose_offscreen(slot, raster, hd, width, raster_w, raster_h);
     const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
     const bool inset_apart = inset && layout.inset.w > 0 && layout.inset.h > 0 &&
                              !rects_meet(layout.inset, rect);
     const UiImages ui{layout, rect, band, view_w, view_h, width, inset, layer,
-                      overlay, bilinear, inset_apart};
+                      overlay, bilinear, inset_apart, tracked};
     // The shot covers the main view, and the second screen when it is apart.
     NdsPresentRect area = rect;
     if (inset_apart) {
@@ -1807,7 +1990,10 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
         record_blit(slot, kMain, band, bilinear && !box_resolve,
                     box_resolve ? kBlitBoxResolve : 0u, fb_width, fb_height);
     }
+    slot.stamps.mark(commands);
     record_ui_images(slot, ui, 0, 0, fb_width, fb_height);
+    slot.stamps.mark(commands);
+    slot.stamps.end(commands);
     commands.barriers(RenderBarrierStage::NONE,
                       RenderTextureBarrier(backbuffer, RenderTextureLayout::PRESENT));
     commands.end();
@@ -1827,6 +2013,8 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
             std::fprintf(stderr, "[plume] present failed (0x%llx); the swap chain "
                                  "may be out of date\n",
                          static_cast<unsigned long long>(chain.getLastError()));
+    } else {
+        g_shown.valid = tracked;
     }
     // A screenshot waits for its own frame, once.
     if (capturing) {

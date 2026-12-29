@@ -41,5 +41,7 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
 // The 3D layer is empty (AbortFrame) or not ours to draw: the presenter
 // falls back to the CPU composite until the next nds_plume3d_render.
 void nds_plume3d_invalidate();
+// Counts the rasters drawn: the same number is the same picture.
+uint64_t nds_plume3d_frames_drawn();
 // Whether the last nds_plume3d_render left a raster the presenter can use.
 bool nds_plume3d_drawn();

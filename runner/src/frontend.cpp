@@ -1763,8 +1763,8 @@ int runtime_menu_is_enabled(const RuntimeMenuState* state,
         return state->options->custom_gamepad_bindings ? 0 : 1;
     if (const int row = runtime_menu_key_button(item); row >= 0)
         return runtime_menu_keyboard_available(*state->options, row) ? 1 : 0;
-#if defined(__ANDROID__)
-    // Always fullscreen there (nds_run_interactive_frontend).
+#if defined(__ANDROID__) || defined(__SWITCH__)
+    // Always the whole screen there (nds_run_interactive_frontend).
     if (std::strcmp(item->key, kRuntimeFullscreenKey) == 0) return 0;
 #endif
     if (std::strcmp(item->key, kRuntimeResolutionScaleKey) == 0)
