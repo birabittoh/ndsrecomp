@@ -6243,6 +6243,14 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     };
 
     auto begin_close_prompt = [&]() {
+#if defined(__SWITCH__)
+        // Closed from the HOME menu: the player confirmed it there, and a game
+        // still running seconds later is killed as one that crashed.
+        if (nds_switch_exit_requested()) {
+            running = false;
+            return;
+        }
+#endif
         if (!nds_close_prompt_begin()) {
             running = false;
             return;

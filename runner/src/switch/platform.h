@@ -27,6 +27,10 @@ bool nds_switch_run_with_progress(const std::string& title,
                                   const std::string& note,
                                   const std::function<bool()>& work);
 
+// Whether the console asked the game to close (HOME menu, "Close"). It then has
+// a few seconds to do so by itself: no prompt.
+bool nds_switch_exit_requested();
+
 // The screen in pixels: 1280x720 in the hands, 1920x1080 docked.
 void nds_switch_screen_size(int* width, int* height);
 

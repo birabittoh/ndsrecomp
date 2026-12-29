@@ -1096,6 +1096,10 @@ if(NDS_COMPANION)
         message(FATAL_ERROR "NDS_COMPANION needs recomp-companion at "
             "NDS_RCOMP_ROOT (${NDS_RCOMP_ROOT})")
     endif()
+    if(NDS_SWITCH)
+        # The portlibs' libcurl, on the console's own TLS and certificates.
+        set(RCOMP_WITH_CURL ON CACHE STRING "" FORCE)
+    endif()
     add_subdirectory("${NDS_RCOMP_ROOT}/client"
                      "${CMAKE_BINARY_DIR}/recomp-companion" EXCLUDE_FROM_ALL)
     target_sources(nds_runner PRIVATE src/companion.cpp)

@@ -11,6 +11,9 @@
 
 #include "platform.h"
 
+#if defined(NDS_COMPANION)
+#include "../companion.h"
+#endif
 #include "../progress.h"
 
 #include <atomic>
@@ -198,6 +201,22 @@ bool nds_switch_run_with_progress(const std::string& title,
     return ok;
 }
 
+namespace {
+std::atomic<bool> g_exit_requested{false};
+u64 g_exit_requested_at = 0;
+AppletHookCookie g_exit_hook;
+
+// Runs inside whichever appletMainLoop() call reads the message (SDL's).
+void on_applet_message(AppletHookType hook, void*) {
+    if (hook != AppletHookType_OnExitRequest) return;
+    g_exit_requested_at = armGetSystemTick();
+    g_exit_requested.store(true);
+    std::fprintf(stderr, "[switch] the console asks the game to close\n");
+}
+}  // namespace
+
+bool nds_switch_exit_requested() { return g_exit_requested.load(); }
+
 void nds_switch_screen_size(int* width, int* height) {
     const bool docked =
         appletGetOperationMode() == AppletOperationMode_Console;
@@ -344,6 +363,7 @@ int main(int argc, char** argv) {
     // The game must not be suspended or dimmed mid-write, and HOME has to
     // give the runner a chance to flush the save.
     appletLockExit();
+    appletHook(&g_exit_hook, on_applet_message, nullptr);
     nds_switch_start_profiler();
     Run run{static_cast<int>(words.size()), args.data(), 1};
     Thread thread;
@@ -357,11 +377,29 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "[switch] cannot start the runner: 0x%x\n", rc);
     }
     std::fprintf(stderr, "[switch] runner returned %d\n", run.result);
+#if defined(NDS_COMPANION)
+    // Sends what is left, the last save included, while there are sockets;
+    // svcExitProcess below would skip the atexit handler that does this.
+    nds_companion_stop();
+#endif
     nds_switch_stop_profiler();
+    const bool asked = nds_switch_exit_requested();
+    if (asked)
+        std::fprintf(stderr, "[switch] closing took %llu ms\n",
+                     (unsigned long long)(armTicksToNs(armGetSystemTick() -
+                                                       g_exit_requested_at) /
+                                          1000000u));
     flushing.store(false);
     flusher.join();
     std::fflush(nullptr);
+    appletUnhook(&g_exit_hook);
     appletUnlockExit();
+    // Everything is on the card. Returning would load the Homebrew Menu into
+    // a title the console is waiting to see end.
+    if (asked) {
+        fsdevCommitDevice("sdmc");
+        svcExitProcess();
+    }
     if (sockets) socketExit();
     return run.result;
 }

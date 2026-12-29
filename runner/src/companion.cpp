@@ -24,7 +24,7 @@
 #include "screenshot.h"
 #include "title_save.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__SWITCH__)
 #include "update/http.h"
 #endif
 
@@ -90,6 +90,8 @@ const char* platform() {
 #else
     return "macos-amd64";
 #endif
+#elif defined(__SWITCH__)
+    return "switch-arm64";
 #elif defined(__aarch64__)
     return "linux-arm64";
 #else
@@ -110,7 +112,7 @@ void open_url(const std::string& url) {
                  url.c_str());
 }
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__SWITCH__)
 // Where rcomp has no transport of its own (Android: no libcurl), the
 // updater's HTTPS client carries the requests.
 int post_json(void*, const char* url, const char* body, size_t len,
@@ -392,7 +394,7 @@ void nds_companion_start(const NdsCompanionConfig& config) {
     c.platform = platform();
     c.data_dir = data_dir.c_str();
     c.log = log_line;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(__SWITCH__)
     if (!rcomp_builtin_transport()) c.transport = &kHttpTransport;
 #endif
     const int rc = rcomp_init(&c);
