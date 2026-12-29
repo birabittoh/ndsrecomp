@@ -838,6 +838,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/gpu2d.cpp
     src/gpu3d.cpp
     src/gpu3d_interp.cpp
+    src/gpu3d_queue.cpp
     src/gpu3d_gxstream.cpp
     src/title_patches.cpp
     src/title_settings.cpp
@@ -1958,6 +1959,15 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   ndsrecomp_test_stack(gpu3d_gxstream_test)
   add_test(NAME gpu3d_gxstream_test COMMAND gpu3d_gxstream_test)
 
+  find_package(Threads REQUIRED)
+  add_executable(gpu3d_queue_test tests/gpu3d_queue_test.cpp
+      src/gpu3d_queue.cpp
+      vendor/melonds/GPU3D.cpp vendor/melonds/GPU3D_Soft.cpp vendor/melonds/Savestate.cpp)
+  target_include_directories(gpu3d_queue_test PRIVATE src vendor/melonds)
+  target_link_libraries(gpu3d_queue_test PRIVATE Threads::Threads)
+  ndsrecomp_test_stack(gpu3d_queue_test)
+  add_test(NAME gpu3d_queue_test COMMAND gpu3d_queue_test)
+
   # Offline smooth_3d diagnosis of an NDS_GX_CMD_TRACE (not a test).
   add_executable(gx_interp_diag tests/gx_interp_diag.cpp
       src/gpu3d_gxstream.cpp
@@ -2097,6 +2107,22 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   target_link_libraries(savestate_test PRIVATE nds_armv4t nds_support)
   add_test(NAME savestate_test COMMAND savestate_test)
 
+  if(NDS_REGIONS)
+    find_package(Threads REQUIRED)
+    add_executable(spu_thread_test
+        tests/spu_thread_test.cpp
+        src/spu.cpp
+        src/dispatch_timing.cpp
+        src/emu_profile.cpp)
+    target_compile_definitions(spu_thread_test PRIVATE NDS_REGIONS=1)
+    target_include_directories(spu_thread_test PRIVATE
+        src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t
+        ${NDS_ARM_RECOMP_INCLUDE_DIRS})
+    target_link_libraries(spu_thread_test PRIVATE Threads::Threads)
+    add_test(NAME spu_thread_test COMMAND spu_thread_test)
+  endif()
+
   # Bit-exactness rail for the fused timed-access fast path (yjp.70 ph2 B):
   # sweeps every region boundary / width / seq / CPU / CP15 configuration
   # asserting the inline path == the retained reference implementations.
@@ -2184,6 +2210,7 @@ ndsrecomp_link_tomlpp(frontend_config_test)
       src/gpu2d.cpp
       src/gpu3d.cpp
       src/gpu3d_interp.cpp
+      src/gpu3d_queue.cpp
       src/gpu3d_gxstream.cpp
       src/dispatch_timing.cpp
       src/emu_profile.cpp

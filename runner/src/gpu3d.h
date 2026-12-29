@@ -182,6 +182,11 @@ bool nds_gpu3d_test_busy();
 // default, is the hardware. Emulation thread only.
 void nds_gpu3d_set_instant_geometry(bool enabled);
 bool nds_gpu3d_instant_geometry();
+// With instant geometry, runs the engine's commands on a thread of their own
+// (gpu3d_queue.h). Emulation stopped.
+void nds_gpu3d_set_geometry_thread(bool enabled);
+// Emulation thread, before another one looks at the engine: runs what is left.
+void nds_gpu3d_finish_geometry();
 // GXFIFO words straight from host memory, for instant geometry only. Returns
 // how many were taken: fewer than count once the FIFO stalls.
 uint32_t nds_gpu3d_send_words(const uint8_t* data, uint32_t count);

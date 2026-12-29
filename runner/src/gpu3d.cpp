@@ -4,6 +4,7 @@
 // the runner's own device models (io.cpp IRQ/DMA/stall, vram.cpp texture
 // slots). The vendored translation units are unmodified melonDS 1.0rc.
 
+#include "gpu3d_queue.h"
 #include "gpu3d.h"
 #include "gpu3d_interp.h"
 #include "frontend_window_size.h"
@@ -69,6 +70,23 @@ std::atomic<uint16_t> g_requested_output_width{0};
 std::atomic<uint16_t> g_requested_output_height{0};
 
 melonDS::NDS g_nds;
+
+// The geometry thread (gpu3d_queue.h). Whatever looks at the engine, or
+// changes it by other means than a command, calls geometry_sync() first.
+NdsGxQueue g_gx_queue{g_nds.GPU.GPU3D};
+uint64_t g_gx_queue_run = 0;  // the ARM9's time at the last nds_gpu3d_run
+void geometry_sync() {
+    if (!g_gx_queue.flowing()) return;
+    g_gx_queue.sync();
+    g_nds.GPU.GPU3D.Timestamp = g_gx_queue_run >> g_nds.ARM9ClockShift;
+}
+// What the engine tells the NDS after commands that left its FIFO empty.
+void geometry_signals() {
+    g_nds.CheckDMAs(0, 0x07);
+    const uint32_t mode = g_gx_queue.irq_mode();
+    if (mode == 1u || mode == 2u) g_nds.SetIRQ(0, melonDS::IRQ_GXFIFO);
+    else                          g_nds.ClearIRQ(0, melonDS::IRQ_GXFIFO);
+}
 #if defined(NDS_USE_NATIVE_GL)
 // Survives host renderer/HD-scale reconstruction; only guest reset/load or a
 // new guest render job replaces it.
@@ -576,6 +594,17 @@ void plume_drop_deferred_frame() {
     static uint64_t vblanks = 0;
     static NdsGpu3dProfile last{};
     if (++vblanks % 1800u != 0u) return;
+    if (g_gx_queue.threaded()) {
+        static NdsGxQueue::Stats was{};
+        const NdsGxQueue::Stats is = g_gx_queue.stats();
+        std::fprintf(stderr, "[gpu3d] geometry thread: %llu words a frame, "
+                             "%llu%% run by the emulation thread, %llu syncs a frame\n",
+                     (unsigned long long)((is.queued - was.queued) / 1800u),
+                     (unsigned long long)(100u * (is.inline_run - was.inline_run) /
+                                          std::max<uint64_t>(1u, is.queued - was.queued)),
+                     (unsigned long long)((is.syncs - was.syncs) / 1800u));
+        was = is;
+    }
     const NdsGpu3dProfile& now = g_gpu3d_profile;
     if (now.cpu3d_skipped != last.cpu3d_skipped ||
         now.cpu3d_on_demand != last.cpu3d_on_demand)
@@ -1098,6 +1127,7 @@ void nds_gpu3d_debug_history_reset() {
 
 void nds_gpu3d_state(NdsGxStateSnapshot* out) {
     if (!out) return;
+    geometry_sync();
     auto& g3 = g_nds.GPU.GPU3D;
     *out = {
         g3.GeometryEnabled ? 1u : 0u,
@@ -1186,6 +1216,7 @@ bool nds_gpu3d_run_trace_get(uint64_t count, NdsGxRunTraceEntry* out) {
 
 bool gpu3d_savestate_export(NdsGpu3dSaveState* out, std::string* error) {
     if (!out) return false;
+    geometry_sync();
     // GPU3D::DoSavestate waits for the software render thread before walking
     // its pointer-rich geometry graph. The compute path has no CPU worker but
     // can have an asynchronous readback; finish it before taking the device
@@ -1261,6 +1292,7 @@ bool gpu3d_savestate_validate(const NdsGpu3dSaveState& in,
 bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
                             std::string* error) {
     if (!gpu3d_savestate_validate(in, error)) return false;
+    geometry_sync();
     nds_gx_interp_reset();
 #if defined(NDS_USE_NATIVE_GL)
     g_capture_reference.Reset();
@@ -1330,10 +1362,12 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
 }
 
 void nds_gpu3d_set_arm9_clock_shift(unsigned shift) {
+    geometry_sync();
     g_nds.ARM9ClockShift = shift;
 }
 
 void nds_gpu3d_reset() {
+    geometry_sync();
 #if defined(NDS_USE_NATIVE_GL)
     g_capture_reference.Reset();
 #endif
@@ -1381,6 +1415,10 @@ uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width) {
     // guest poll loops (found via the gx_run/gx_write ring diff, SM64DS
     // 3D init at insn9=55.8M).
     g_nds.ARM9Timestamp = g_runtime_cycles;
+    uint32_t status;
+    if (addr == 0x04000600u && width == 4u && g_gx_queue.status(&status))
+        return status;
+    geometry_sync();
     switch (width) {
         case 1:  return g_nds.GPU.GPU3D.Read8(addr);
         case 2:  return g_nds.GPU.GPU3D.Read16(addr);
@@ -1391,28 +1429,13 @@ uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width) {
 namespace {
 bool g_instant_geometry = false;
 
-// After commands ran: the engine owes no guest time and is idle.
-void settle_timing(melonDS::GPU3D& g3) {
-    // Held for VBlank, the engine must still owe cycles: they are what moves
-    // the ARM9's clock while a full FIFO stalls it.
-    g3.CycleCount = g3.FlushRequest ? std::max(g3.CycleCount, 64) : 0;
-    g3.VertexPipeline = 0;
-    g3.NormalPipeline = 0;
-    g3.PolygonPipeline = 0;
-    g3.VertexSlotCounter = 0;
-    g3.VertexSlotsFree = 1;
-    if (g3.FlushRequest) return;
-    // Matrix stack, test and engine busy.
-    g3.GXStat &= ~((1u << 27) | (1u << 14) | 1u);
-}
-
 // Runs everything queued now, at no cost in guest time, and leaves the engine
 // idle. A pending SwapBuffers still holds what follows it until VBlank.
 void settle_geometry(melonDS::GPU3D& g3) {
     if (!g3.GeometryEnabled || g3.FlushRequest) return;
     if (g3.CmdPIPE.IsEmpty() && (g3.GXStat & (1u << 27)) == 0u) return;
     while (!g3.CmdPIPE.IsEmpty() && !g3.FlushRequest) g3.ExecuteCommand();
-    settle_timing(g3);
+    nds_gx_settle_timing(g3);
 }
 
 // The engine can run new commands as they come, past its FIFO.
@@ -1423,9 +1446,17 @@ bool geometry_idle(const melonDS::GPU3D& g3) {
 }  // namespace
 
 void nds_gpu3d_set_instant_geometry(bool enabled) {
+    geometry_sync();
     g_instant_geometry = enabled;
 }
 bool nds_gpu3d_instant_geometry() { return g_instant_geometry; }
+
+void nds_gpu3d_set_geometry_thread(bool enabled) {
+    geometry_sync();
+    g_gx_queue.set_threaded(enabled);
+    if (enabled) std::fprintf(stderr, "[gpu3d] geometry on its own thread\n");
+}
+void nds_gpu3d_finish_geometry() { geometry_sync(); }
 
 void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
     if (addr == 0x04000440u && width == 4u && value == 0u)
@@ -1436,11 +1467,21 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
     auto& g3 = g_nds.GPU.GPU3D;
     ++g_gx_write_trace_count;
     const bool fifo = width == 4u && addr - 0x04000400u < 0x40u;
+    // A command's own port: 0x440 to 0x5CB.
+    const bool port = width == 4u && !(addr & 3u) && addr - 0x04000440u < 0x18Cu;
+    if ((fifo || port) && g_instant_geometry && !g_runtime_deep_trace &&
+        g_gx_queue.threaded() && (g_gx_queue.flowing() || geometry_idle(g3)) &&
+        (fifo ? g_gx_queue.words(reinterpret_cast<const uint8_t*>(&value), 1u) == 1u
+              : g_gx_queue.port((addr & 0x1FCu) >> 2, value))) {
+        geometry_signals();
+        return;
+    }
+    geometry_sync();
     // Interactive play has nothing that reads the trace.
     if (!g_runtime_deep_trace) {
         if (fifo && g_instant_geometry && geometry_idle(g3)) {
             g3.RunGXFIFOWords(reinterpret_cast<const uint8_t*>(&value), 1u);
-            settle_timing(g3);
+            nds_gx_settle_timing(g3);
             return;
         }
         if (fifo) {
@@ -1479,14 +1520,12 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
     e.pipe_after = g3.CmdPIPE.Level();
 }
 
-uint32_t nds_gpu3d_send_words(const uint8_t* data, uint32_t count) {
-    g_nds.ARM9Timestamp = g_runtime_cycles;
+static uint32_t send_words_now(const uint8_t* data, uint32_t count) {
     auto& g3 = g_nds.GPU.GPU3D;
-    if (!g3.GeometryEnabled) return count;
     uint32_t done = 0u;
     if (g_instant_geometry && geometry_idle(g3)) {
         done = g3.RunGXFIFOWords(data, count);
-        settle_timing(g3);
+        nds_gx_settle_timing(g3);
     }
     for (uint32_t i = done; i < count; ++i) {
         if (nds_gxfifo_stalled()) return i;
@@ -1498,11 +1537,26 @@ uint32_t nds_gpu3d_send_words(const uint8_t* data, uint32_t count) {
     return count;
 }
 
+uint32_t nds_gpu3d_send_words(const uint8_t* data, uint32_t count) {
+    g_nds.ARM9Timestamp = g_runtime_cycles;
+    auto& g3 = g_nds.GPU.GPU3D;
+    if (!g3.GeometryEnabled) return count;
+    if (g_instant_geometry && g_gx_queue.threaded() &&
+        (g_gx_queue.flowing() || geometry_idle(g3))) {
+        const uint32_t queued = g_gx_queue.words(data, count);
+        if (queued) geometry_signals();
+        if (queued == count) return count;
+        geometry_sync();
+        return queued + send_words_now(data + queued * 4u, count - queued);
+    }
+    return send_words_now(data, count);
+}
 uint32_t nds_gpu3d_command_batch(uint32_t source, uint32_t words,
                                uint32_t offset, uint32_t count, bool stop_on_stall) {
 #if defined(NDS_GX_COMMAND_CACHE)
     using namespace melonDS::CommandBatch;
     if (!count) return 0;
+    geometry_sync();
     auto& gpu = g_nds.GPU.GPU3D;
     g_nds.ARM9Timestamp = g_runtime_cycles;
     if (!gpu.GeometryEnabled) return count;
@@ -1547,6 +1601,7 @@ const char* nds_gpu3d_command_batch_json() {
 }
 
 void nds_gpu3d_set_power(uint16_t powcnt1) {
+    geometry_sync();
     // Plume: only plume_render_frame needs the main thread.
 #if !defined(NDS_USE_PLUME)
     if (nds_cpu_render_on_worker()) {
@@ -1559,6 +1614,8 @@ void nds_gpu3d_set_power(uint16_t powcnt1) {
 
 void nds_gpu3d_run(unsigned long long arm9_cycles) {
     g_nds.ARM9Timestamp = arm9_cycles;
+    g_gx_queue_run = arm9_cycles;
+    if (g_gx_queue.flowing()) return;  // idle, to the guest
     auto& g3 = g_nds.GPU.GPU3D;
     if (g_instant_geometry) settle_geometry(g3);
     const uint32_t stat_before = g3.GXStat;
@@ -1595,22 +1652,32 @@ void nds_gpu3d_run(unsigned long long arm9_cycles) {
 }
 
 int32_t nds_gpu3d_cycles_to_run() {
+    if (g_gx_queue.flowing()) return 0;
     return g_nds.GPU.GPU3D.CyclesToRunFor();
 }
 
 bool nds_gpu3d_test_busy() {
+    if (g_gx_queue.flowing()) return false;
     return (g_nds.GPU.GPU3D.GXStat & 1u) != 0u;
 }
 
 void nds_gpu3d_check_fifo_dma() {
+    if (g_gx_queue.flowing()) { g_nds.CheckDMAs(0, 0x07); return; }
     g_nds.GPU.GPU3D.CheckFIFODMA();
 }
 
 void nds_gpu3d_check_fifo_irq() {
+    if (g_gx_queue.flowing()) {
+        const uint32_t mode = g_gx_queue.irq_mode();
+        if (mode == 1u || mode == 2u) g_nds.SetIRQ(0, melonDS::IRQ_GXFIFO);
+        else                          g_nds.ClearIRQ(0, melonDS::IRQ_GXFIFO);
+        return;
+    }
     g_nds.GPU.GPU3D.CheckFIFOIRQ();
 }
 
 void nds_gpu3d_vcount144() {
+    geometry_sync();
     // Plume: only plume_render_frame needs the main thread.
 #if !defined(NDS_USE_PLUME)
     if (nds_cpu_render_on_worker()) {
@@ -1729,6 +1796,7 @@ static Gx3dFrame count_3d_frame() {
 }
 
 void nds_gpu3d_mark_interp() {
+    geometry_sync();
     nds_gx_interp_mark();
 }
 
@@ -1758,6 +1826,7 @@ static FILE* gx_command_trace_file() {
 }
 
 void nds_gpu3d_vblank() {
+    geometry_sync();
     gx_command_trace_file();
     const Gx3dFrame frame = count_3d_frame();
     auto& g3 = g_nds.GPU.GPU3D;
@@ -1792,6 +1861,7 @@ void nds_gpu3d_vblank() {
 }
 
 void nds_gpu3d_vcount215() {
+    geometry_sync();
     // Plume: only plume_render_frame needs the main thread.
 #if !defined(NDS_USE_PLUME)
     if (nds_cpu_render_on_worker()) {
@@ -1991,6 +2061,7 @@ bool nds_gpu3d_request_output_width(uint16_t width) {
 }
 
 void nds_gpu3d_set_guest_wide_projection(bool enabled) {
+    geometry_sync();
     g_nds.GPU.GPU3D.SetGuestWideProjection(enabled);
 }
 
@@ -2085,6 +2156,7 @@ uint16_t nds_gpu3d_render_xpos() {
 }
 
 void nds_gpu3d_start_frame() {
+    geometry_sync();
     // A no-op frame-start must not rendezvous before any CPU work can overlap
     // Swap. Only the actual renderer/readback operations require the GL owner.
     if (nds_cpu_render_on_worker() &&
@@ -2130,6 +2202,7 @@ void nds_gpu3d_start_frame() {
 
 bool nds_gpu3d_texture_page_capture(uint32_t page, uint32_t tex_lo, uint32_t tex_size,
                                     uint32_t pal_lo, uint32_t pal_size) {
+    geometry_sync();
     auto& g3 = g_nds.GPU.GPU3D;
     if (!tex_size && !pal_size) {
         if (page == 0 || page >= melonDS::kTexPages) return false;
@@ -2147,6 +2220,7 @@ bool nds_gpu3d_texture_page_capture(uint32_t page, uint32_t tex_lo, uint32_t tex
 bool nds_gpu3d_texture_page_set(uint32_t page, uint32_t tex_lo, const uint8_t* tex,
                                 uint32_t tex_size, uint32_t pal_lo, const uint8_t* pal,
                                 uint32_t pal_size) {
+    geometry_sync();
     static uint8_t texture[512 * 1024];
     static uint8_t palette[128 * 1024];
     if (tex_lo > sizeof texture || tex_size > sizeof texture - tex_lo ||

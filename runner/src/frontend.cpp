@@ -2733,10 +2733,16 @@ uint8_t requested_internal_scale_for(const FrontendPresentation& presentation,
     const bool across = lines_w < content_w &&
                         static_cast<long long>(rect.w) * lines_h >
                         static_cast<long long>(rect.h) * lines_w;
-    return nds_auto_internal_scale(across ? rect.w : rect.h,
-                                   across ? lines_w : lines_h, options.scaling,
-                                   options.resolution_scale,
-                                   kNdsMaxInternalScale);
+    const uint8_t scale = nds_auto_internal_scale(
+        across ? rect.w : rect.h, across ? lines_w : lines_h, options.scaling,
+        options.resolution_scale, kNdsMaxInternalScale);
+#if defined(NDS_USE_PLUME)
+    // Plume's raster takes its size from the percentage. Here 1 would mean no
+    // raster at all: the CPU draws the 3D, far slower than a small raster.
+    return std::max<uint8_t>(scale, 2u);
+#else
+    return scale;
+#endif
 }
 
 // A DS-space sub-rect of a window's content, mapped into drawable pixels.
@@ -4047,6 +4053,7 @@ struct OwnedPresentationFrame {
     // hd_screen: the one nds_gpu2d_set_hd_screen last set, which the
     // presenter set while the producer was joined.
     void Capture(const NdsFrontendOptions& options, bool gl_top, int screen) {
+        nds_gpu3d_finish_geometry();
         valid=false; gl={}; pcm.clear(); has_fixed=false; hd_screen=screen;
         powered_off=nds_powered_off();
         if (powered_off || nds_gpu3d_compute_runtime_failed()) return;
@@ -4092,13 +4099,7 @@ struct OwnedPresentationFrame {
                 gl.direct.raster_params=raster.data();
             }
         }
-        gl.has_hd=nds_gpu2d_hd_frame_peek(&gl.hd);
-        if (gl.has_hd) {
-            const size_t count=size_t(gl.hd.width)*192u*2u;
-            hd_top.assign(gl.hd.top_pixels,gl.hd.top_pixels+count);
-            hd_below.assign(gl.hd.below_pixels,gl.hd.below_pixels+count);
-            gl.hd.top_pixels=hd_top.data(); gl.hd.below_pixels=hd_below.data();
-        }
+        gl.has_hd=nds_gpu2d_hd_frame_take(&gl.hd,&hd_top,&hd_below);
         gl.native_texture=nds_gpu3d_compute_output_texture();
         gl.hires_texture=nds_gpu3d_compute_output_texture_hires();
         gl.scale=nds_gpu3d_internal_scale();
@@ -6576,6 +6577,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 throw std::runtime_error("main GL context unavailable during native borrow");
         });
         std::fprintf(stderr,"[sdl] CPU/render handoff (%s): worker simulation+PCM, main presentation; one completed-frame presentation/PCM latency\n",backend.c_str());
+        // A core to spare for the sound (NDS_SPU_THREAD=0 turns it off).
+        const char* spu_thread=std::getenv("NDS_SPU_THREAD");
+        if (!spu_thread || std::strcmp(spu_thread,"0")!=0) nds_spu_set_threaded(true);
+        // And for the 3D engine's commands (NDS_GEOMETRY_THREAD=0).
+        const char* gx_thread=std::getenv("NDS_GEOMETRY_THREAD");
+        if (!gx_thread || std::strcmp(gx_thread,"0")!=0) nds_gpu3d_set_geometry_thread(true);
     } else if (handoff_forced) {
         std::fprintf(stderr,"[sdl] CPU/render handoff unavailable for selected title/renderer/features; serial fallback\n");
     }

@@ -211,6 +211,10 @@ public:
     // the words taken, fewer than count when a SwapBuffers came up; what
     // followed it in its word is queued.
     u32 RunGXFIFOWords(const u8* data, u32 count) noexcept;
+    // The same, and one write to a command's port, without telling the NDS
+    // (FIFO IRQ and DMA): the caller does, so another thread may run them.
+    u32 RunQueuedWords(const u8* data, u32 count) noexcept;
+    void RunQueuedCommand(u32 command, u32 val) noexcept;
     void WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept;
     ProjectionCache NativeProjectionCache;
     void ProjectVertex(Vertex* vertex) noexcept;

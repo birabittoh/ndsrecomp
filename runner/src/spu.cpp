@@ -3,9 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "savestate.h"
 #include "state.h"
@@ -38,6 +43,16 @@ constexpr int16_t kPsg[8][8] = {
     {-0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF, 0x7FFF},
     {-0x7FFF,-0x7FFF,-0x7FFF,-0x7FFF,-0x7FFF,-0x7FFF,-0x7FFF,-0x7FFF}
 };
+
+// Set, under the mixer's lock, while its own thread is mixing.
+bool g_mixing_on_worker = false;
+
+uint32_t sample_word(uint32_t addr) {
+    uint32_t value = 0;
+    if (bus_arm7_ram_peek32(addr, &value)) return value;
+    // Not RAM: the bus belongs to the emulation thread.
+    return g_mixing_on_worker ? 0u : bus_device_read32(7, addr);
+}
 
 struct Channel {
     uint32_t num = 0;
@@ -89,7 +104,7 @@ struct Channel {
         for (uint32_t i = 0; i < burst; i += 4) {
             uint32_t value = 0;
             if (src + source_offset >= 0x00004000u)
-                value = bus_device_read32(7, src + source_offset);
+                value = sample_word(src + source_offset);
             std::memcpy(&fifo[fifo_write], &value, 4);
             source_offset += 4;
             fifo_write = (fifo_write + 4) & 0x1Fu;
@@ -477,9 +492,130 @@ void write32(uint32_t addr, uint32_t value) {
     if (addr == 0x0400051Cu) { g_capture[1].set_length(value & 0xFFFFu); return; }
 }
 
+// ── The mixer's thread ─────────────────────────────────────────────────
+// Everything above belongs to whoever holds `lock`. The emulation thread
+// counts the output frames that are due in `queued`; the worker mixes them in
+// short turns, and sync() mixes the rest on the caller, so nobody waits for a
+// thread to wake up: at most for the worker's current turn.
+struct Mixer {
+    std::recursive_mutex lock;
+    std::atomic<uint64_t> queued{0};
+    std::atomic<uint64_t> mixed{0};
+    std::atomic<bool> threaded{false};
+    std::thread thread;
+    std::mutex wake_lock;
+    std::condition_variable wake;
+    std::atomic<bool> stop{false};
+    std::atomic<bool> asleep{false};
+    ~Mixer() { end(); }
+    void end() {
+        if (!thread.joinable()) return;
+        {
+            std::lock_guard<std::mutex> hold(wake_lock);
+            stop.store(true);
+        }
+        wake.notify_all();
+        thread.join();
+        stop.store(false);
+        threaded.store(false);
+    }
+};
+Mixer g_mixer;
+
+constexpr uint64_t kWakeFrames = 32;  // about a millisecond
+constexpr uint32_t kTurnFrames = 8;
+
+bool capturing() { return ((g_capture[0].cnt | g_capture[1].cnt) & 0x80u) != 0u; }
+uint64_t mixer_pending() {
+    return g_mixer.queued.load(std::memory_order_acquire) -
+           g_mixer.mixed.load(std::memory_order_relaxed);
+}
+
+// Lock held.
+void mix_due(uint64_t most) {
+    for (; most && mixer_pending(); --most) {
+        mix();
+        g_mixer.mixed.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void mixer_main() {
+    Mixer& m = g_mixer;
+    while (!m.stop.load()) {
+        bool more = false;
+        {
+            std::lock_guard<std::recursive_mutex> hold(m.lock);
+            if (!capturing()) {
+                g_mixing_on_worker = true;
+                mix_due(kTurnFrames);
+                g_mixing_on_worker = false;
+                more = mixer_pending() != 0u;
+            }
+        }
+        if (more) {
+            std::this_thread::yield();
+            continue;
+        }
+        std::unique_lock<std::mutex> hold(m.wake_lock);
+        m.asleep.store(true);
+        // Bounded, so that a wake-up missed costs a few frames, not the sound.
+        m.wake.wait_for(hold, std::chrono::milliseconds(4), [&] {
+            return m.stop.load() || mixer_pending() >= kWakeFrames;
+        });
+        m.asleep.store(false);
+    }
+}
+
+// Emulation thread: `frames` more are due.
+void mix_later(uint64_t frames) {
+    Mixer& m = g_mixer;
+    if (!m.threaded.load(std::memory_order_relaxed)) {
+        while (frames--) mix();
+        return;
+    }
+    m.queued.fetch_add(frames, std::memory_order_release);
+    if (capturing()) {
+        std::lock_guard<std::recursive_mutex> hold(m.lock);
+        mix_due(UINT64_MAX);
+    } else if (mixer_pending() >= kWakeFrames && m.asleep.load()) {
+        { std::lock_guard<std::mutex> hold(m.wake_lock); }
+        m.wake.notify_one();
+    }
+}
+
+// Holds the unit, with nothing left to mix.
+struct Synced {
+    std::unique_lock<std::recursive_mutex> hold{g_mixer.lock, std::defer_lock};
+    Synced() {
+        if (!g_mixer.threaded.load(std::memory_order_relaxed)) return;
+        hold.lock();
+        mix_due(UINT64_MAX);
+    }
+};
+
 } // namespace
 
+NdsSpuPause::NdsSpuPause() { g_mixer.lock.lock(); }
+NdsSpuPause::~NdsSpuPause() { g_mixer.lock.unlock(); }
+
+void nds_spu_set_threaded(bool enabled) {
+#if defined(NDS_REGIONS)
+    if (enabled == g_mixer.thread.joinable()) return;
+    if (enabled) {
+        g_mixer.threaded.store(true);
+        g_mixer.thread = std::thread(mixer_main);
+        std::fprintf(stderr, "[spu] mixing on its own thread\n");
+        return;
+    }
+    { const Synced synced; }
+    g_mixer.end();
+#else
+    (void)enabled;
+#endif
+}
+
 void nds_spu_reset() {
+    const Synced synced;
     for (uint32_t i = 0; i < g_channel.size(); ++i) {
         g_channel[i] = Channel{};
         g_channel[i].num = i;
@@ -492,17 +628,20 @@ void nds_spu_reset() {
 }
 
 void nds_spu_stop() {
+    const Synced synced;
     g_output.fill(0);
     g_output_read = g_output_write = g_output_count = 0;
 }
 
 uint32_t nds_spu_read(uint32_t addr, uint32_t width) {
+    const Synced synced;
     if (width == 1) return read8(addr);
     if (width == 2) return read16(addr);
     return read32(addr);
 }
 
 void nds_spu_write(uint32_t addr, uint32_t value, uint32_t width) {
+    const Synced synced;
     if (width == 1) write8(addr, static_cast<uint8_t>(value));
     else if (width == 2) write16(addr, static_cast<uint16_t>(value));
     else write32(addr, value);
@@ -515,7 +654,8 @@ void nds_tick_spu(uint64_t system_cycles) {
     // cycle rendezvous grid the overwhelming majority of calls are no-ops.
     if (g_mix_count >= due) return;
     NdsEmuScope emu_region(NDS_EMU_SPU);
-    while (g_mix_count < due) { mix(); ++g_mix_count; }
+    mix_later(due - g_mix_count);
+    g_mix_count = due;
 }
 
 namespace {
@@ -537,10 +677,10 @@ bool nds_spu_catchup(uint32_t system_cycles) {
         owed, owed - system_cycles, std::memory_order_relaxed));
     NdsEmuScope emu_region(NDS_EMU_SPU);
     g_catchup_carry_cycles += system_cycles;
-    for (; g_catchup_carry_cycles >= 1024u; g_catchup_carry_cycles -= 1024u) {
-        mix();
-        g_catchup_frames.fetch_add(1, std::memory_order_relaxed);
-    }
+    const uint64_t frames = g_catchup_carry_cycles / 1024u;
+    g_catchup_carry_cycles %= 1024u;
+    mix_later(frames);
+    g_catchup_frames.fetch_add(frames, std::memory_order_relaxed);
     return true;
 }
 
@@ -550,6 +690,7 @@ uint64_t nds_spu_catchup_frames() {
 
 uint32_t nds_spu_read_output(int16_t* stereo, uint32_t frames) {
     if (!stereo) return 0;
+    const Synced synced;
     const uint32_t take = std::min(frames, g_output_count);
     for (uint32_t i = 0; i < take; ++i) {
         stereo[i*2] = g_output[g_output_read*2];
@@ -561,16 +702,19 @@ uint32_t nds_spu_read_output(int16_t* stereo, uint32_t frames) {
 }
 
 uint64_t nds_spu_debug_output_produced() {
+    const Synced synced;
     return g_debug_output_produced;
 }
 
 uint64_t nds_spu_debug_output_oldest() {
+    const Synced synced;
     return g_debug_output_produced > kDebugOutputFrames
         ? g_debug_output_produced - kDebugOutputFrames : 0u;
 }
 
 uint32_t nds_spu_debug_copy_output(uint64_t start, int16_t* stereo,
                                    uint32_t frames) {
+    const Synced synced;
     if (!stereo || start < nds_spu_debug_output_oldest() ||
         start >= g_debug_output_produced)
         return 0;
@@ -587,6 +731,7 @@ uint32_t nds_spu_debug_copy_output(uint64_t start, int16_t* stereo,
 
 bool spu_savestate_export(NdsSpuSaveState* out) {
     if (!out) return false;
+    const Synced synced;
     *out = NdsSpuSaveState{};
     for (size_t i = 0; i < g_channel.size(); ++i) {
         const Channel& src = g_channel[i];
@@ -684,6 +829,7 @@ bool spu_savestate_validate(const NdsSpuSaveState& in, std::string* error) {
 
 bool spu_savestate_import(const NdsSpuSaveState& in, std::string* error) {
     if (!spu_savestate_validate(in, error)) return false;
+    const Synced synced;
     for (size_t i = 0; i < g_channel.size(); ++i) {
         const NdsSpuChannelSaveState& src = in.channel[i];
         Channel dst{};

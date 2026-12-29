@@ -2992,6 +2992,22 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
         (256 - g_adaptive_hud_center_width) / 2;
     const int hud_center_right =
         hud_center_left + g_adaptive_hud_center_width;
+    // Where no layer has a pixel the answer is the backdrop, the same all
+    // along the line: most of a frame whose picture is the 3D, which the
+    // presenter puts in. Only without windows (one mask everywhere) and
+    // without a CPU 3D line.
+    const bool plain = !composited_3d &&
+        !(window_state.dispcnt & NDS_GPU2D_DISPCNT_WINDOW_ENABLE_MASK);
+    const uint32_t plain_meta = plain ? hd_meta(backdrop, 0x3Fu) : 0u;
+    uint32_t plain_color = 0u;
+    if (plain && !c.metadata_only) {
+        plain_color = compose(u, backdrop, backdrop, true);
+        if (mbmode == 1u)
+            plain_color = brighten(plain_color, mb, 0u);
+        else if (mbmode == 2u)
+            plain_color = darken(plain_color, mb, 15u);
+        plain_color = to_rgb32(plain_color);
+    }
     for (int x = 0; x < output_width; ++x) {
         Pixel top = backdrop;
         Pixel below = backdrop;
@@ -3020,6 +3036,27 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
             }
         } else if (x >= extra && x < extra + 256) {
             hud_x = x - extra;
+        }
+        if (plain && !obj[x].valid) {
+            uint16_t any = 0;
+            if (hud_x >= 0)
+                for (size_t i = 0; i < hud_bg_count; ++i)
+                    any |= hud_bg_lines[i].color[hud_x];
+            if (!(any & 0x8000u)) {
+                if (emit_hd) {
+                    const size_t o = (static_cast<size_t>(y) * output_width +
+                                      x) * 2u;
+                    g_hd_top_pixels[o] = g_hd_below_pixels[o] =
+                        backdrop.color;
+                    g_hd_top_pixels[o + 1] = g_hd_below_pixels[o + 1] =
+                        plain_meta;
+                }
+                if (!c.metadata_only) {
+                    dst[x] = plain_color;
+                    if (fixed_layer && hud_x >= 0) fixed_layer[hud_x] = 0u;
+                }
+                continue;
+            }
         }
         // Rectangular windows use the same native coordinate as the HUD
         // source. In the 3D-only widened margins there is no native 2D
@@ -3452,10 +3489,8 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     if (emit_hd) {
         const size_t needed =
             static_cast<size_t>(output_width) * 192u * 2u;
-        if (g_hd_top_pixels.size() != needed) {
-            g_hd_top_pixels.resize(needed);
-            g_hd_below_pixels.resize(needed);
-        }
+        g_hd_top_pixels.resize(needed);
+        g_hd_below_pixels.resize(needed);
     }
     // Fixed-size layers: only the masked BGs that are on (and the OBJs when
     // asked for). Any alpha blend with the rest of the stack splits exactly
@@ -3586,6 +3621,19 @@ bool nds_gpu2d_hd_frame_peek(NdsGpu2dHdFrame* out) {
     drain_pool(NDS_GPU2D_FENCE_PRESENT);
     if (!out || !g_hd_frame_valid || !g_hd_frame.top_pixels) return false;
     *out = g_hd_frame;
+    return true;
+}
+
+bool nds_gpu2d_hd_frame_take(NdsGpu2dHdFrame* out, std::vector<uint32_t>* top,
+                             std::vector<uint32_t>* below) {
+    if (!nds_gpu2d_hd_frame_peek(out)) return false;
+    top->swap(g_hd_top_pixels);
+    below->swap(g_hd_below_pixels);
+    out->top_pixels = top->data();
+    out->below_pixels = below->data();
+    // What came back is an older frame, or nothing: the next one is composed
+    // over every pixel of it.
+    g_hd_frame_valid = false;
     return true;
 }
 

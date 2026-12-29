@@ -25,6 +25,7 @@
 #include "region_runtime.h"
 void runtime_region_map_changed();  // runtime_arm.cpp
 #endif
+#include "spu.h"
 #include "state.h"
 #if defined(NDS_ARM9_DYNARMIC)
 #include "arm9_native.h"
@@ -951,6 +952,8 @@ void region_sync_page(const CodeTrack* track, uint32_t index) {
 }
 
 void region_map_refresh() {
+    // The mixer's thread reads the table (bus_arm7_ram_peek32).
+    const NdsSpuPause mixer_paused;
     for (const RegionWindow& w : g_region_windows) {
         std::fill_n(&g_region_rd[w.cpu][w.base >> kReadShift],
                     w.size >> kReadShift, nullptr);
@@ -1568,6 +1571,22 @@ extern "C" void bus_write_u8_slow(uint32_t addr, uint8_t val) {
         nds_wifi_write(addr, val, 1, (nds_powercontrol7() & 2u) != 0u);
     else if (is_io(addr)) io_write(addr, val, 1);
     else unmapped(addr, true, 1, val);
+}
+
+bool bus_arm7_ram_peek32(uint32_t addr, uint32_t* value) {
+#if defined(NDS_REGIONS)
+    addr &= ~3u;
+    if (addr - 0x02000000u >= 0x02000000u) return false;
+    const uint8_t* const page = g_region_rd[NDS_ARM7][addr >> 14u];
+    if (!page) return false;
+    std::memcpy(value, reinterpret_cast<const uint8_t*>(
+                           reinterpret_cast<uintptr_t>(page) + addr), 4);
+    return true;
+#else
+    (void)addr;
+    (void)value;
+    return false;
+#endif
 }
 
 uint32_t bus_device_read32(int cpu, uint32_t addr) {

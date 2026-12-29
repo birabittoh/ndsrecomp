@@ -139,6 +139,9 @@ uint8_t bus_debug_read8(int cpu, uint32_t addr);
 // memory view for the duration of the transfer and still feed the always-on
 // bus ring, independent of which CPU the scheduler last loaded.
 uint32_t bus_device_read32(int cpu, uint32_t addr);
+// A word of the RAM the ARM7 sees, from any thread and with no side effects.
+// False for anything else, and in builds without the regions' page tables.
+bool bus_arm7_ram_peek32(uint32_t addr, uint32_t* value);
 void bus_device_write32(int cpu, uint32_t addr, uint32_t value);
 void bus_device_write16(int cpu, uint32_t addr, uint16_t value);
 // Overlay bytes onto the loaded ARM9 BIOS image (direct boot on a

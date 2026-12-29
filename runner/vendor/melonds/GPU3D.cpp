@@ -3250,6 +3250,23 @@ void GPU3D::WriteToGXFIFO(u32 val) noexcept
 
 u32 GPU3D::RunGXFIFOWords(const u8* data, u32 count) noexcept
 {
+    const u32 taken = RunQueuedWords(data, count);
+    CheckFIFODMA();
+    CheckFIFOIRQ();
+    return taken;
+}
+
+void GPU3D::RunQueuedCommand(u32 command, u32 val) noexcept
+{
+    HostFIFOWrites++;
+    HostFIFOExecuted++;
+    if (command == 0x11 || command == 0x12) NumPushPopCommands++;
+    else if (command >= 0x70 && command <= 0x72) NumTestCommands++;
+    ExecuteEntry(MakeCmdFIFOEntry(command, val));
+}
+
+u32 GPU3D::RunQueuedWords(const u8* data, u32 count) noexcept
+{
     u32 taken = 0;
     while (taken < count && !FlushRequest)
     {
@@ -3303,8 +3320,6 @@ u32 GPU3D::RunGXFIFOWords(const u8* data, u32 count) noexcept
         }
     }
 
-    CheckFIFODMA();
-    CheckFIFOIRQ();
     return taken;
 }
 

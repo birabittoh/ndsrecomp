@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 // ---- Threaded scanline rendering -----------------------------------------
 // Per-scanline rendering can run on worker threads driven from a per-line
@@ -192,6 +193,10 @@ bool nds_gpu2d_hd_frame(NdsGpu2dHdFrame* out);
 // Same snapshot without the consumption counter bump, for observers (the
 // presented-frame digest ring) that must not look like a presenter.
 bool nds_gpu2d_hd_frame_peek(NdsGpu2dHdFrame* out);
+// The same, and the caller keeps the surfaces: they trade places with `top`
+// and `below`, which the next frame is composed into. Once a frame.
+bool nds_gpu2d_hd_frame_take(NdsGpu2dHdFrame* out, std::vector<uint32_t>* top,
+                             std::vector<uint32_t>* below);
 // Main presenter consumed an already owned snapshot. Does not inspect/drain
 // live compositor state; callers serialize profile queries at a CPU join.
 void nds_gpu2d_note_owned_hd_presented();

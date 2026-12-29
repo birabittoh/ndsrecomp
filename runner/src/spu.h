@@ -15,6 +15,22 @@ uint32_t nds_spu_read(uint32_t addr, uint32_t width);
 void nds_spu_write(uint32_t addr, uint32_t value, uint32_t width);
 void nds_tick_spu(uint64_t system_cycles);
 
+// Mixes on a thread of its own, a fraction of a millisecond behind. Whatever
+// looks at the unit (its registers, the output, a savestate) first mixes what
+// is due, so the guest and the host see what they would without it. While
+// sound capture writes to RAM the mixing stays on the emulation thread. Does
+// nothing without NDS_REGIONS. Emulation stopped.
+void nds_spu_set_threaded(bool enabled);
+
+// Keeps the mixer's thread out while it exists.
+class NdsSpuPause {
+public:
+    NdsSpuPause();
+    ~NdsSpuPause();
+    NdsSpuPause(const NdsSpuPause&) = delete;
+    NdsSpuPause& operator=(const NdsSpuPause&) = delete;
+};
+
 // Real-time audio catch-up. While emulation runs below real time, the
 // frontend sets how many output frames the host device is short of
 // (nds_spu_set_catchup_owed, replacing the previous amount). A title hook in
