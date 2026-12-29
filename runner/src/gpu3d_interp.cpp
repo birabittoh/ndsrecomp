@@ -64,6 +64,7 @@ void show_blend(GPU3D& gpu3d, NdsGxInterpTarget target, Polygon* const* list,
     std::copy_n(list, count, gpu3d.RenderPolygonRAM.begin());
     gpu3d.RenderNumPolygons = count;
     gpu3d.RenderFrameIdentical = false;
+    ++gpu3d.RenderListSerial;
     s.showing_blend = true;
 }
 
@@ -77,6 +78,7 @@ void nds_gx_interp_show_real(GPU3D& gpu3d) {
     std::copy_n(s.real.begin(), s.real_count, gpu3d.RenderPolygonRAM.begin());
     gpu3d.RenderNumPolygons = static_cast<uint32_t>(s.real_count);
     gpu3d.RenderFrameIdentical = false;
+    ++gpu3d.RenderListSerial;
     s.showing_blend = false;
 }
 

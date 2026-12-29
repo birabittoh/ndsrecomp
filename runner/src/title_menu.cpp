@@ -9,6 +9,7 @@ struct State {
     std::mutex mutex;
     std::vector<NdsTitleMenuRow> rows;
     std::vector<NdsTitleMenuRequest> requests;
+    bool read = false;
 };
 
 State& state() {
@@ -21,6 +22,7 @@ State& state() {
 std::vector<NdsTitleMenuRow> nds_title_menu_rows() {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    s.read = true;
     return s.rows;
 }
 
@@ -40,6 +42,12 @@ void nds_title_menu_publish(std::vector<NdsTitleMenuRow> rows) {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     s.rows = std::move(rows);
+}
+
+bool nds_title_menu_rows_read() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return std::exchange(s.read, false);
 }
 
 std::vector<NdsTitleMenuRequest> nds_title_menu_take_requests() {

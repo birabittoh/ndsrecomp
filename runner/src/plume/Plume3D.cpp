@@ -92,6 +92,15 @@ constexpr RenderFormat kDepthCopyFormat = RenderFormat::R32_FLOAT;
 constexpr RenderFormat kDepthFormat = RenderFormat::D32_FLOAT_S8_UINT;
 constexpr RenderFormat kOutputFormat = RenderFormat::R8G8B8A8_UNORM;
 constexpr uint32_t kSlots = 2;
+// Whether an image that comes again with only its registers (fog, outlines,
+// clear colour) or its textures changed stays as it is, once. A game drawing at
+// 30 often sets those for its next image while the last one is still up, and
+// drawing that again costs a slow GPU a whole image for a 60th of a second.
+#if defined(__SWITCH__)
+constexpr bool kHoldRepeats = true;
+#else
+constexpr bool kHoldRepeats = false;
+#endif
 // How the final pass gets the depth its edges and fog need: from a colour
 // target written beside the others, or from the depth target itself, which
 // saves writing 4 bytes per pixel drawn. The second is only used where it was
@@ -336,8 +345,14 @@ struct Renderer {
         uint32_t page_generation = 0;
         uint32_t render_width = 0;
         GxConfig config{};
+        uint32_t serial = 0;
     } drawn;
     uint64_t reused = 0;
+    bool hold_repeats = kHoldRepeats;
+    bool held = false;  // `drawn` was kept over a change: the next one draws
+    // Since the last log_gpu_times: repeats kept, of them with other textures,
+    // and the same list drawn again all the same.
+    uint32_t held_count = 0, held_textures = 0, redrawn = 0;
     bool depth_copy = true;
     NdsGpuSums times;
     std::chrono::steady_clock::time_point times_since = std::chrono::steady_clock::now();
@@ -1502,6 +1517,8 @@ bool nds_plume3d_start(const std::string& pipeline_cache_path) {
     };
     const char* debug_textures = std::getenv("NDS_PLUME_DEBUG_TEXTURES");
     r->debug_textures = debug_textures && *debug_textures && std::strcmp(debug_textures, "0") != 0;
+    const char* hold = std::getenv("NDS_HOLD_REPEATS");
+    if (hold && *hold) r->hold_repeats = std::strcmp(hold, "0") != 0;
     const char* read_depth = std::getenv("NDS_PLUME_READ_DEPTH");
     r->depth_copy = !(read_depth && *read_depth ? std::strcmp(read_depth, "0") != 0
                                                 : kReadDepthTarget);
@@ -1836,12 +1853,21 @@ bool ensure_capture_outputs(Renderer& r) {
 bool same_frame(const Renderer& r, const Renderer::Drawn& now, const melonDS::GPU3D& g3) {
     const Renderer::Drawn& was = r.drawn;
     // Only the real list: smooth_3d puts its own images in between.
-    return r.valid && r.targets.output && g3.RenderFrameIdentical && !r.debug_textures &&
+    return r.valid && r.targets.output && !r.held && g3.RenderFrameIdentical && !r.debug_textures &&
            g_capture_state.load() != 1 && now.list == g3.RenderPolygonRAM.data() &&
            was.list == now.list && was.count == now.count && was.textures == now.textures &&
            was.pages == now.pages && was.page_generation == now.page_generation &&
            was.render_width == now.render_width &&
            std::memcmp(&was.config, &now.config, sizeof(now.config)) == 0;
+}
+
+// The polygons on the raster are this frame's, whatever else changed.
+bool same_list(const Renderer& r, const Renderer::Drawn& now, const melonDS::GPU3D& g3) {
+    const Renderer::Drawn& was = r.drawn;
+    return r.valid && r.targets.output && !r.debug_textures && g_capture_state.load() != 1 &&
+           now.list == g3.RenderPolygonRAM.data() && was.list == now.list &&
+           was.serial == now.serial && was.count == now.count &&
+           was.render_width == now.render_width;
 }
 
 void log_gpu_times(Renderer& r, const melonDS::GPU3D& g3) {
@@ -1851,13 +1877,15 @@ void log_gpu_times(Renderer& r, const melonDS::GPU3D& g3) {
     if (elapsed < 10000.0) return;
     const uint32_t frames = r.times.frames;
     std::fprintf(stderr, "[gpu] 3D %ux%u, %.1f/s, %.0f polygons, edges %s, fog %s, %s: "
-                         "polygons %.2f ms, final %.2f ms\n",
+                         "polygons %.2f ms, final %.2f ms; repeats kept %u (%u with other "
+                         "textures), drawn again %u\n",
                  r.targets.width, r.targets.height, frames * 1000.0 / elapsed,
                  frames ? double(r.timed_polygons) / frames : 0.0,
                  (g3.RenderDispCnt & (1u << 5)) ? "on" : "off",
                  (g3.RenderDispCnt & (1u << 7)) ? "on" : "off",
                  r.num_polys > 0 && r.polygons[0].poly->WBuffer ? "W" : "Z",
-                 r.times.mean(0), r.times.mean(1));
+                 r.times.mean(0), r.times.mean(1), r.held_count, r.held_textures, r.redrawn);
+    r.held_count = r.held_textures = r.redrawn = 0;
     r.times = {};
     r.timed_polygons = 0;
     r.times_since = Clock::now();
@@ -1896,12 +1924,23 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
     }
 
     Renderer::Drawn now{polygons, count, texture_generation, g3.TexPageData.get(),
-                        g3.TexPageGeneration, g3.GetShownWidth(), {}};
+                        g3.TexPageGeneration, g3.GetShownWidth(), {},
+                        g3.RenderListSerial};
     fill_config(now.config, g3, r.targets, r.edge_pixels);
     if (!resized && same_frame(r, now, g3)) {
         ++r.reused;
         return;
     }
+    if (!resized && same_list(r, now, g3)) {
+        if (r.hold_repeats && !r.held) {
+            r.held = true;
+            ++r.held_count;
+            if (r.drawn.textures != now.textures) ++r.held_textures;
+            return;
+        }
+        ++r.redrawn;
+    }
+    r.held = false;
     r.drawn = now;
 
     bool failed = draw_pass(r, gpu, polygons, count, texture_generation, kAllPolygons,

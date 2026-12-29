@@ -409,6 +409,7 @@ public:
     u32 RenderClearAttr2 = 0;
 
     bool RenderFrameIdentical = false; // not part of the hardware state, don't serialize
+    u32 RenderListSerial = 0; // moves with the polygon list alone, whatever the registers do
 
     bool AbortFrame = false;
 

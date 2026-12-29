@@ -2979,6 +2979,7 @@ void GPU3D::VBlank() noexcept
 
                 RenderNumPolygons = NumPolygons;
                 RenderFrameIdentical = false;
+                ++RenderListSerial;
             }
             else
             {

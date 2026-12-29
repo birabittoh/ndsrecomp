@@ -1853,10 +1853,7 @@ void runtime_menu_save(const RuntimeMenuState* state) {
         updates.push_back({"online", "lobby_name", quoted(lobby_name.c_str())});
     }
 #endif
-    std::string error;
-    if (!nds_update_settings_file(options.settings_path, updates, &error))
-        std::fprintf(stderr, "[settings] could not save %s: %s\n",
-                     options.settings_path.c_str(), error.c_str());
+    nds_queue_settings_update(options.settings_path, updates);
 }
 
 // Writes the window's current logical size to [display] window_width/height.
@@ -1880,28 +1877,20 @@ void persist_window_size(NdsFrontendOptions& options, SDL_Window* window) {
         return;
     options.window_width = width;
     options.window_height = height;
-    std::string error;
-    if (!nds_update_settings_file(
-            options.settings_path,
-            {{"display", "window_width", std::to_string(width)},
-             {"display", "window_height", std::to_string(height)}},
-            &error))
-        std::fprintf(stderr, "[settings] could not save %s: %s\n",
-                     options.settings_path.c_str(), error.c_str());
+    nds_queue_settings_update(
+        options.settings_path,
+        {{"display", "window_width", std::to_string(width)},
+         {"display", "window_height", std::to_string(height)}});
 }
 
 // Writes [display] fullscreen so the next launch starts in the mode the window
 // was last left in.
 void persist_fullscreen(const NdsFrontendOptions& options) {
     if (options.settings_path.empty()) return;
-    std::string error;
-    if (!nds_update_settings_file(
-            options.settings_path,
-            {{"display", "fullscreen",
-              nds_toml_string(nds_fullscreen_mode_name(options.fullscreen))}},
-            &error))
-        std::fprintf(stderr, "[settings] could not save %s: %s\n",
-                     options.settings_path.c_str(), error.c_str());
+    nds_queue_settings_update(
+        options.settings_path,
+        {{"display", "fullscreen",
+          nds_toml_string(nds_fullscreen_mode_name(options.fullscreen))}});
 }
 
 // Save import and export asked for by a title hook (title_save.h). The
@@ -2123,6 +2112,12 @@ void runtime_menu_serve_title(RuntimeMenuState* state,
         }
     }
     if (changed) runtime_menu_save(state);
+
+    // Half a millisecond on a slow CPU, with the game waiting: every frame
+    // only while a hook looks at the rows.
+    static unsigned skipped = 7;  // the first frame fills them
+    if (!changed && !nds_title_menu_rows_read() && ++skipped < 8u) return;
+    skipped = 0;
 
     std::vector<NdsTitleMenuRow> rows;
     rows.reserve(items.size());
@@ -9243,6 +9238,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // A resize still inside its settle window when the user quit.
     if (window_resize_save_at && !presentation.separate)
         persist_window_size(options, presentation.windows[0]);
+    nds_flush_settings_file();
     destroy_presentation(presentation);
     nds::discord::Stop();
     SDL_Quit();

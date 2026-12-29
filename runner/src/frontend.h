@@ -528,6 +528,13 @@ struct NdsSettingUpdate {
 bool nds_update_settings_file(const std::string& path,
                               const std::vector<NdsSettingUpdate>& updates,
                               std::string* error);
+// The same on a thread of its own, once no more edits came for a second (five
+// at most): a file on a slow card takes longer than a frame. Failures go to
+// stderr. nds_flush_settings_file() returns with everything written; call it
+// before the process can go away.
+void nds_queue_settings_update(const std::string& path,
+                               const std::vector<NdsSettingUpdate>& updates);
+void nds_flush_settings_file();
 std::string nds_toml_string(const std::string& value);
 bool nds_parse_screen_layout(const std::string& value,
                              NdsScreenLayout* out);

@@ -4,7 +4,8 @@
 // The runtime settings (runtime_menu_item.h) and their values live on the
 // frontend thread. A title hook that draws them with the game's own windows
 // runs on the title thread, so the two meet here: the frontend publishes a
-// copy of the rows once per host frame, and the hook asks for a change,
+// copy of the rows once per host frame (every eighth while no hook reads
+// them), and the hook asks for a change,
 // which the frontend applies (and saves) on its next frame. A change
 // therefore shows up in the rows one host frame later.
 //
@@ -48,6 +49,8 @@ void nds_title_menu_run(const std::string& key);
 
 // For the frontend.
 void nds_title_menu_publish(std::vector<NdsTitleMenuRow> rows);
+// Whether a hook took the rows since the last call.
+bool nds_title_menu_rows_read();
 struct NdsTitleMenuRequest {
     std::string key;
     bool run = false;  // false: set `value`

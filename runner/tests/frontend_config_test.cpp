@@ -1,5 +1,7 @@
 #include "frontend.h"
 
+#include <thread>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -609,6 +611,34 @@ int main() {
     options = {};
     if (!require(!nds_load_frontend_config(path.string(), &options, &error)))
         return 51;
+    // Queued edits: the last value of each key, all of them after a flush, and
+    // without one once they are old enough. A flush with nothing to do returns.
+    {
+        std::ofstream file(path);
+        file << "[title]\n"
+                "zoom = 1   # kept\n";
+    }
+    const auto contents = [&path] {
+        std::ifstream in(path);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    const std::string before = contents();
+    for (int i = 2; i <= 500; ++i)
+        nds_queue_settings_update(
+            path.string(), {{"title", "zoom", std::to_string(i), false},
+                            {"audio", "volume", std::to_string(i % 100), false}});
+    if (!require(contents() == before)) return 52;
+    nds_flush_settings_file();
+    const std::string flushed = contents();
+    if (!require(flushed.find("zoom = 500   # kept") != std::string::npos) ||
+        !require(flushed.find("volume = 0") != std::string::npos))
+        return 53;
+    nds_flush_settings_file();
+    nds_queue_settings_update(path.string(), {{"title", "zoom", "7", false}});
+    for (int i = 0; i < 100 && contents().find("zoom = 7") == std::string::npos; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!require(contents().find("zoom = 7   # kept") != std::string::npos))
+        return 54;
     std::filesystem::remove(path);
     return 0;
 }

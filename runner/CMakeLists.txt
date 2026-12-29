@@ -864,6 +864,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/scheduler.cpp
     src/debug_server.cpp
     src/frontend_config.cpp
+    src/settings_writer.cpp
     src/player_launch.cpp
     src/rom_folder.cpp
     src/release_recipe.cpp
@@ -1785,6 +1786,7 @@ ndsrecomp_link_tomlpp(rom_folder_test)
   add_executable(frontend_config_test
       tests/frontend_config_test.cpp
       src/frontend_config.cpp
+      src/settings_writer.cpp
       src/perf_governor.cpp)
 target_include_directories(frontend_config_test PRIVATE src)
 ndsrecomp_link_tomlpp(frontend_config_test)

@@ -1330,6 +1330,7 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
     auto& gpu = g_nds.GPU.GPU3D;
     gpu.GetCurrentRenderer().Reset(g_nds.GPU);
     gpu.RenderFrameIdentical = false;
+    ++gpu.RenderListSerial;
 #if defined(NDS_GPU3D_GL_BRIDGE)
     g_display_readback_latency = false;
     g_compute_rendered_frame = false;
