@@ -56,6 +56,11 @@ set(NDS_CLANG_PROFILE "" CACHE FILEPATH
     "Clang: optimize with this profile (llvm-profdata merge of runner.profraw)")
 option(NDS_RUNNER_THINLTO
     "Clang: optimize the runner's own sources (not the banks) across files" OFF)
+option(NDS_REGIONS
+    "The banks are region code (nds_recompile --regions)" OFF)
+if(NDS_REGIONS)
+    set(NDS_FLAT_ARM9_TIMING ON CACHE BOOL "Implied by NDS_REGIONS" FORCE)
+endif()
 option(NDS_FLAT_ARM9_TIMING
     "ARM9 banks charge fixed cached-memory costs: approximate guest timing, about a third less bank code" OFF)
 set(NDS_FUNCTION_ORDER_FILE "" CACHE FILEPATH
@@ -447,6 +452,11 @@ add_library(nds_banks STATIC
     ${FW_BANK_DISPATCH}
     ${SM64DS_BANK_SOURCES}
     ${TITLE_BANK_SOURCES})
+if(NDS_REGIONS)
+    target_sources(nds_banks PRIVATE src/region_thunks.c)
+    set_source_files_properties(src/region_thunks.c PROPERTIES
+        COMPILE_OPTIONS "-O2;-g0")
+endif()
 if(ANDROID OR NDS_SWITCH)
     # The NDK's default, and nothing in a bank indexes a host array by a guest
     # value: the only ones are the fixed register lists of block stores.
@@ -1094,6 +1104,9 @@ if(NDS_COMPANION)
     message(STATUS "Companion app: on (recomp-companion ${NDS_RCOMP_ROOT})")
 endif()
 ndsrecomp_limit_link(nds_runner)
+if(NDS_REGIONS)
+    target_compile_definitions(nds_runner PRIVATE NDS_REGIONS=1)
+endif()
 if(NDS_FLAT_ARM9_TIMING)
     # What the banks' memory runs call (mem_run_access.h).
     target_compile_definitions(nds_runner PRIVATE NDS_FLAT_ARM9_TIMING=1)

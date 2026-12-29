@@ -111,6 +111,9 @@ NdsGuestJobSources runtime_guest_job_profile_sources();
 // to overwrite the interpreted state at which observation stopped.
 void nds_preserve_unwind_state();
 void nds_restore_unwind_state();
+#if defined(NDS_REGIONS)
+void nds_region_run();  // runs the active CPU's slice
+#endif
 
 // Re-arm the per-instruction cycle deadline (beads-yjp.42): force the next
 // poll back onto the faithful path. See recompiler/armv4t/runtime_arm.h for

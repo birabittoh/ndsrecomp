@@ -21,6 +21,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(NDS_REGIONS)
+#include "region_runtime.h"
+void runtime_region_map_changed();  // runtime_arm.cpp
+#endif
 #include "state.h"
 #if defined(NDS_ARM9_DYNARMIC)
 #include "arm9_native.h"
@@ -192,8 +196,18 @@ struct CodeTrack {
 CodeTrack g_code_main{&g_main_ram, 0x02000000u, {}, {}, {}};
 CodeTrack g_code_itcm{&g_itcm, 0x01FF8000u, {}, {}, {}};
 CodeTrack g_code_arm7_wram{&g_arm7_wram, 0x03800000u, {}, {}, {}};
+#if defined(NDS_REGIONS)
+// Region code depends on the epoch every mapping refresh moves, so shared
+// WRAM can be tracked like the rest.
+CodeTrack g_code_shared{&g_shared_wram, 0x03000000u, {}, {}, {}};
+CodeTrack* const g_code_tracks[] = {&g_code_main, &g_code_itcm,
+                                    &g_code_arm7_wram, &g_code_shared};
+void region_sync_page(const CodeTrack* track, uint32_t index);
+#else
 CodeTrack* const g_code_tracks[] = {&g_code_main, &g_code_itcm,
                                     &g_code_arm7_wram};
+void region_sync_page(const CodeTrack*, uint32_t) {}
+#endif
 // DTCM never executes. A page some snapshot or the coverage cache depends on
 // anyway is watched whole (bus_code_watch_page) and publishes page cells as
 // before; the ARM9 stack's pages publish nothing. Their page generations
@@ -371,7 +385,9 @@ uint32_t* bus_code_watch(uint32_t page, uint64_t blocks) {
             row.watch_size = g_code_diag_watch_size;
         }
     }
+    const bool first = t->mask[index] == 0u;
     t->mask[index] |= blocks;
+    if (first && blocks) region_sync_page(t, index);
     return t->gen.data() + index;
 }
 
@@ -417,6 +433,7 @@ uint32_t* bus_code_store(const NdsBusFastWin* w, uint32_t offset,
         }
         // The caller publishes this bump, which re-watches the active guard.
         t->mask[base_page + page] = t->pinned[base_page + page];
+        region_sync_page(t, base_page + page);
         if (!first_bumped) first_bumped = gen + page;
         *count = static_cast<uint32_t>(gen + page - first_bumped) + 1u;
     }
@@ -426,8 +443,9 @@ uint32_t* bus_code_store(const NdsBusFastWin* w, uint32_t offset,
 uint32_t* bus_code_store_pages(const uint32_t* page_gen, uint32_t count) {
     if (!page_gen || count == 0u) return nullptr;
     const std::vector<uint32_t>* const page_gens[] = {
-        &g_main_ram_generation, &g_itcm_generation, &g_arm7_wram_generation};
-    for (size_t k = 0; k < 3u; ++k) {
+        &g_main_ram_generation, &g_itcm_generation, &g_arm7_wram_generation,
+        &g_shared_wram_generation};
+    for (size_t k = 0; k < std::size(g_code_tracks); ++k) {
         const std::vector<uint32_t>& v = *page_gens[k];
         CodeTrack& t = *g_code_tracks[k];
         if (v.empty() || t.gen.size() != v.size()) continue;
@@ -754,12 +772,18 @@ bool nds_bus_map_title_ram(uint32_t base, uint32_t size) {
         g_title_ram.clear();
         g_title_ram.shrink_to_fit();
         g_title_ram_base = 0;
+#if defined(NDS_REGIONS)
+        bus_fast_refresh();
+#endif
         return true;
     }
     if (base < 0x08000000u || base > 0x0A000000u - size) return false;
     if (g_title_ram_base == base && g_title_ram.size() == size) return true;
     g_title_ram.assign(size, 0u);
     g_title_ram_base = base;
+#if defined(NDS_REGIONS)
+    bus_fast_refresh();
+#endif
     return true;
 }
 
@@ -815,8 +839,9 @@ void bus_init() {
     {
         const size_t pages[] = {g_main_ram_generation.size(),
                                 g_itcm_generation.size(),
-                                g_arm7_wram_generation.size()};
-        for (size_t k = 0; k < 3u; ++k) {
+                                g_arm7_wram_generation.size(),
+                                g_shared_wram_generation.size()};
+        for (size_t k = 0; k < std::size(g_code_tracks); ++k) {
             CodeTrack& t = *g_code_tracks[k];
             if (t.gen.size() != pages[k]) {
                 t.gen.assign(pages[k], 1u);
@@ -877,6 +902,104 @@ uint32_t g_memt_dtcm_size = 0;    // dtcm_enable ? dtcm_size : 0
 #include "mem_run_access.h"
 #endif
 
+// ── Region code's page tables (region_runtime.h) ───────────────────────
+#if defined(NDS_REGIONS)
+extern "C" {
+const uint8_t* g_region_rd[2][NDS_REGION_TABLE_SIZE] = {};
+uint8_t* g_region_wr[2][NDS_REGION_TABLE_SIZE] = {};
+}
+namespace {
+constexpr uint32_t kReadShift = 14u;
+// One mirrored window of a CPU's map, as resolve() has it. Later windows
+// cover earlier ones.
+struct RegionWindow {
+    uint32_t cpu, base, size;
+    uint8_t* data;
+    uint32_t mask;            // size of the backing - 1
+    CodeTrack* track;         // null: never holds code
+    uint32_t track_page;      // the backing's first page in it
+};
+std::vector<RegionWindow> g_region_windows;
+
+void region_map_write(const RegionWindow& w, uint32_t offset) {
+    const uint32_t addr = w.base + offset, at = offset & w.mask;
+    const bool code = w.track &&
+        w.track->mask[w.track_page + (at >> kExecPageShift)] != 0u;
+    g_region_wr[w.cpu][addr >> kExecPageShift] = code ? nullptr
+        : reinterpret_cast<uint8_t*>(
+              reinterpret_cast<uintptr_t>(w.data + at) - addr);
+}
+
+// A page gained its first watched block or lost its last: stores to it, by
+// either CPU and through any mirror, change between slow and direct.
+void region_sync_page(const CodeTrack* track, uint32_t index) {
+    for (std::size_t k = 0; k < g_region_windows.size(); ++k) {
+        const RegionWindow& w = g_region_windows[k];
+        const uint32_t page = index - w.track_page;
+        if (w.track != track || page > (w.mask >> kExecPageShift)) continue;
+        for (uint32_t o = page << kExecPageShift; o < w.size; o += w.mask + 1u) {
+            const uint32_t addr = w.base + o;
+            bool covered = false;
+            for (std::size_t j = k + 1u; j < g_region_windows.size(); ++j) {
+                const RegionWindow& top = g_region_windows[j];
+                covered = covered || (top.cpu == w.cpu &&
+                                      addr - top.base < top.size);
+            }
+            if (!covered) region_map_write(w, o);
+        }
+    }
+}
+
+void region_map_refresh() {
+    for (const RegionWindow& w : g_region_windows) {
+        std::fill_n(&g_region_rd[w.cpu][w.base >> kReadShift],
+                    w.size >> kReadShift, nullptr);
+        std::fill_n(&g_region_wr[w.cpu][w.base >> kExecPageShift],
+                    w.size >> kExecPageShift, nullptr);
+    }
+    g_region_windows.clear();
+    const auto add = [](uint32_t cpu, uint32_t base, uint32_t size,
+                        const NdsBusFastWin& win, CodeTrack* track) {
+        // Whole read pages only; what is left out takes the slow path.
+        size &= ~((1u << kReadShift) - 1u);
+        if (!win.data || !size || (base & ((1u << kReadShift) - 1u))) return;
+        g_region_windows.push_back(
+            {cpu, base, size, win.data, win.mask, track,
+             track ? static_cast<uint32_t>(win.code_gen - track->gen.data())
+                   : 0u});
+    };
+    for (uint32_t cpu = 0; cpu < 2u; ++cpu) {
+        add(cpu, 0x02000000u, 0x01000000u, g_busf_main, &g_code_main);
+        const NdsBusFastWin& lo = g_busf_wram_lo[cpu];
+        add(cpu, 0x03000000u, 0x00800000u, lo,
+            lo.data == g_arm7_wram.data() ? &g_code_arm7_wram : &g_code_shared);
+        add(cpu, 0x03800000u, 0x00800000u, g_busf_wram_hi[cpu],
+            &g_code_arm7_wram);
+    }
+    if (!g_title_ram.empty()) {
+        const NdsBusFastWin win{g_title_ram.data(), nullptr, nullptr,
+                                0xFFFFFFFFu, nullptr, nullptr};
+        add(0u, g_title_ram_base, static_cast<uint32_t>(g_title_ram.size()),
+            win, nullptr);
+    }
+    add(0u, g_busf_dtcm_base, g_busf_dtcm_limit, g_busf_dtcm, nullptr);
+    add(0u, 0u, g_busf_itcm_limit, g_busf_itcm, &g_code_itcm);
+    for (const RegionWindow& w : g_region_windows) {
+        for (uint32_t o = 0; o < w.size; o += 1u << kReadShift)
+            g_region_rd[w.cpu][(w.base + o) >> kReadShift] =
+                reinterpret_cast<const uint8_t*>(
+                    reinterpret_cast<uintptr_t>(w.data + (o & w.mask)) -
+                    (w.base + o));
+        for (uint32_t o = 0; o < w.size; o += kExecPageSize)
+            region_map_write(w, o);
+    }
+    runtime_region_map_changed();
+}
+}  // namespace
+#else
+static void region_map_refresh() {}
+#endif
+
 void bus_fast_refresh() {
     ++g_busf_mapping_generation;
     g_memt_itcm_limit = g_cp15.itcm_enable ? g_cp15.itcm_size : 0u;
@@ -926,11 +1049,18 @@ void bus_fast_refresh() {
     // can be offset the same way (page index stays region-consistent).
     const uint32_t mode = nds_wramcnt() & 3u;
     const auto shared_win = [&](uint32_t base, uint32_t mask) {
+        const uint32_t page = base >> kExecPageShift;
+#if defined(NDS_REGIONS)
+        const uint64_t* const code_mask = g_code_shared.mask.data() + page;
+        uint32_t* const code_gen = g_code_shared.gen.data() + page;
+#else
+        const uint64_t* const code_mask = g_code_mask_all;
+        uint32_t* const code_gen = nullptr;
+#endif
         return NdsBusFastWin{g_shared_wram.data() + base,
                              g_shared_wram_written.data() + base,
-                             g_shared_wram_generation.data() +
-                                 (base >> kExecPageShift),
-                             mask, g_code_mask_all, nullptr};
+                             g_shared_wram_generation.data() + page,
+                             mask, code_mask, code_gen};
     };
     switch (mode) {
         case 0:
@@ -973,6 +1103,7 @@ void bus_fast_refresh() {
             ? std::min<uint32_t>(g_cp15.dtcm_size,
                                  static_cast<uint32_t>(g_dtcm.size()))
             : 0u;
+    region_map_refresh();
 }
 
 void bus_load_arm9_bios(const uint8_t* p, uint32_t n) {
@@ -1139,6 +1270,13 @@ bool bus_addr_has_write_provenance(uint32_t addr) {
 
 bool bus_range_has_write_provenance(uint32_t addr, uint32_t size) {
     if (size == 0u) return false;
+#if defined(NDS_REGIONS)
+    // Region code stores to RAM without marking it. Whether bytes may run is
+    // the live-byte validation's to say.
+    if (resolve(addr, 1u) && resolve(addr + size - 1u, 1u) &&
+        bus_addr_is_writable_ram(addr))
+        return true;
+#endif
     uint32_t offset = 0u;
     while (offset < size) {
         const uint32_t at = addr + offset;
@@ -1182,6 +1320,8 @@ void bus_code_watch_page(uint32_t addr) {
     for (CodeTrack* t : g_code_tracks) {
         if (watch(*t->bytes, t->mask)) {
             watch(*t->bytes, t->pinned);
+            region_sync_page(t, static_cast<uint32_t>(
+                (ptr - t->bytes->data()) >> kExecPageShift));
             return;
         }
     }

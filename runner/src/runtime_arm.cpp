@@ -9,6 +9,7 @@
 
 #include "runtime_arm.h"
 #include "physical_write.h"
+#include "region_runtime.h"
 #if defined(NDS_ARM9_DYNARMIC)
 #include "arm9_native.h"
 #endif
@@ -44,6 +45,7 @@
 #include "state.h"
 #include "savestate.h"
 #include "io.h"
+#include "gpu3d.h"
 #include "tier3.h"
 #include "diagnostics.h"
 #include "dispatch_lookup.h"
@@ -1198,9 +1200,19 @@ inline uint32_t link_key() {
     return (g_link_epoch << 1u) | static_cast<uint32_t>(g_nds_active);
 }
 
+// Every region link is stale, and so is the code of any region on the host
+// stack: each returns at its next poll (nds_region_poll).
+void region_code_changed() {
+#if defined(NDS_REGIONS)
+    if (++g_region_epoch == 0u) g_region_epoch = 1u;
+    g_nds_fast_limit = 0u;
+#endif
+}
+
 void link_epoch_bump() {
     if (++g_link_epoch == 0u) g_link_epoch = 1u;
     g_link_guards.clear();
+    region_code_changed();
 }
 
 // Fast admission test for an already-resolved slot. Deliberately does not
@@ -1356,8 +1368,10 @@ extern "C" void runtime_note_code_store(const NdsBusFastWin* w, uint32_t off,
         return;
     }
     uint32_t count = 0u;
-    if (const uint32_t* cells = bus_code_store(w, off, width, &count))
+    if (const uint32_t* cells = bus_code_store(w, off, width, &count)) {
+        region_code_changed();
         publish_code_write(cells, count);
+    }
 }
 // Page-cell publisher kept for the non-main slow path and for shards built
 // against ABI <= 6, which call it on every store with page-generation
@@ -1365,6 +1379,7 @@ extern "C" void runtime_note_code_store(const NdsBusFastWin* w, uint32_t off,
 extern "C" void runtime_note_code_write_pages(const uint32_t* first,uint32_t count) {
     publish_native_write(first, count);
     if (const uint32_t* cells = bus_code_store_pages(first, count)) {
+        region_code_changed();
         publish_code_write(cells, count);
         return;
     }
@@ -1373,6 +1388,7 @@ extern "C" void runtime_note_code_write_pages(const uint32_t* first,uint32_t cou
 extern "C" void runtime_note_code_write(void) {
     publish_native_write(nullptr, 0);
     bus_code_store_all();
+    region_code_changed();
     publish_code_write(nullptr,0);
 }
 
@@ -1777,9 +1793,11 @@ void publish_fast_limit() {
         g_insn_hook_armed ||                // per-insn payload (runtime_insn_enter)
         g_nds_terminal) {
         reason = kFastLimitMode;
+#if !defined(NDS_REGIONS)  // region code charges cached fetches throughout
     } else if (g_nds_active == NDS_ARM9 &&  // stale code-fetch publication
                g_arm9_code_pub_gen != g_cp15_timing_generation) {  // (numc_entered)
         reason = kFastLimitCodePub;
+#endif
     } else if (g_cycle_cap == 0u) {         // no slice bound to inherit
         reason = kFastLimitNoCap;
     } else if (g_deferred_cycles != 0u) {   // tick must commit HALT debt
@@ -2769,7 +2787,9 @@ extern "C" void runtime_swi(uint32_t swi_imm) {
                      : arm7_refill_cycles(base + 0x08u));
     ++g_nds_dispatch_stats[g_nds_active].exception_dispatch;
     nds_dispatch_tag(NDS_DISPATCH_CLASS_EXCEPTION);
+#if !defined(NDS_REGIONS)  // the caller enters the vector
     runtime_dispatch(base + 0x08u);
+#endif
 }
 extern "C" void runtime_irq(uint32_t return_address) {
 #if defined(NDS_PROFILE_HLE_HEAT)
@@ -2800,8 +2820,197 @@ extern "C" void runtime_irq(uint32_t return_address) {
     }
     ++g_nds_dispatch_stats[g_nds_active].exception_dispatch;
     nds_dispatch_tag(NDS_DISPATCH_CLASS_EXCEPTION);
+#if !defined(NDS_REGIONS)
     runtime_dispatch(base + 0x18u);
+#endif
 }
+
+// ── Region code (region_runtime.h) ──────────────────────────────────────
+#if defined(NDS_REGIONS)
+extern "C" uint32_t g_region_epoch = 1u;
+extern "C" uint32_t g_region_xfer[16] = {};
+namespace {
+uint32_t g_region_seen_epoch = 0u;  // as of the base loop's last dispatch
+
+// No bank covers R15: Tier 3, or a fatal miss. Tier 3 parks its state and
+// asks every host frame to unwind; region frames hold none, so the state is
+// loaded back and R15 alone decides which of them go on.
+void region_fallback() {
+    runtime_dispatch_impl(
+        g_cpu.R[15] | ((g_cpu.cpsr & CPSR_T_BIT) ? 1u : 0u), nullptr);
+    nds_restore_unwind_state();
+    nds_clear_unwinding();
+}
+void (*region_lookup())(void) {
+    const bool thumb = (g_cpu.cpsr & CPSR_T_BIT) != 0u;
+    const uint32_t pc = g_cpu.R[15] & (thumb ? ~1u : ~3u);
+    g_cpu.R[15] = pc;
+    ++g_nds_dispatch_stats[g_nds_active].dispatch_total;
+    nds_pc_profile_note_exec(g_nds_active, pc);
+    const CachedStaticLookup* const hit =
+        lookup_static_cached(g_ctx[g_nds_active], pc, thumb);
+    return hit ? hit->fn : nullptr;
+}
+// Enters the vector R15 points at; nonzero when guest execution did not come
+// back to `pc` with the caller's stack and mode.
+int region_exception(uint32_t pc, uint32_t sp, uint32_t mode) {
+    void (*const fn)(void) = region_lookup();
+    (fn ? fn : region_fallback)();
+    return g_cpu.R[15] != pc || g_cpu.R[13] != sp ||
+           (g_cpu.cpsr & (0x1Fu | CPSR_T_BIT)) != mode;
+}
+}  // namespace
+
+extern "C" void (*nds_region_resolve(NdsRegionLink* link,
+                                     uint32_t target))(void) {
+    void (*const fn)(void) = region_lookup();
+    if (!fn) {
+        link->epoch = 0u;
+        return region_fallback;
+    }
+    link->target = target;
+    link->fn = fn;
+    link->epoch = g_region_epoch;
+    return fn;
+}
+
+void runtime_region_map_changed() { region_code_changed(); }
+
+extern "C" int nds_region_poll(void) {
+    for (;;) {
+        g_runtime_cycles += g_deferred_cycles;
+        g_deferred_cycles = 0u;
+        if (g_region_seen_epoch != g_region_epoch) return 1;
+        if ((g_cpu.cpsr & CPSR_I_BIT) ||
+            !(g_cpu_fast_poll ? g_nds_irq_pending_cache[g_nds_active]
+                              : nds_irq_pending(g_nds_active)))
+            return runtime_should_yield_slow();
+        const uint32_t pc = g_cpu.R[15], sp = g_cpu.R[13];
+        const uint32_t mode = g_cpu.cpsr & (0x1Fu | CPSR_T_BIT);
+        runtime_irq(pc);
+        if (region_exception(pc, sp, mode)) return 1;
+    }
+}
+
+extern "C" int nds_region_swi(uint32_t imm) {
+    const uint32_t pc = g_cpu.R[15], sp = g_cpu.R[13];
+    const uint32_t mode = g_cpu.cpsr & (0x1Fu | CPSR_T_BIT);
+    runtime_swi(imm);
+    return region_exception(pc, sp, mode);
+}
+
+// The scheduler's entry: runs the active CPU from R15 until its slice ends or
+// something needs the scheduler. Host frames that unwound are not rebuilt;
+// their returns arrive here one by one.
+void nds_region_run() {
+    do {
+        g_region_seen_epoch = g_region_epoch;
+        void (*const fn)(void) = region_lookup();
+        (fn ? fn : region_fallback)();
+    } while (g_runtime_cycles < g_nds_fast_limit);
+}
+
+extern "C" void nds_region_ldm_user(uint32_t addr, uint32_t list) {
+    for (uint32_t r = 0; r < 15u; ++r) {
+        if (!((list >> r) & 1u)) continue;
+        runtime_write_user_reg(r, nds_region_read(addr & ~3u, NDS_RD32));
+        addr += 4u;
+    }
+}
+extern "C" void nds_region_stm_user(uint32_t addr, uint32_t list,
+                                    uint32_t pc_value) {
+    for (uint32_t r = 0; r < 16u; ++r) {
+        if (!((list >> r) & 1u)) continue;
+        nds_region_write(addr & ~3u,
+                         r == 15u ? pc_value : runtime_read_user_reg(r), 4u);
+        addr += 4u;
+    }
+}
+
+namespace {
+// I/O, palette, VRAM and OAM are neither cached nor zero-wait.
+inline void region_wait(uint32_t addr) {
+    if (g_nds_active == NDS_ARM9 && addr - 0x04000000u < 0x06000000u)
+        g_runtime_cycles += 5u;
+}
+// What the store that just retired left for the CPU to wait for. The code
+// after it polls only at its next loop or call, so the wait is served here:
+// an immediate DMA runs, and a full GXFIFO drains, before the next guest
+// instruction. What neither resolves (a FIFO waiting for VBlank) is left to
+// the scheduler, at that poll.
+void region_store_stall() {
+    if (nds_dma_cpu_stalled(g_nds_active)) {
+        const uint64_t cap = g_runtime_cycles + (1u << 18);
+        while (nds_dma_cpu_stalled(g_nds_active) && g_runtime_cycles < cap) {
+            const uint64_t before = g_runtime_cycles;
+            nds_dma_run(g_nds_active, cap);
+            if (g_runtime_cycles == before) break;
+        }
+        g_nds_fast_limit = 0u;
+    }
+    if (g_nds_active == NDS_ARM9 && nds_gxfifo_stalled()) {
+        while (nds_gxfifo_stalled()) {
+            const int32_t debt = nds_gpu3d_cycles_to_run();
+            if (debt <= 0) break;
+            g_runtime_cycles += uint64_t(debt) << g_nds_arm9_clock_shift;
+            nds_gpu3d_run(g_runtime_cycles);
+        }
+        g_nds_fast_limit = 0u;
+    }
+}
+}  // namespace
+
+extern "C" uint32_t nds_region_read(uint32_t addr, uint32_t kind) {
+    region_wait(addr);
+    switch (kind) {
+        case NDS_RD32: {
+            const uint32_t v = bus_read_u32(addr & ~3u), s = (addr & 3u) * 8u;
+            return s ? (v >> s) | (v << (32u - s)) : v;
+        }
+        case NDS_RDU16: {
+            const uint32_t v = bus_read_u16(addr & ~1u);
+            return (addr & 1u) ? (v >> 8) | (v << 24) : v;
+        }
+        case NDS_RDS16:
+            return (addr & 1u)
+                ? uint32_t(int32_t(int8_t(bus_read_u8(addr))))
+                : uint32_t(int32_t(int16_t(bus_read_u16(addr))));
+        case NDS_RDU8: return bus_read_u8(addr);
+        default: return uint32_t(int32_t(int8_t(bus_read_u8(addr))));
+    }
+}
+
+extern "C" void nds_region_write(uint32_t addr, uint32_t value, uint32_t width) {
+    // RAM on a page with watched code. Storing what is already there changes
+    // nothing, the code least of all.
+    if (const uint8_t* const page = g_region_rd[g_nds_active][addr >> 14]) {
+        if (std::memcmp(page + addr, &value, width) == 0) return;
+    } else {
+        region_wait(addr);
+    }
+    if (width == 4u) bus_write_u32(addr, value);
+    else if (width == 2u) bus_write_u16(addr, static_cast<uint16_t>(value));
+    else bus_write_u8(addr, static_cast<uint8_t>(value));
+    if (g_nds_fast_limit == 0u) region_store_stall();
+}
+
+extern "C" void nds_region_read_block(uint32_t addr, uint32_t words) {
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint8_t* const page = g_region_rd[g_nds_active][addr >> 14];
+        if (page) std::memcpy(&g_region_xfer[i], page + addr, 4);
+        else g_region_xfer[i] = nds_region_read(addr, NDS_RD32);
+        addr += 4u;
+    }
+}
+extern "C" void nds_region_write_block(uint32_t addr, uint32_t words) {
+    for (uint32_t i = 0; i < words; ++i) {
+        uint8_t* const page = g_region_wr[g_nds_active][addr >> 12];
+        if (page) std::memcpy(page + addr, &g_region_xfer[i], 4);
+        else nds_region_write(addr, g_region_xfer[i], 4u);
+        addr += 4u;
+    }
+}
+#endif
 
 // ── Fallback / lifecycle ────────────────────────────────────────────────
 extern "C" void runtime_unimplemented_op(const char* op_name, uint32_t pc) {

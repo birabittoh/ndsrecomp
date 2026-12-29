@@ -114,6 +114,17 @@ static uint64_t event_window_quantum() {
 #endif
     return window;
 }
+#if defined(NDS_REGIONS)
+// Length of a window with the ARM7 awake (NDS_REGION_WINDOW to compare).
+static uint64_t region_window_quantum() {
+    static const uint64_t window = [] {
+        const char* v = std::getenv("NDS_REGION_WINDOW");
+        const unsigned long long n = v ? std::strtoull(v, nullptr, 10) : 0ull;
+        return n >= kIterCap ? uint64_t(n) : uint64_t(512u);
+    }();
+    return window;
+}
+#endif
 // Power-on periodic scheduler events in SYSTEM cycles. NextTarget scans RTC,
 // SPU and LCD even before their IRQs are enabled. They phase the 64-cycle CPU
 // rendezvous grid, so omitting a deadline can move an IPCSYNC write across the
@@ -267,7 +278,11 @@ void run_slice(int cpu, uint32_t quantum) {
 #if defined(NDS_ARM9_DYNARMIC)
         if (!nds_arm9_native_run())
 #endif
+#if defined(NDS_REGIONS)
+            (void)pc, (void)t, nds_region_run();
+#else
             runtime_dispatch(pc | t);
+#endif
         // An exact-index stop reached in Tier 3 may have unwound through a
         // nested static IRQ dispatch. Restore the captured guest state after
         // those host frames return so the observer lands on the true PC.
@@ -448,12 +463,21 @@ void scheduler_run_round() {
                                     : ProfileClock::time_point{};
     auto phase_start = round_start;
 
-    const uint64_t quantum=nds_native_event_quantum(
+    uint64_t quantum=nds_native_event_quantum(
         ((nds_performance_execution()&&nds_native_options().events)||
          nds_event_windows_requested())&&g_slot[0].started&&g_slot[1].started,
         nds_cpu_halted(1),nds_halt_wake_pending(1),
         nds_dma_cpu_stalled(0)||nds_dma_cpu_stalled(1),nds_gxfifo_stalled(),
         event_window_quantum());
+#if defined(NDS_REGIONS)
+    // Region code notices the end of a slice at its next loop or call, so
+    // 64-cycle rounds would be mostly overhead. With the ARM7 awake a window
+    // still ends at the ARM9's first access to anything the ARM7 can see.
+    if (quantum == kIterCap && g_slot[0].started && g_slot[1].started &&
+        !nds_dma_cpu_stalled(0) && !nds_dma_cpu_stalled(1) &&
+        !nds_gxfifo_stalled())
+        quantum = region_window_quantum();
+#endif
     performance_window_active=quantum>kIterCap;
     if(performance_window_active)++performance_windows;
     struct WindowEnd {~WindowEnd(){performance_window_active=false;}} window_end;
@@ -694,7 +718,13 @@ void scheduler_performance_io_fence(uint32_t addr, uint32_t width, bool write) {
         // stall branch owns it), and the geometry engine's 64-entry stall
         // queue drops every command written past it, which showed as models
         // and sprites missing from random 3D frames.
-        if (nds_event_windows_requested() && !nds_gxfifo_stalled() &&
+#if defined(NDS_REGIONS)
+        constexpr bool region_windows = true;
+#else
+        constexpr bool region_windows = false;
+#endif
+        if ((region_windows || nds_event_windows_requested()) &&
+            !nds_gxfifo_stalled() &&
             arm9_private_io(addr, width, write))
             return;
         ++performance_fences;

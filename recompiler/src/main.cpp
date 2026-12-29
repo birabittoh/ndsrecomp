@@ -27,6 +27,7 @@
 
 #include "codegen_identity.h"
 #include "flat_codegen.h"
+#include "region_codegen.h"
 #include "config.h"
 #include "function_finder.h"
 #include "reloc_scan.h"
@@ -1788,6 +1789,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> extra_seed_paths;
     bool stable_address_shards = false;
     unsigned shards = 1u;
+    // Region code (region_codegen.h): the runner's NDS_REGION_CODE builds.
+    bool regions = false;
+    bool region_arm7 = false;
     uint32_t max_function_bytes = 0u;
     bool msr_fast_path = true;
     // Tiny-leaf inlining budget, in guest instructions INCLUDING the
@@ -1821,6 +1825,15 @@ int main(int argc, char** argv) {
         else if (a == "--audit") audit = true;
         else if (a == "--validate-live-bytes") validate_live_bytes = true;
         else if (a == "--flat-execution") g_flat_execution = true;
+        else if (a == "--regions") {
+            const std::string cpu = next();
+            if (cpu != "arm9" && cpu != "arm7") {
+                std::fprintf(stderr, "--regions takes arm9 or arm7\n");
+                return 2;
+            }
+            regions = true;
+            region_arm7 = cpu == "arm7";
+        }
         else if (a == "--unsafe-live-direct-calls")
             unsafe_live_direct_calls = true;
         else if (a == "--validated-live-direct-calls")
@@ -1864,6 +1877,15 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (g_flat_execution) inline_leaf_max_insns=0;
+    if (regions && (audit || dispatch_only ||
+                    g_flat_execution || prune_preceding_owned ||
+                    validated_live_direct_calls || unsafe_live_direct_calls ||
+                    !hle_manifest_path.empty())) {
+        std::fprintf(stderr, "--regions only goes with --validate-live-bytes, "
+                     "--coalesce-fallthroughs, --hooks, --shards and "
+                     "--preceding-dispatch\n");
+        return 2;
+    }
     print_config_summary(cfg);
     if (coalesce_fallthroughs &&
         (!validate_live_bytes || !hle_manifest_path.empty())) {
@@ -2106,7 +2128,7 @@ int main(int argc, char** argv) {
             bank = stem.empty() ? "bank" : stem;
         }
         std::vector<Function> funcs = split_functions_for_emission(
-            finder.functions(), max_function_bytes, bin.data(), bin.size(),
+            finder.functions(), regions ? 0u : max_function_bytes, bin.data(), bin.size(),
             cfg.program.load_address);
 
         BankNames names = bank_names(bank);
@@ -2199,6 +2221,22 @@ int main(int argc, char** argv) {
             !resolve_hooks(hook_manifest, cfg, bank, funcs, pruned_keys,
                            bin.data(), bin.size(), hook_sites))
             return 1;
+        if (regions) {
+            RegionBankInput in;
+            in.functions = funcs;
+            in.image = bin.data();
+            in.image_size = bin.size();
+            in.image_base = cfg.program.load_address;
+            in.out_dir = out_dir;
+            in.bank = bank;
+            in.shards = shards;
+            in.arm7 = region_arm7;
+            in.coalesce = coalesce_fallthroughs;
+            in.validate = validate_live_bytes;
+            for (const auto& [at, site] : hook_sites)
+                in.hooks[at] = {site.before, site.after};
+            return nds_emit_region_bank(in) ? 0 : 1;
+        }
         auto emission_addr = [](const Function& fn) {
             return fn.source_addr ? fn.source_addr : fn.addr;
         };

@@ -52,6 +52,7 @@ add_test(NAME hook_manifest_test COMMAND hook_manifest_test)
 add_executable(nds_recompile
     src/main.cpp
     src/flat_codegen.cpp
+    src/region_codegen.cpp
     finder/config.cpp
     finder/function_finder.cpp
     finder/reloc_scan.cpp
@@ -138,6 +139,17 @@ if(Python3_Interpreter_FOUND)
         --core-include
             "${CMAKE_CURRENT_LIST_DIR}/../external/arm-recomp-core/common"
         --work "${CMAKE_CURRENT_BINARY_DIR}/mem-runs-work")
+    # Region code (--regions) against the interpreter, random programs.
+    add_test(NAME regions
+      COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_LIST_DIR}/tests/test_regions.py"
+        --recompiler $<TARGET_FILE:nds_recompile>
+        --compiler "${CMAKE_CXX_COMPILER}" --cxx "${CMAKE_CXX_COMPILER}"
+        --runtime-include "${CMAKE_CURRENT_LIST_DIR}/armv4t"
+        --core-include
+            "${CMAKE_CURRENT_LIST_DIR}/../external/arm-recomp-core/common"
+        --core-lib $<TARGET_FILE:nds_armv4t>
+        --work "${CMAKE_CURRENT_BINARY_DIR}/regions-work")
     # Compiles and executes a hooked fixture bank (docs/midasm-hooks.md).
     # The bank is C; the test drives the same toolchain with `-x c`.
     add_test(NAME hooks_end_to_end
