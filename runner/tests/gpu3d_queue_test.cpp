@@ -40,6 +40,7 @@ void Semaphore_Post(Semaphore*, int) {}
 
 namespace {
 using melonDS::GPU3D;
+uint64_t g_unsynced = 0;  // GXSTAT reads answered while commands wait
 uint64_t g_polygons = 0;  // compared, to know the test drew something
 
 std::vector<uint8_t> state_of(GPU3D& g3) {
@@ -92,7 +93,9 @@ struct Commands {
     uint32_t parameter(uint32_t op) {
         switch (op) {
         case 0x10: return rng() & 3u;
-        case 0x12: case 0x13: case 0x14: return rng() % 31u;
+        case 0x12: return rng() & 0x3Fu;
+        // 31 is an error (and past the stack's end), once in a while.
+        case 0x13: case 0x14: return rng() % 31u;
         case 0x29: return 0x001F00C0u | (rng() & 0x3F00000Fu);
         case 0x40: return rng() & 3u;
         case 0x60: return 0xBFFF0000u;
@@ -166,9 +169,16 @@ bool run(uint32_t seed, uint64_t* total, uint64_t* on_worker) {
                     settle(b);
                 }
             }
-            if (rng() % 8u == 0u) {
+            if (rng() % 6u == 0u) {  // GXSTAT: acknowledge, interrupt mode
+                const uint32_t value = rng() & 0xC0008000u;
+                a.Write32(0x04000600u, value);
+                if (!queue.write_status(value)) b.Write32(0x04000600u, value);
+            }
+            if (rng() % 2u == 0u) {
                 uint32_t got;
-                if (!queue.status(&got)) {
+                if (queue.status(&got)) {
+                    ++g_unsynced;
+                } else {
                     queue.sync();
                     got = b.Read32(0x04000600u);
                 }
@@ -208,9 +218,9 @@ int main() {
     for (uint32_t seed = 1; seed <= 12; ++seed)
         if (!run(seed, &total, &on_worker)) return 1;
     std::printf("%llu words the same, %llu%% of them on the thread, "
-                "%llu polygons compared\n",
+                "%llu polygons compared, %llu status reads without a sync\n",
                 (unsigned long long)total,
                 (unsigned long long)(100u * on_worker / total),
-                (unsigned long long)g_polygons);
-    return on_worker * 20u > total && g_polygons > 10000u ? 0 : 1;
+                (unsigned long long)g_polygons, (unsigned long long)g_unsynced);
+    return on_worker * 20u > total && g_unsynced > 1000u && g_polygons > 10000u ? 0 : 1;
 }

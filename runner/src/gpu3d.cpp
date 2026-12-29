@@ -81,11 +81,14 @@ void geometry_sync() {
     g_nds.GPU.GPU3D.Timestamp = g_gx_queue_run >> g_nds.ARM9ClockShift;
 }
 // What the engine tells the NDS after commands that left its FIFO empty.
-void geometry_signals() {
-    g_nds.CheckDMAs(0, 0x07);
+void geometry_irq() {
     const uint32_t mode = g_gx_queue.irq_mode();
     if (mode == 1u || mode == 2u) g_nds.SetIRQ(0, melonDS::IRQ_GXFIFO);
     else                          g_nds.ClearIRQ(0, melonDS::IRQ_GXFIFO);
+}
+void geometry_signals() {
+    g_nds.CheckDMAs(0, 0x07);
+    geometry_irq();
 }
 #if defined(NDS_USE_NATIVE_GL)
 // Survives host renderer/HD-scale reconstruction; only guest reset/load or a
@@ -1474,6 +1477,12 @@ void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
         (fifo ? g_gx_queue.words(reinterpret_cast<const uint8_t*>(&value), 1u) == 1u
               : g_gx_queue.port((addr & 0x1FCu) >> 2, value))) {
         geometry_signals();
+        return;
+    }
+    // The game sets the interrupt mode after every transfer.
+    if (addr == 0x04000600u && width == 4u && !g_runtime_deep_trace &&
+        g_gx_queue.write_status(value)) {
+        geometry_irq();
         return;
     }
     geometry_sync();

@@ -7,11 +7,7 @@
 namespace {
 constexpr uint32_t kSwapBuffers = 0x50u;
 
-// What GXSTAT shows beside the FIFO: the matrix stacks and the tests.
-bool changes_status(uint32_t command) {
-    return (command >= 0x11u && command <= 0x14u) ||
-           (command >= 0x70u && command <= 0x72u);
-}
+constexpr uint32_t kStackError = 1u << 15;
 }  // namespace
 
 void nds_gx_settle_timing(melonDS::GPU3D& g3) {
@@ -50,26 +46,83 @@ bool NdsGxQueue::begin() {
     // Between FIFO words of one command the engine itself keeps count.
     if (!thread.joinable() || g3.NumCommands != 0u) return false;
     nds_gx_settle_timing(g3);
-    status_ = g3.Read32(0x04000600u);
+    status_ = g3.Read32(0x04000600u) & ~0x3F00u;
     status_changed_ = false;
-    params_left_ = 0;
+    matrix_mode_ = g3.MatrixMode;
+    pos_level_ = uint32_t(g3.PosMatrixStackPointer);
+    proj_level_ = uint32_t(g3.ProjMatrixStackPointer);
+    tex_level_ = uint32_t(g3.TexMatrixStackPointer);
+    packed_ = params_left_ = 0;
     flowing_ = true;
     return true;
 }
 
-void NdsGxQueue::push(uint32_t command, uint32_t value) {
-    if (write_ - read.load(std::memory_order_acquire) >= kSize) {
-        // Full: make room here rather than wait.
-        publish();
-        std::lock_guard<std::mutex> hold(lock);
-        inline_ += run(kSize);
+// What GXSTAT shows of the matrix stacks: GPU3D::ExecuteCommand's own steps.
+void NdsGxQueue::follow(uint32_t command, uint32_t value) {
+    switch (command) {
+    case 0x10: matrix_mode_ = value & 3u; break;
+    case 0x11:
+        if (matrix_mode_ == 0u) {
+            if (proj_level_ > 0u) status_ |= kStackError;
+            proj_level_ ^= 1u;
+        } else if (matrix_mode_ == 3u) {
+            if (tex_level_ > 0u) status_ |= kStackError;
+            tex_level_ ^= 1u;
+        } else {
+            if (pos_level_ > 30u) status_ |= kStackError;
+            pos_level_ = (pos_level_ + 1u) & 0x3Fu;
+        }
+        break;
+    case 0x12:
+        if (matrix_mode_ == 0u) {
+            if (proj_level_ == 0u) status_ |= kStackError;
+            proj_level_ ^= 1u;
+        } else if (matrix_mode_ == 3u) {
+            if (tex_level_ == 0u) status_ |= kStackError;
+            tex_level_ ^= 1u;
+        } else {
+            pos_level_ = (pos_level_ - value) & 0x3Fu;  // value: 6 bits, signed
+            if (pos_level_ > 30u) status_ |= kStackError;
+        }
+        break;
+    case 0x13: case 0x14:
+        if (matrix_mode_ - 1u < 2u && (value & 0x1Fu) > 30u) status_ |= kStackError;
+        break;
+    case 0x70: case 0x71: case 0x72:
+        status_changed_ = true;  // the result has to be worked out
+        break;
     }
+}
+
+// Follows the commands of packed_ up to the first that wants a parameter.
+void NdsGxQueue::next_commands(const uint8_t* params) {
+    for (; packed_ != 0u; packed_ >>= 8u) {
+        const uint32_t command = packed_ & 0xFFu;
+        params_left_ = params[command];
+        if (params_left_ != 0u) return;
+        follow(command, 0u);
+    }
+}
+
+void NdsGxQueue::make_room() {
+    read_seen_ = read.load(std::memory_order_acquire);
+    if (write_ - read_seen_ < kSize) return;
+    // Full: run some here rather than wait.
+    publish();
+    std::lock_guard<std::mutex> hold(lock);
+    inline_ += run(kSize);
+    read_seen_ = read.load(std::memory_order_relaxed);
+}
+
+void NdsGxQueue::push(uint32_t command, uint32_t value) {
+    if (write_ - read_seen_ >= kSize) make_room();
     (*ring)[write_ % kSize] = {command, value};
     ++write_;
     ++queued_;
 }
 
 void NdsGxQueue::publish() {
+    published_ = write_;
     written.store(write_, std::memory_order_release);
     if (write_ - read.load(std::memory_order_acquire) >= kWake &&
         asleep.load()) {
@@ -85,24 +138,25 @@ uint32_t NdsGxQueue::words(const uint8_t* data, uint32_t count) {
         uint32_t value;
         std::memcpy(&value, data + i * 4u, sizeof value);
         if (params_left_ != 0u) {
-            --params_left_;
+            if (--params_left_ == 0u) {
+                // The commands followed have one parameter at most.
+                follow(packed_ & 0xFFu, value);
+                packed_ >>= 8u;
+                next_commands(params);
+            }
         } else {
-            uint32_t left = 0;
             for (uint32_t packed = value; packed; packed >>= 8u) {
-                const uint32_t command = packed & 0xFFu;
-                if (command == kSwapBuffers) {
-                    publish();
+                if ((packed & 0xFFu) == kSwapBuffers) {
                     sync();
                     return i;
                 }
-                left += params[command];
-                status_changed_ |= changes_status(command);
             }
-            params_left_ = left;
+            packed_ = value;
+            next_commands(params);
         }
         push(kWord, value);
     }
-    publish();
+    publish_some();
     return count;
 }
 
@@ -112,19 +166,33 @@ bool NdsGxQueue::port(uint32_t command, uint32_t value) {
         return false;
     }
     if (!begin()) return false;
-    status_changed_ |= changes_status(command);
+    follow(command, value);
     push(command, value);
-    publish();
+    publish_some();
+    return true;
+}
+
+bool NdsGxQueue::write_status(uint32_t value) {
+    if (!flowing_) return false;
+    if (value & kStackError) {
+        status_ &= ~kStackError;
+        proj_level_ = tex_level_ = 0u;
+    }
+    status_ = (status_ & 0x3FFFFFFFu) | (value & 0xC0000000u);
+    push(kStatus, value);
+    publish_some();
     return true;
 }
 
 void NdsGxQueue::finish() {
+    published_ = write_;
     written.store(write_, std::memory_order_release);
     {
         std::lock_guard<std::mutex> hold(lock);
         inline_ += run(kSize);
         nds_gx_settle_timing(g3);
     }
+    read_seen_ = write_;
     flowing_ = false;
     ++syncs_;
 }
@@ -135,7 +203,18 @@ uint32_t NdsGxQueue::run(uint32_t most) {
     const uint32_t total = std::min(end - at, most);
     for (uint32_t left = total; left != 0u;) {
         const Entry& first = (*ring)[at % kSize];
-        if (first.command != kWord) {
+        if (first.command == kStatus) {
+            // GPU3D::Write32's, without the interrupt: that is the emulation
+            // thread's to raise.
+            if (first.value & kStackError) {
+                g3.GXStat &= ~kStackError;
+                g3.ProjMatrixStackPointer = 0;
+                g3.TexMatrixStackPointer = 0;
+            }
+            g3.GXStat = (g3.GXStat & 0x3FFFFFFFu) | (first.value & 0xC0000000u);
+            ++at;
+            --left;
+        } else if (first.command != kWord) {
             g3.RunQueuedCommand(first.command, first.value);
             ++at;
             --left;
