@@ -46,6 +46,7 @@ struct Slot {
 };
 Mutex g_lock;
 Slot g_slots[kMaxThreads];
+std::atomic<int> g_live{0};  // threads made and not closed
 u32 g_next_id = 1;
 
 std::atomic<Handle> g_emu_thread{0};
@@ -228,6 +229,7 @@ Result __wrap_threadCreate(Thread* thread, ThreadFunc entry, void* arg,
     const Result rc =
         __real_threadCreate(thread, entry, arg, stack, size, priority, core);
     if (R_FAILED(rc)) return rc;
+    ++g_live;
     mutexLock(&g_lock);
     for (Slot& slot : g_slots) {
         if (slot.handle) continue;
@@ -244,9 +246,13 @@ Result __wrap_threadClose(Thread* thread) {
     for (Slot& slot : g_slots)
         if (slot.handle == thread->handle) slot.handle = 0;
     mutexUnlock(&g_lock);
-    return __real_threadClose(thread);
+    const Result rc = __real_threadClose(thread);
+    if (R_SUCCEEDED(rc)) --g_live;
+    return rc;
 }
 }
+
+int nds_switch_live_threads() { return g_live.load(); }
 
 void nds_switch_place_emulation_thread() {
     g_emu_thread.store(threadGetCurHandle());

@@ -15,13 +15,18 @@
 namespace {
 class SettingsWriter {
 public:
-    ~SettingsWriter() {
+    ~SettingsWriter() { end(); }
+
+    // Writes what is pending; the next edit starts the thread again.
+    void end() {
+        if (!thread.joinable()) return;
         {
             std::lock_guard<std::mutex> hold(lock);
             stop = true;
         }
         wake.notify_all();
-        if (thread.joinable()) thread.join();
+        thread.join();
+        stop = false;
     }
 
     void queue(const std::string& file,
@@ -122,3 +127,4 @@ void nds_queue_settings_update(const std::string& path,
 }
 
 void nds_flush_settings_file() { writer().flush(); }
+void nds_stop_settings_writer() { writer().end(); }

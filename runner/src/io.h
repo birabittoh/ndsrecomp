@@ -395,6 +395,8 @@ const uint8_t* nds_bus_title_ram_span(uint32_t addr, uint64_t bytes);
 // file it replaces is kept as <path>.before-state.
 void     nds_io_set_cartridge_save_path(const char* path);
 bool     nds_io_flush_cartridge_save();
+// Flushes and ends the thread that writes saves; the next save starts it again.
+void     nds_io_stop_save_writer();
 bool     nds_io_cartridge_save_snapshot(const uint8_t** data, uint32_t* size,
                                         bool* dirty);
 // Overwrites `size` bytes of the cartridge save at `offset`, as a guest

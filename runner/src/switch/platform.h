@@ -39,3 +39,5 @@ void nds_switch_screen_size(int* width, int* height);
 void nds_switch_start_profiler();
 void nds_switch_stop_profiler();
 void nds_switch_place_emulation_thread();
+// Threads made and not closed yet, the profiler and the main one left out.
+int nds_switch_live_threads();

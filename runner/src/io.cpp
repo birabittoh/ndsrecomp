@@ -2166,13 +2166,15 @@ struct SaveWriter {
     bool has_pending = false;
     bool in_flight = false;         // the writer took one and is writing it
     bool started = false;
+    bool stop = false;
+    std::thread thread;
 
     std::mutex write_mutex;         // one write of the file at a time
     uint64_t written_seq = 0;       // the newest image on disk
     std::atomic<uint64_t> next_seq{0};
 };
 
-// Never destroyed: the thread is detached and may outlive static teardown.
+// Never destroyed: the thread may outlive static teardown.
 SaveWriter& save_writer() {
     static SaveWriter* writer = new SaveWriter;
     return *writer;
@@ -2208,7 +2210,8 @@ void save_writer_loop() {
     SaveWriter& w = save_writer();
     std::unique_lock<std::mutex> lock(w.queue_mutex);
     for (;;) {
-        w.wake.wait(lock, [&w] { return w.has_pending; });
+        w.wake.wait(lock, [&w] { return w.has_pending || w.stop; });
+        if (!w.has_pending) return;
         const auto first = std::chrono::steady_clock::now();
         for (;;) {
             const uint64_t seen = w.pending_seq;
@@ -2284,7 +2287,7 @@ void queue_cartridge_save() {
         w.has_pending = true;
         if (!w.started) {
             w.started = true;
-            std::thread(save_writer_loop).detach();
+            w.thread = std::thread(save_writer_loop);
         }
     }
     w.wake.notify_one();
@@ -2324,6 +2327,19 @@ bool nds_io_flush_cartridge_save() {
     std::unique_lock<std::mutex> lock(w.queue_mutex);
     w.idle.wait(lock, [&w] { return !w.in_flight; });
     return ok;
+}
+
+void nds_io_stop_save_writer() {
+    nds_io_flush_cartridge_save();
+    SaveWriter& w = save_writer();
+    if (!w.thread.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lock(w.queue_mutex);
+        w.stop = true;
+    }
+    w.wake.notify_all();
+    w.thread.join();
+    w.stop = w.started = false;
 }
 
 const char* nds_io_cartridge_save_path() {

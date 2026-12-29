@@ -14,7 +14,13 @@
 #if defined(NDS_COMPANION)
 #include "../companion.h"
 #endif
+#include "../frontend.h"
+#include "../gpu2d.h"
+#include "../gpu3d.h"
+#include "../io.h"
 #include "../progress.h"
+#include "../spu.h"
+#include "../wifi_net.h"
 
 #include <atomic>
 #include <cerrno>
@@ -22,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -34,6 +41,11 @@
 #include <unistd.h>
 
 #include <switch.h>
+
+namespace {
+std::mutex g_detached_lock;
+std::vector<pthread_t> g_detached;
+}  // namespace
 
 extern "C" {
 int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*),
@@ -52,10 +64,10 @@ int __wrap_pthread_create(pthread_t* thread, const pthread_attr_t* attr,
 }
 
 // libnx has no detach: it returns an error, which std::thread::detach() turns
-// into an exception. Only what joining would free is lost, and the runner
-// detaches a thread once, for the life of the process (the save writer).
+// into an exception. Kept here instead, for join_detached() to free at the end.
 int __wrap_pthread_detach(pthread_t thread) {
-    (void)thread;
+    const std::lock_guard<std::mutex> hold(g_detached_lock);
+    g_detached.push_back(thread);
     return 0;
 }
 
@@ -308,6 +320,62 @@ void log_system() {
                      ? "" : " (start it with a game's title override: hold R)");
 }
 
+// Frees the detached threads that have ended, or do within two seconds.
+void join_detached() {
+    const std::lock_guard<std::mutex> hold(g_detached_lock);
+    const u64 deadline = armGetSystemTick() + armNsToTicks(2'000'000'000);
+    for (const pthread_t thread : g_detached) {
+        // libnx's pthread_t points to its Thread.
+        const Handle handle = reinterpret_cast<const Thread*>(thread)->handle;
+        const u64 now = armGetSystemTick();
+        if (R_SUCCEEDED(svcWaitSynchronizationSingle(
+                handle, now < deadline ? armTicksToNs(deadline - now) : 0)))
+            pthread_join(thread, nullptr);
+    }
+    g_detached.clear();
+}
+
+// Ends the threads that otherwise last as long as the process. Static
+// destructors would, but do not run here: libnx leaves without exit().
+void stop_threads() {
+    nds_io_stop_save_writer();
+    nds_stop_settings_writer();
+    nds_wifi3d_detach();
+    nds_gpu3d_set_geometry_thread(false);
+    nds_gpu3d_set_threaded(false);
+    nds_gpu2d_shutdown_workers();
+    nds_spu_set_threaded(false);
+    join_detached();
+}
+
+// Whether the loader can take this program out of memory and give its heap to
+// the next one: no thread left to run unmapped code, and no page still lent to
+// the kernel, a service or the GPU.
+bool can_return_to_loader() {
+    const int threads = nds_switch_live_threads();
+    if (threads)
+        std::fprintf(stderr, "[switch] %d threads are left\n", threads);
+    if (!envHasHeapOverride()) return false;
+    int lent = 0;
+    u64 at = reinterpret_cast<u64>(envGetHeapOverrideAddr());
+    const u64 end = at + envGetHeapOverrideSize();
+    while (at < end) {
+        MemoryInfo info{};
+        u32 page;
+        if (R_FAILED(svcQueryMemory(&info, &page, at))) return false;
+        if ((info.perm != Perm_Rw || info.attr || info.ipc_refcount ||
+             info.device_refcount) && ++lent <= 16)
+            std::fprintf(stderr,
+                         "[switch] heap at 0x%llx, 0x%llx bytes still in use: "
+                         "type 0x%x, attr 0x%x, perm %u, ipc %u, device %u\n",
+                         (unsigned long long)info.addr,
+                         (unsigned long long)info.size, info.type, info.attr,
+                         info.perm, info.ipc_refcount, info.device_refcount);
+        at = info.addr + info.size;
+    }
+    return threads == 0 && lent == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -370,7 +438,8 @@ int main(int argc, char** argv) {
     Result rc = threadCreate(&thread, run_runner, &run, nullptr, kRunnerStack,
                              0x2C, 0);
     if (R_SUCCEEDED(rc)) rc = threadStart(&thread);
-    if (R_SUCCEEDED(rc)) {
+    const bool ran = R_SUCCEEDED(rc);
+    if (ran) {
         threadWaitForExit(&thread);
         threadClose(&thread);
     } else {
@@ -389,17 +458,28 @@ int main(int argc, char** argv) {
                      (unsigned long long)(armTicksToNs(armGetSystemTick() -
                                                        g_exit_requested_at) /
                                           1000000u));
+    // Asked to close, the console is waiting to see the title end; otherwise
+    // the Homebrew Menu comes back, if nothing of this program stays behind.
+    bool back = false;
+    if (!asked) stop_threads();
     flushing.store(false);
     flusher.join();
+    if (!asked) {
+        if (sockets) socketExit();
+        back = !ran || can_return_to_loader();
+        std::fprintf(stderr, "[switch] %s\n",
+                     back ? "back to the Homebrew Menu" : "closing to HOME");
+    }
     std::fflush(nullptr);
     appletUnhook(&g_exit_hook);
     appletUnlockExit();
-    // Everything is on the card. Returning would load the Homebrew Menu into
-    // a title the console is waiting to see end.
-    if (asked) {
-        fsdevCommitDevice("sdmc");
-        svcExitProcess();
-    }
-    if (sockets) socketExit();
-    return run.result;
+    fsdevCommitDevice("sdmc");
+    if (back) return run.result;
+    // Unasked, the console takes a process that ends for one that failed, and
+    // says so. ISelfController's Exit announces it; the console then ends the
+    // process. libnx leaves this out for a .nro.
+    if (!asked &&
+        R_SUCCEEDED(serviceDispatch(appletGetServiceSession_SelfController(), 0)))
+        svcSleepThread(10'000'000'000);
+    svcExitProcess();
 }
