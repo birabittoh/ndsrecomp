@@ -1092,7 +1092,7 @@ void ClipSegment(Vertex* outbuf, Vertex* vin, Vertex* vout)
 }
 
 template<int comp, bool attribs>
-int ClipAgainstPlane(const GPU3D& gpu, Vertex* vertices, int nverts, int clipstart)
+int ClipAgainstPlane(u32 polyattr, Vertex* vertices, int nverts, int clipstart)
 {
     Vertex temp[10];
     int prev, next;
@@ -1112,7 +1112,7 @@ int ClipAgainstPlane(const GPU3D& gpu, Vertex* vertices, int nverts, int clipsta
         Vertex vtx = vertices[i];
         if (vtx.Position[comp] > vtx.Position[3])
         {
-            if ((comp == 2) && (!(gpu.CurPolygonAttr & (1<<12)))) return 0;
+            if ((comp == 2) && (!(polyattr & (1<<12)))) return 0;
 
             Vertex* vprev = &vertices[prev];
             if (vprev->Position[comp] <= vprev->Position[3])
@@ -1173,7 +1173,7 @@ int ClipAgainstPlane(const GPU3D& gpu, Vertex* vertices, int nverts, int clipsta
 }
 
 template<bool attribs>
-int ClipPolygon(GPU3D& gpu, Vertex* vertices, int nverts, int clipstart)
+int ClipPolygon(u32 polyattr, Vertex* vertices, int nverts, int clipstart)
 {
     // clip.
     // for each vertex:
@@ -1186,13 +1186,13 @@ int ClipPolygon(GPU3D& gpu, Vertex* vertices, int nverts, int clipstart)
     // clipping seems to process the Y plane before the X plane.
 
     // Z clipping
-    nverts = ClipAgainstPlane<2, attribs>(gpu, vertices, nverts, clipstart);
+    nverts = ClipAgainstPlane<2, attribs>(polyattr, vertices, nverts, clipstart);
 
     // Y clipping
-    nverts = ClipAgainstPlane<1, attribs>(gpu, vertices, nverts, clipstart);
+    nverts = ClipAgainstPlane<1, attribs>(polyattr, vertices, nverts, clipstart);
 
     // X clipping
-    nverts = ClipAgainstPlane<0, attribs>(gpu, vertices, nverts, clipstart);
+    nverts = ClipAgainstPlane<0, attribs>(polyattr, vertices, nverts, clipstart);
 
     return nverts;
 }
@@ -1454,7 +1454,7 @@ void GPU3D::SubmitPolygon() noexcept
 
     // clipping
 
-    nverts = ClipPolygon<true>(*this, clippedvertices, nverts, clipstart);
+    nverts = ClipPolygon<true>(CurPolygonAttr, clippedvertices, nverts, clipstart);
     if (nverts == 0)
     {
         LastStripPolygon = NULL;
@@ -1999,12 +1999,20 @@ void GPU3D::CalculateLighting() noexcept
 
 void GPU3D::BoxTest(const u32* params) noexcept
 {
+    AddCycles(254);
+    GXStat &= ~(1<<1);
+    UpdateClipMatrix();
+    if (BoxInView(ClipMatrix, params, {CurPolygonAttr, Viewport, RenderWidth,
+                                       RenderHeight, GuestWideProjection}))
+        GXStat |= (1<<1);
+}
+
+bool GPU3D::BoxInView(const s32* ClipMatrix, const u32* params, const BoxView& view) noexcept
+{
+    const u32* const Viewport = view.Viewport;
     Vertex cube[8];
     Vertex face[10];
     int res;
-
-    AddCycles(254);
-    GXStat &= ~(1<<1);
 
     s16 x0 = (s16)(params[0] & 0xFFFF);
     s16 y0 = ((s32)params[0]) >> 16;
@@ -2026,7 +2034,6 @@ void GPU3D::BoxTest(const u32* params) noexcept
     cube[6].Position[0] = x1; cube[6].Position[1] = y0; cube[6].Position[2] = z1;
     cube[7].Position[0] = x1; cube[7].Position[1] = y1; cube[7].Position[2] = z1;
 
-    UpdateClipMatrix();
     for (int i = 0; i < 8; i++)
     {
         s32 x = cube[i].Position[0];
@@ -2041,68 +2048,45 @@ void GPU3D::BoxTest(const u32* params) noexcept
         // the guest skips whole models (including MKDS karts and items) in
         // the extra horizontal band before their vertices reach rendering.
         // Keep native/subviewport and guest-widened projections unchanged.
-        if (!GuestWideProjection &&
-            RenderWidth > 256 && Viewport[0] == 0 && Viewport[4] == 256)
+        if (!view.GuestWide &&
+            view.Width > 256 && Viewport[0] == 0 && Viewport[4] == 256)
             cube[i].Position[0] = static_cast<s32>(
-                (static_cast<s64>(cube[i].Position[0]) * 256) / RenderWidth);
-        if (RenderHeight > 192 && Viewport[3] == 0 && Viewport[5] == 192)
+                (static_cast<s64>(cube[i].Position[0]) * 256) / view.Width);
+        if (view.Height > 192 && Viewport[3] == 0 && Viewport[5] == 192)
             cube[i].Position[1] = static_cast<s32>(
-                (static_cast<s64>(cube[i].Position[1]) * 192) / RenderHeight);
+                (static_cast<s64>(cube[i].Position[1]) * 192) / view.Height);
     }
 
     // front face (-Z)
     face[0] = cube[0]; face[1] = cube[1]; face[2] = cube[2]; face[3] = cube[3];
-    res = ClipPolygon<false>(*this, face, 4, 0);
-    if (res > 0)
-    {
-        GXStat |= (1<<1);
-        return;
-    }
+    res = ClipPolygon<false>(view.PolygonAttr, face, 4, 0);
+    if (res > 0) return true;
 
     // back face (+Z)
     face[0] = cube[4]; face[1] = cube[5]; face[2] = cube[6]; face[3] = cube[7];
-    res = ClipPolygon<false>(*this, face, 4, 0);
-    if (res > 0)
-    {
-        GXStat |= (1<<1);
-        return;
-    }
+    res = ClipPolygon<false>(view.PolygonAttr, face, 4, 0);
+    if (res > 0) return true;
 
     // left face (-X)
     face[0] = cube[0]; face[1] = cube[3]; face[2] = cube[4]; face[3] = cube[5];
-    res = ClipPolygon<false>(*this, face, 4, 0);
-    if (res > 0)
-    {
-        GXStat |= (1<<1);
-        return;
-    }
+    res = ClipPolygon<false>(view.PolygonAttr, face, 4, 0);
+    if (res > 0) return true;
 
     // right face (+X)
     face[0] = cube[1]; face[1] = cube[2]; face[2] = cube[7]; face[3] = cube[6];
-    res = ClipPolygon<false>(*this, face, 4, 0);
-    if (res > 0)
-    {
-        GXStat |= (1<<1);
-        return;
-    }
+    res = ClipPolygon<false>(view.PolygonAttr, face, 4, 0);
+    if (res > 0) return true;
 
     // bottom face (-Y)
     face[0] = cube[0]; face[1] = cube[1]; face[2] = cube[6]; face[3] = cube[5];
-    res = ClipPolygon<false>(*this, face, 4, 0);
-    if (res > 0)
-    {
-        GXStat |= (1<<1);
-        return;
-    }
+    res = ClipPolygon<false>(view.PolygonAttr, face, 4, 0);
+    if (res > 0) return true;
 
     // top face (+Y)
     face[0] = cube[2]; face[1] = cube[3]; face[2] = cube[4]; face[3] = cube[7];
-    res = ClipPolygon<false>(*this, face, 4, 0);
-    if (res > 0)
-    {
-        GXStat |= (1<<1);
-        return;
-    }
+    res = ClipPolygon<false>(view.PolygonAttr, face, 4, 0);
+    if (res > 0) return true;
+    return false;
 }
 
 void GPU3D::PosTest() noexcept

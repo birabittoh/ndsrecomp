@@ -4053,7 +4053,9 @@ struct OwnedPresentationFrame {
         powered_off=nds_powered_off();
         if (powered_off || nds_gpu3d_compute_runtime_failed()) return;
         const auto* native=nds_gpu2d_framebuffer(0);
-        native_top.assign(native,native+256u*192u);
+        // Only observe_top_black_bands reads it.
+        if (g_black_band.enabled) native_top.assign(native,native+256u*192u);
+        else native_top.clear();
         const uint32_t* top=native;
         const uint32_t* bottom=nds_gpu2d_framebuffer(1);
         widths[0]=widths[1]=256;
@@ -8511,7 +8513,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         bool direct_present=false;
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
         if (cpu_handoff) {
-            native_top=presented->native_top.data();
+            native_top=presented->native_top.empty() ? nullptr : presented->native_top.data();
             top_pixels=presented->pixels[0].data(); bottom_pixels=presented->pixels[1].data();
             top_width=presented->widths[0]; bottom_width=presented->widths[1];
             direct_present=presented->direct;

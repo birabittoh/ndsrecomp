@@ -215,6 +215,15 @@ public:
     // (FIFO IRQ and DMA): the caller does, so another thread may run them.
     u32 RunQueuedWords(const u8* data, u32 count) noexcept;
     void RunQueuedCommand(u32 command, u32 val) noexcept;
+    // BOX_TEST's answer, from what it depends on alone.
+    struct BoxView
+    {
+        u32 PolygonAttr;      // as of the last BEGIN_VTXS
+        const u32* Viewport;  // GPU3D's six words
+        u32 Width, Height;    // the 3D view's
+        bool GuestWide;
+    };
+    [[nodiscard]] static bool BoxInView(const s32* clip, const u32* params, const BoxView& view) noexcept;
     void WriteDecodedGXFIFO(u32 value, const u8* commands, u32 count) noexcept;
     ProjectionCache NativeProjectionCache;
     void ProjectVertex(Vertex* vertex) noexcept;

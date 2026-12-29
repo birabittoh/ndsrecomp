@@ -4,10 +4,25 @@
 #include <chrono>
 #include <cstring>
 
+// The engine's own arithmetic (GPU3D.cpp).
+namespace melonDS {
+void MatrixLoadIdentity(s32* m);
+void MatrixLoad4x4(s32* m, s32* s);
+void MatrixLoad4x3(s32* m, s32* s);
+void MatrixMult4x4(s32* m, s32* s);
+void MatrixMult4x3(s32* m, s32* s);
+void MatrixMult3x3(s32* m, s32* s);
+void MatrixScale(s32* m, s32* s);
+void MatrixTranslate(s32* m, s32* s);
+}  // namespace melonDS
+
 namespace {
 constexpr uint32_t kSwapBuffers = 0x50u;
 
 constexpr uint32_t kStackError = 1u << 15;
+constexpr uint32_t kBoxInView = 1u << 1;
+
+template <class T> void copy(T& to, const T& from) { std::memcpy(&to, &from, sizeof to); }
 }  // namespace
 
 void nds_gx_settle_timing(melonDS::GPU3D& g3) {
@@ -52,24 +67,89 @@ bool NdsGxQueue::begin() {
     pos_level_ = uint32_t(g3.PosMatrixStackPointer);
     proj_level_ = uint32_t(g3.ProjMatrixStackPointer);
     tex_level_ = uint32_t(g3.TexMatrixStackPointer);
+    copy(proj_, g3.ProjMatrix);
+    copy(pos_, g3.PosMatrix);
+    copy(vec_, g3.VecMatrix);
+    copy(proj_stack_, g3.ProjMatrixStack);
+    copy(pos_stack_, g3.PosMatrixStack);
+    copy(vec_stack_, g3.VecMatrixStack);
+    clip_dirty_ = true;
+    copy(viewport_, g3.Viewport);
+    next_attr_ = g3.PolygonAttr;
+    attr_ = g3.CurPolygonAttr;
+    copy(params_, g3.ExecParams);
+    param_count_ = g3.ExecParamCount;
     packed_ = params_left_ = 0;
     flowing_ = true;
     return true;
 }
 
-// What GXSTAT shows of the matrix stacks: GPU3D::ExecuteCommand's own steps.
-void NdsGxQueue::follow(uint32_t command, uint32_t value) {
+// GPU3D::ExecuteEntry's collecting of parameters.
+void NdsGxQueue::entry(uint32_t command, uint32_t value) {
+    const uint32_t wanted = melonDS::GPU3D::CommandParamCounts()[command];
+    if (wanted <= 1u) {
+        follow(command, &value);
+        return;
+    }
+    params_[param_count_++] = value;
+    if (param_count_ < 2u || param_count_ < wanted) return;
+    param_count_ = 0u;
+    follow(command, params_);
+}
+
+// `change` on the matrix the mode selects; on the vector matrix too in mode 2,
+// if the command does that. The texture matrix cannot be read.
+template <class Change>
+void NdsGxQueue::change_matrix(Change change, bool with_vector) {
+    if (matrix_mode_ == 3u) return;
+    clip_dirty_ = true;
+    if (matrix_mode_ == 0u) {
+        change(proj_);
+        return;
+    }
+    change(pos_);
+    if (matrix_mode_ == 2u && with_vector) change(vec_);
+}
+
+void NdsGxQueue::update_clip() {
+    if (!clip_dirty_) return;
+    clip_dirty_ = false;
+    copy(clip_, proj_);
+    melonDS::MatrixMult4x4(clip_, pos_);
+}
+
+bool NdsGxQueue::matrix(uint32_t addr, uint32_t* value) {
+    if (!flowing_ || (addr & 3u)) return false;
+    if (addr - 0x04000640u < 0x40u) {
+        update_clip();
+        *value = uint32_t(clip_[(addr & 0x3Cu) >> 2]);
+        return true;
+    }
+    if (addr - 0x04000680u >= 0x24u) return false;
+    const uint32_t i = (addr - 0x04000680u) >> 2;  // rows of 3, stored as 4
+    *value = uint32_t(vec_[i / 3u * 4u + i % 3u]);
+    return true;
+}
+
+// What a command changes of the state kept here: GPU3D::ExecuteEntry's steps.
+void NdsGxQueue::follow(uint32_t command, const uint32_t* params) {
+    const uint32_t value = params[0];
+    // The helpers only read it.
+    int32_t* const m = reinterpret_cast<int32_t*>(const_cast<uint32_t*>(params));
     switch (command) {
     case 0x10: matrix_mode_ = value & 3u; break;
     case 0x11:
         if (matrix_mode_ == 0u) {
             if (proj_level_ > 0u) status_ |= kStackError;
+            copy(proj_stack_, proj_);
             proj_level_ ^= 1u;
         } else if (matrix_mode_ == 3u) {
             if (tex_level_ > 0u) status_ |= kStackError;
             tex_level_ ^= 1u;
         } else {
             if (pos_level_ > 30u) status_ |= kStackError;
+            copy(pos_stack_[pos_level_ & 0x1Fu], pos_);
+            copy(vec_stack_[pos_level_ & 0x1Fu], vec_);
             pos_level_ = (pos_level_ + 1u) & 0x3Fu;
         }
         break;
@@ -77,18 +157,67 @@ void NdsGxQueue::follow(uint32_t command, uint32_t value) {
         if (matrix_mode_ == 0u) {
             if (proj_level_ == 0u) status_ |= kStackError;
             proj_level_ ^= 1u;
+            copy(proj_, proj_stack_);
+            clip_dirty_ = true;
         } else if (matrix_mode_ == 3u) {
             if (tex_level_ == 0u) status_ |= kStackError;
             tex_level_ ^= 1u;
         } else {
             pos_level_ = (pos_level_ - value) & 0x3Fu;  // value: 6 bits, signed
             if (pos_level_ > 30u) status_ |= kStackError;
+            copy(pos_, pos_stack_[pos_level_ & 0x1Fu]);
+            copy(vec_, vec_stack_[pos_level_ & 0x1Fu]);
+            clip_dirty_ = true;
         }
         break;
-    case 0x13: case 0x14:
-        if (matrix_mode_ - 1u < 2u && (value & 0x1Fu) > 30u) status_ |= kStackError;
+    case 0x13:
+        if (matrix_mode_ == 0u) {
+            copy(proj_stack_, proj_);
+        } else if (matrix_mode_ != 3u) {
+            if ((value & 0x1Fu) > 30u) status_ |= kStackError;
+            copy(pos_stack_[value & 0x1Fu], pos_);
+            copy(vec_stack_[value & 0x1Fu], vec_);
+        }
         break;
-    case 0x70: case 0x71: case 0x72:
+    case 0x14:
+        if (matrix_mode_ == 0u) {
+            copy(proj_, proj_stack_);
+            clip_dirty_ = true;
+        } else if (matrix_mode_ != 3u) {
+            if ((value & 0x1Fu) > 30u) status_ |= kStackError;
+            copy(pos_, pos_stack_[value & 0x1Fu]);
+            copy(vec_, vec_stack_[value & 0x1Fu]);
+            clip_dirty_ = true;
+        }
+        break;
+    case 0x15: change_matrix([](Matrix& to) { melonDS::MatrixLoadIdentity(to); }, true); break;
+    case 0x16: change_matrix([m](Matrix& to) { melonDS::MatrixLoad4x4(to, m); }, true); break;
+    case 0x17: change_matrix([m](Matrix& to) { melonDS::MatrixLoad4x3(to, m); }, true); break;
+    case 0x18: change_matrix([m](Matrix& to) { melonDS::MatrixMult4x4(to, m); }, true); break;
+    case 0x19: change_matrix([m](Matrix& to) { melonDS::MatrixMult4x3(to, m); }, true); break;
+    case 0x1A: change_matrix([m](Matrix& to) { melonDS::MatrixMult3x3(to, m); }, true); break;
+    case 0x1B: change_matrix([m](Matrix& to) { melonDS::MatrixScale(to, m); }, false); break;
+    case 0x1C: change_matrix([m](Matrix& to) { melonDS::MatrixTranslate(to, m); }, true); break;
+    case 0x29: next_attr_ = value; break;
+    case 0x40: attr_ = next_attr_; break;
+    case 0x60:
+        viewport_[0] = value & 0xFFu;
+        viewport_[1] = (191u - ((value >> 8) & 0xFFu)) & 0xFFu;
+        viewport_[2] = (value >> 16) & 0xFFu;
+        viewport_[3] = (191u - (value >> 24)) & 0xFFu;
+        viewport_[4] = (viewport_[2] - viewport_[0] + 1u) & 0x1FFu;
+        viewport_[5] = (viewport_[1] - viewport_[3] + 1u) & 0xFFu;
+        break;
+    case 0x70:
+        update_clip();
+        status_ &= ~kBoxInView;
+        // The view's size only changes after a sync.
+        if (melonDS::GPU3D::BoxInView(clip_, params,
+                {attr_, viewport_, g3.GetRenderViewWidth(), g3.GetRenderHeight(),
+                 g3.GetGuestWideProjection()}))
+            status_ |= kBoxInView;
+        break;
+    case 0x71: case 0x72:
         status_changed_ = true;  // the result has to be worked out
         break;
     }
@@ -100,7 +229,7 @@ void NdsGxQueue::next_commands(const uint8_t* params) {
         const uint32_t command = packed_ & 0xFFu;
         params_left_ = params[command];
         if (params_left_ != 0u) return;
-        follow(command, 0u);
+        entry(command, 0u);
     }
 }
 
@@ -138,9 +267,8 @@ uint32_t NdsGxQueue::words(const uint8_t* data, uint32_t count) {
         uint32_t value;
         std::memcpy(&value, data + i * 4u, sizeof value);
         if (params_left_ != 0u) {
+            entry(packed_ & 0xFFu, value);
             if (--params_left_ == 0u) {
-                // The commands followed have one parameter at most.
-                follow(packed_ & 0xFFu, value);
                 packed_ >>= 8u;
                 next_commands(params);
             }
@@ -166,7 +294,7 @@ bool NdsGxQueue::port(uint32_t command, uint32_t value) {
         return false;
     }
     if (!begin()) return false;
-    follow(command, value);
+    entry(command, value);
     push(command, value);
     publish_some();
     return true;

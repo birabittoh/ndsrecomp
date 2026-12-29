@@ -1,6 +1,6 @@
 // The geometry thread (gpu3d_queue.h) must leave the 3D engine exactly as
 // running each command at once does: the same random commands to two engines,
-// compared by their whole saved state and by every GXSTAT read.
+// compared by their whole saved state and by every GXSTAT and matrix read.
 #include "gpu3d_queue.h"
 
 #include "NDS.h"
@@ -41,6 +41,8 @@ void Semaphore_Post(Semaphore*, int) {}
 namespace {
 using melonDS::GPU3D;
 uint64_t g_unsynced = 0;  // GXSTAT reads answered while commands wait
+uint64_t g_matrices = 0;  // matrix registers, likewise
+uint64_t g_boxes[2] = {};  // box test results seen without a sync
 uint64_t g_polygons = 0;  // compared, to know the test drew something
 
 std::vector<uint8_t> state_of(GPU3D& g3) {
@@ -101,6 +103,7 @@ struct Commands {
         case 0x60: return 0xBFFF0000u;
         case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: case 0x28:
             return rng() & 0x0FFF0FFFu;
+        case 0x70: return rng() & (rng() % 2u ? 0x0FFF0FFFu : 0x007F007Fu);
         default: return op < 0x20u ? (rng() & 0x1FFFu) : rng();
         }
     }
@@ -148,6 +151,13 @@ bool run(uint32_t seed, uint64_t* total, uint64_t* on_worker) {
         }
     };
     for (int frame = 0; frame < 60; ++frame) {
+        // The view: native, wide and tall, or widened by the guest.
+        queue.sync();
+        for (GPU3D* g : {&a, &b}) {
+            g->SetRenderWidth(frame % 3 ? 342u : 256u);
+            g->SetRenderHeight(frame % 4 == 1 ? 256u : 192u);
+            g->SetGuestWideProjection(frame % 5 == 1);
+        }
         for (int batch = 0; batch < 120; ++batch) {
             Commands c{rng, {}};
             for (uint32_t n = 1u + rng() % 12u; n--;) c.group();
@@ -158,6 +168,23 @@ bool run(uint32_t seed, uint64_t* total, uint64_t* on_worker) {
                 send(c.words.data() + at, n);
                 at += n;
                 if (rng() % 64u == 0u) queue.sync();
+            }
+            if (rng() % 4u == 0u) {  // a whole command on its own port
+                static constexpr uint8_t kPorts[] = {
+                    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+                    0x1A, 0x1B, 0x1C, 0x23, 0x29, 0x40, 0x60, 0x70};
+                const uint32_t op = kPorts[rng() % std::size(kPorts)];
+                const uint32_t wanted = GPU3D::CommandParamCounts()[op];
+                for (uint32_t i = 0; i < std::max(1u, wanted); ++i) {
+                    const uint32_t value = c.parameter(op);
+                    a.Write32(0x04000400u + op * 4u, value);
+                    settle(a);
+                    if (!queue.port(op, value)) {
+                        b.Write32(0x04000400u + op * 4u, value);
+                        settle(b);
+                    }
+                    if (rng() % 32u == 0u) queue.sync();
+                }
             }
             if (rng() % 4u == 0u) {  // a command's own port
                 const uint32_t value = rng() & 0x0FFF0FFFu;
@@ -178,6 +205,7 @@ bool run(uint32_t seed, uint64_t* total, uint64_t* on_worker) {
                 uint32_t got;
                 if (queue.status(&got)) {
                     ++g_unsynced;
+                    ++g_boxes[(got >> 1) & 1u];
                 } else {
                     queue.sync();
                     got = b.Read32(0x04000600u);
@@ -185,6 +213,21 @@ bool run(uint32_t seed, uint64_t* total, uint64_t* on_worker) {
                 if (got != a.Read32(0x04000600u)) {
                     std::printf("seed %u: GXSTAT differs\n", seed);
                     return false;
+                }
+            }
+            if (rng() % 2u == 0u) {  // the clip and vector matrix
+                for (uint32_t addr = 0x04000640u; addr < 0x040006A4u; addr += 4u) {
+                    uint32_t got;
+                    if (queue.matrix(addr, &got)) {
+                        ++g_matrices;
+                    } else {
+                        queue.sync();
+                        got = b.Read32(addr);
+                    }
+                    if (got != a.Read32(addr)) {
+                        std::printf("seed %u: matrix register %08X differs\n", seed, addr);
+                        return false;
+                    }
                 }
             }
             if (rng() % 30u == 0u) {
@@ -218,9 +261,13 @@ int main() {
     for (uint32_t seed = 1; seed <= 12; ++seed)
         if (!run(seed, &total, &on_worker)) return 1;
     std::printf("%llu words the same, %llu%% of them on the thread, "
-                "%llu polygons compared, %llu status reads without a sync\n",
+                "%llu polygons compared, %llu status reads (box in view %llu, "
+                "not %llu) and %llu matrix words without a sync\n",
                 (unsigned long long)total,
                 (unsigned long long)(100u * on_worker / total),
-                (unsigned long long)g_polygons, (unsigned long long)g_unsynced);
-    return on_worker * 20u > total && g_unsynced > 1000u && g_polygons > 10000u ? 0 : 1;
+                (unsigned long long)g_polygons, (unsigned long long)g_unsynced,
+                (unsigned long long)g_boxes[1], (unsigned long long)g_boxes[0],
+                (unsigned long long)g_matrices);
+    return on_worker * 20u > total && g_unsynced > 1000u && g_matrices > 10000u &&
+                   g_boxes[0] > 100u && g_boxes[1] > 100u && g_polygons > 10000u ? 0 : 1;
 }

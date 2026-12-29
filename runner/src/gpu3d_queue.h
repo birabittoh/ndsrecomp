@@ -18,7 +18,7 @@
 #include <mutex>
 #include <thread>
 
-#include "GPU3D.h"
+#include "GPU.h"  // and GPU3D.h, which some disks take for the gpu3d.h here
 
 // After commands ran at no cost in guest time: the engine owes none and is
 // idle, unless a SwapBuffers holds it until VBlank.
@@ -52,6 +52,9 @@ public:
         *value = status_ | (pos_level_ & 0x1Fu) << 8 | proj_level_ << 13;
         return true;
     }
+    // The clip and vector matrix registers (0x04000640 to 0x040006A3), as the
+    // queued commands leave them.
+    bool matrix(uint32_t addr, uint32_t* value);
     // GXSTAT's FIFO interrupt mode (bits 30-31).
     uint32_t irq_mode() const { return status_ >> 30; }
 
@@ -63,7 +66,8 @@ private:
     static constexpr uint32_t kWord = 0x100u;    // a FIFO word
     static constexpr uint32_t kStatus = 0x101u;  // a write to GXSTAT
     static constexpr uint32_t kSize = 1u << 14;
-    static constexpr uint32_t kWake = 48;
+    // Waking the worker costs the emulation thread two system calls.
+    static constexpr uint32_t kWake = 256;
     static constexpr uint32_t kTurn = 64;
     static constexpr uint32_t kBatch = 16;
 
@@ -72,7 +76,10 @@ private:
     void make_room();
     void publish();
     void publish_some() { if (write_ - published_ >= kBatch) publish(); }
-    void follow(uint32_t command, uint32_t value);
+    void entry(uint32_t command, uint32_t value);
+    void follow(uint32_t command, const uint32_t* params);
+    template <class Change> void change_matrix(Change change, bool with_vector);
+    void update_clip();
     void next_commands(const uint8_t* params);
     void finish();
     uint32_t run(uint32_t most);  // lock held
@@ -89,6 +96,15 @@ private:
     // GXSTAT as the queued commands leave it, without the stack levels.
     uint32_t status_ = 0, matrix_mode_ = 0;
     uint32_t pos_level_ = 0, proj_level_ = 0, tex_level_ = 0;
+    // The engine's matrices, viewport and polygon attributes, as the queued
+    // commands leave them: what a matrix read or a box test needs.
+    using Matrix = int32_t[16];
+    Matrix proj_{}, pos_{}, vec_{}, clip_{}, proj_stack_{};
+    Matrix pos_stack_[32]{}, vec_stack_[32]{};
+    bool clip_dirty_ = false;
+    uint32_t viewport_[6]{};
+    uint32_t next_attr_ = 0, attr_ = 0;
+    uint32_t params_[32]{}, param_count_ = 0;  // of a command not complete yet
     uint64_t queued_ = 0, inline_ = 0, syncs_ = 0;
     // Shared.
     std::atomic<uint32_t> written{0}, read{0};

@@ -1422,6 +1422,7 @@ uint32_t nds_gpu3d_read(uint32_t addr, uint32_t width) {
     uint32_t status;
     if (addr == 0x04000600u && width == 4u && g_gx_queue.status(&status))
         return status;
+    if (width == 4u && g_gx_queue.matrix(addr, &status)) return status;
     geometry_sync();
     switch (width) {
         case 1:  return g_nds.GPU.GPU3D.Read8(addr);
@@ -2034,6 +2035,7 @@ bool nds_gpu3d_set_output_width(uint16_t width) {
     if (g_nds.GPU.GPU3D.IsRendererAccelerated() &&
         width != g_nds.GPU.GPU3D.GetRenderWidth())
         return false;
+    geometry_sync();
     g_nds.GPU.GPU3D.SetRenderWidth(width);
     return true;
 }

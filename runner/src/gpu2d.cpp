@@ -2779,6 +2779,7 @@ struct AdaptiveScratch {
     std::array<int16_t, kMaxAdaptiveWidth> sky_rank{};
     std::array<int16_t, kMaxAdaptiveWidth> black_run{};
     std::array<uint32_t, kMaxAdaptiveWidth> repaired_3d{};
+    std::array<uint8_t, kMaxAdaptiveWidth> busy{};  // a layer has a pixel here
     std::array<BgLine, 3> hud_bg_lines{};
 };
 
@@ -3008,7 +3009,48 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
             plain_color = darken(plain_color, mb, 15u);
         plain_color = to_rgb32(plain_color);
     }
+    auto& busy = sc.busy;
+    if (plain) {
+        std::array<uint16_t, 256> any{};
+        for (size_t i = 0; i < hud_bg_count; ++i)
+            for (int x = 0; x < 256; ++x) any[x] |= hud_bg_lines[i].color[x];
+        for (int x = 0; x < output_width; ++x) busy[x] = obj[x].valid;
+        // The same columns hud_x takes below.
+        const auto take = [&](int from, int to, int offset) {
+            for (int x = from; x < to; ++x)
+                busy[x] |= static_cast<uint8_t>(any[x - offset] >> 15);
+        };
+        if (g_adaptive_hud_anchor) {
+            take(0, hud_center_left, 0);
+            take(extra + hud_center_left, extra + hud_center_right, extra);
+            take(output_width - (256 - hud_center_right), output_width,
+                 output_width - 256);
+        } else {
+            take(extra, extra + 256, extra);
+        }
+        if (fixed_layer && !c.metadata_only) std::fill_n(fixed_layer, 256, 0u);
+    }
     for (int x = 0; x < output_width; ++x) {
+        if (plain && !busy[x]) {
+            const void* const next = std::memchr(
+                &busy[x], 1, static_cast<size_t>(output_width - x));
+            const int end = next
+                ? static_cast<int>(static_cast<const uint8_t*>(next) - busy.data())
+                : output_width;
+            if (emit_hd) {
+                const size_t o = static_cast<size_t>(y) * output_width * 2u;
+                uint32_t* const hd_top = g_hd_top_pixels.data() + o;
+                uint32_t* const hd_below = g_hd_below_pixels.data() + o;
+                for (uint32_t* const hd : {hd_top, hd_below})
+                    for (int i = x; i < end; ++i) {
+                        hd[2 * i] = backdrop.color;
+                        hd[2 * i + 1] = plain_meta;
+                    }
+            }
+            if (!c.metadata_only) std::fill(dst + x, dst + end, plain_color);
+            x = end - 1;
+            continue;
+        }
         Pixel top = backdrop;
         Pixel below = backdrop;
         auto push = [&](const Pixel& pixel) {
@@ -3036,27 +3078,6 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
             }
         } else if (x >= extra && x < extra + 256) {
             hud_x = x - extra;
-        }
-        if (plain && !obj[x].valid) {
-            uint16_t any = 0;
-            if (hud_x >= 0)
-                for (size_t i = 0; i < hud_bg_count; ++i)
-                    any |= hud_bg_lines[i].color[hud_x];
-            if (!(any & 0x8000u)) {
-                if (emit_hd) {
-                    const size_t o = (static_cast<size_t>(y) * output_width +
-                                      x) * 2u;
-                    g_hd_top_pixels[o] = g_hd_below_pixels[o] =
-                        backdrop.color;
-                    g_hd_top_pixels[o + 1] = g_hd_below_pixels[o + 1] =
-                        plain_meta;
-                }
-                if (!c.metadata_only) {
-                    dst[x] = plain_color;
-                    if (fixed_layer && hud_x >= 0) fixed_layer[hud_x] = 0u;
-                }
-                continue;
-            }
         }
         // Rectangular windows use the same native coordinate as the HUD
         // source. In the 3D-only widened margins there is no native 2D
