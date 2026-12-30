@@ -536,6 +536,9 @@ void nds_queue_settings_update(const std::string& path,
                                const std::vector<NdsSettingUpdate>& updates);
 void nds_flush_settings_file();
 void nds_stop_settings_writer();  // the same, and ends the thread
+#if defined(__SWITCH__)
+void nds_stop_title_updater();  // cuts off its requests, and ends its threads
+#endif
 std::string nds_toml_string(const std::string& value);
 bool nds_parse_screen_layout(const std::string& value,
                              NdsScreenLayout* out);

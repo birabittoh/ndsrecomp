@@ -25,6 +25,8 @@
 #include <mach-o/dyld.h>
 #elif defined(__ANDROID__)
 #include <SDL3/SDL_system.h>
+#elif defined(__SWITCH__)
+#include "switch/platform.h"
 #endif
 
 #include <nlohmann/json.hpp>
@@ -104,7 +106,8 @@ void MergeShippedToml(const std::filesystem::path& install_root,
 // The release asset's extension. macOS ships a .dmg rather than a tarball
 // because the .app has to keep a working code signature, which the tar
 // reader here (no symlinks, no permission bits) would not preserve. Android
-// ships the signed APK itself, handed to the system installer as it is.
+// ships the signed APK itself, handed to the system installer as it is, and
+// the Switch the .nro.
 std::string_view AssetExtension() {
 #if defined(_WIN32)
     return ".zip";
@@ -112,6 +115,8 @@ std::string_view AssetExtension() {
     return ".dmg";
 #elif defined(__ANDROID__)
     return ".apk";
+#elif defined(__SWITCH__)
+    return ".nro";
 #else
     return ".tar.gz";
 #endif
@@ -165,6 +170,8 @@ std::string HostPlatformId() {
 #else
     return "android-amd64";
 #endif
+#elif defined(__SWITCH__)
+    return "switch-arm64";
 #elif defined(__aarch64__) || defined(_M_ARM64)
     return "linux-arm64";
 #else
@@ -205,6 +212,8 @@ std::filesystem::path SelfUpdater::ExecutablePath() {
     return ec ? std::filesystem::path(buffer) : canonical;
 #elif defined(__ANDROID__)
     return {};
+#elif defined(__SWITCH__)
+    return nds_switch_nro_path();
 #else
     std::error_code ec;
     const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
@@ -227,6 +236,9 @@ std::filesystem::path SelfUpdater::InstallRoot() {
 #if defined(__ANDROID__)
     const char* files = SDL_GetAndroidInternalStoragePath();
     return files ? std::filesystem::path(files) : std::filesystem::path();
+#elif defined(__SWITCH__)
+    return ExecutablePath().empty() ? std::filesystem::path()
+                                    : std::filesystem::path(kNdsSwitchDataDir);
 #else
     const auto exe = ExecutablePath();
     if (exe.empty()) return {};
@@ -238,7 +250,8 @@ std::filesystem::path SelfUpdater::InstallRoot() {
 bool SelfUpdater::SupportsSelfUpdate() {
     // In step with runner/CMakeLists.txt, which only builds an
     // ApplyAndRestart for these platforms.
-#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__) || \
+    defined(__SWITCH__)
     return true;
 #else
     return false;
@@ -268,6 +281,14 @@ SelfUpdater::~SelfUpdater() {
     if (check_thread_.joinable()) check_thread_.join();
     if (install_thread_.joinable()) install_thread_.join();
 }
+
+#if defined(__SWITCH__)
+void SelfUpdater::Stop() {
+    cancel_.Cancel();
+    if (check_thread_.joinable()) check_thread_.join();
+    if (install_thread_.joinable()) install_thread_.join();
+}
+#endif
 
 void SelfUpdater::CheckAsync() {
     bool expected = false;
@@ -307,7 +328,11 @@ void SelfUpdater::CheckWorker(std::string repo, std::string format,
             response.error = std::string("cannot read NDS_UPDATE_RELEASE_FILE ") + fake;
         }
     } else {
+#if defined(__SWITCH__)
+        response = net::HttpGet(url, {}, &cancel_);
+#else
         response = net::HttpGet(url);
+#endif
     }
     if (!response.ok()) {
         std::fprintf(stderr, "[update] release lookup failed: %s\n",
@@ -387,9 +412,9 @@ bool SelfUpdater::HasPendingSelfUpdate(const std::filesystem::path& install_root
     std::error_code ec;
     const auto staging = StagingRoot(install_root);
     if (!std::filesystem::is_directory(staging, ec)) return false;
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__SWITCH__)
     // The system installer applies the APK, so nothing here ever clears the
-    // staging folder. Once the running build is at least the staged
+    // staging folder; on the Switch the swap may have failed. Once the running build is at least the staged
     // version, the file is stale (installed, or updated another way).
     if (!current_version.empty()) {
         const auto staged = StagedApkPath(install_root);
@@ -410,13 +435,15 @@ std::filesystem::path SelfUpdater::StagedApkPath(const std::filesystem::path& in
     std::error_code ec;
     for (const auto& entry :
          std::filesystem::directory_iterator(StagingRoot(install_root), ec)) {
-        if (entry.path().extension() == ".apk") return entry.path();
+        if (entry.path().extension() == ".apk" ||
+            entry.path().extension() == ".nro")
+            return entry.path();
     }
     return {};
 }
 
 std::string SelfUpdater::StagedApkVersion(const std::filesystem::path& apk) {
-    // Staged as "update-<version>.apk" by InstallWorker.
+    // Staged as "update-<version>.apk" (or .nro) by InstallWorker.
     const std::string stem = apk.stem().string();
     constexpr std::string_view kPrefix = "update-";
     return stem.rfind(kPrefix, 0) == 0 ? stem.substr(kPrefix.size()) : std::string();
@@ -467,10 +494,12 @@ void SelfUpdater::InstallWorker(UpdateInfo info, std::filesystem::path install_r
     const bool is_tar_gz = ends_with(".tar.gz");
     const bool is_dmg = ends_with(".dmg");
     const bool is_apk = ends_with(".apk");
+    const bool is_nro = ends_with(".nro");
     const auto temp_archive =
         temp_root / (is_tar_gz ? "download.tar.gz"
                      : is_dmg  ? "download.dmg"
                      : is_apk  ? "download.apk"
+                     : is_nro  ? "download.nro"
                                : "download.zip");
 
     std::fprintf(stderr, "[update] downloading %s\n", info.asset_url.c_str());
@@ -480,19 +509,30 @@ void SelfUpdater::InstallWorker(UpdateInfo info, std::filesystem::path install_r
         install_result_.downloaded_bytes = downloaded;
         install_result_.total_bytes = total;
     };
-    if (!net::HttpDownloadToFile(info.asset_url, temp_archive, progress, download_error)) {
+#if defined(__SWITCH__)
+    net::CancelToken* const cancel = &cancel_;
+#else
+    net::CancelToken* const cancel = nullptr;
+#endif
+    if (!net::HttpDownloadToFile(info.asset_url, temp_archive, progress, download_error,
+                                 cancel)) {
         std::filesystem::remove_all(temp_root, ec);
         fail("download failed: " + download_error);
         return;
     }
 
     if (!info.sha256.empty()) {
+#if defined(__SWITCH__)
+        // With the CPU's SHA instructions: byte by byte takes long there.
+        const std::string actual = nds_switch_file_sha256(temp_archive.string());
+#else
         std::ifstream file(temp_archive, std::ios::binary);
         std::vector<unsigned char> hash(picosha2::k_digest_size);
         picosha2::hash256(std::istreambuf_iterator<char>(file),
                           std::istreambuf_iterator<char>(), hash.begin(), hash.end());
         const std::string actual = picosha2::bytes_to_hex_string(hash.begin(), hash.end());
         file.close();
+#endif
         std::string expected_lower = info.sha256;
         std::transform(expected_lower.begin(), expected_lower.end(),
                        expected_lower.begin(),
@@ -506,12 +546,14 @@ void SelfUpdater::InstallWorker(UpdateInfo info, std::filesystem::path install_r
     }
 
     const auto staging = StagingRoot(install_root);
-    if (is_apk) {
-        // Nothing to unpack: the installer takes the APK whole. The version
+    if (is_apk || is_nro) {
+        // Nothing to unpack: the installer takes the APK whole, and the .nro
+        // is the whole program. The version
         // in the name lets HasPendingSelfUpdate() tell a stale one apart.
         std::filesystem::remove_all(staging, ec);
         std::filesystem::create_directories(staging, ec);
-        std::filesystem::rename(temp_archive, staging / ("update-" + info.version + ".apk"), ec);
+        std::filesystem::rename(temp_archive, staging / ("update-" + info.version +
+                                                         (is_nro ? ".nro" : ".apk")), ec);
         std::error_code ignored;
         std::filesystem::remove_all(temp_root, ignored);
         if (ec) {

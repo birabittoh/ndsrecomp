@@ -2,7 +2,7 @@
 //
 // Windows uses WinHTTP (http_win.cpp), Android java.net.HttpURLConnection
 // over JNI (http_android.cpp, Bionic ships no libcurl and the platform TLS
-// stack is only reachable from Java), and Linux and macOS link libcurl
+// stack is only reachable from Java), and Linux, macOS and the Switch link libcurl
 // (http_curl.cpp) through find_package(CURL REQUIRED), so a build fails fast
 // rather than silently shipping without update checks. Meant to be called
 // from a worker thread: every call here blocks. HTTPS only: a non-https://

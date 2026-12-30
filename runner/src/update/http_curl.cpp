@@ -1,11 +1,12 @@
-// update/http_curl.cpp -- the libcurl backend of update/http.h (Linux and
-// macOS).
+// update/http_curl.cpp -- the libcurl backend of update/http.h (Linux, macOS
+// and the Switch, whose libcurl uses the console's own TLS).
 #include "update/http.h"
 
 #include <curl/curl.h>
 
 #include <fstream>
 #include <mutex>
+#include <vector>
 
 namespace nds::net {
 
@@ -99,6 +100,7 @@ void SetCommonOptions(CURL* curl, const std::string& url, long timeout_sec) {
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, kConnectTimeoutSec);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_sec);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);  // not on the main thread
 }
 
 }  // namespace
@@ -201,7 +203,12 @@ bool HttpDownloadToFile(std::string_view url, const std::filesystem::path& dest,
     }
     EnsureGlobalInit();
 
-    std::ofstream out(dest, std::ios::binary | std::ios::trunc);
+    // Few large writes: each one is slow on an SD card.
+    std::vector<char> buffer(1024 * 1024);
+    std::ofstream out;
+    out.rdbuf()->pubsetbuf(buffer.data(),
+                           static_cast<std::streamsize>(buffer.size()));
+    out.open(dest, std::ios::binary | std::ios::trunc);
     if (!out) {
         error = "failed to open destination file for writing";
         return false;
@@ -228,6 +235,7 @@ bool HttpDownloadToFile(std::string_view url, const std::filesystem::path& dest,
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_cleanup(curl);
     out.close();
+    const bool written = !out.fail();
 
     if (result != CURLE_OK) {
         error = curl_easy_strerror(result);
@@ -235,6 +243,10 @@ bool HttpDownloadToFile(std::string_view url, const std::filesystem::path& dest,
     }
     if (status < 200 || status >= 300) {
         error = "HTTP " + std::to_string(status);
+        return false;
+    }
+    if (!written) {  // the end of the file is only written by close()
+        error = "failed to write the file";
         return false;
     }
     return true;

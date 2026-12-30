@@ -1685,16 +1685,16 @@ endif()
 
 target_sources(nds_runner PRIVATE
     src/title_update.cpp
+    src/update/self_update.cpp
+    src/update/archive.cpp
     vendor/miniz/miniz.c)
 if(NDS_SWITCH)
-    # Always off: a running .nro cannot replace itself.
-    target_sources(nds_runner PRIVATE src/switch/update_stub.cpp)
-else()
+    # The portlibs' libcurl. Before Vulkan, which brings the zlib it needs too.
+    find_package(CURL REQUIRED)
+    target_link_libraries(nds_runner PRIVATE CURL::libcurl)
     target_sources(nds_runner PRIVATE
-        src/update/self_update.cpp
-        src/update/archive.cpp)
-endif()
-if(NDS_SWITCH)
+        src/update/http_curl.cpp
+        src/update/self_update_switch.cpp)
     if(NDS_ACCELERATED_RENDERER STREQUAL "PLUME" AND NDS_ENABLE_COMPUTE_RENDERER)
         # Mesa's NVK, a static library with no loader. After SDL, which asks
         # it for vkGetInstanceProcAddr.

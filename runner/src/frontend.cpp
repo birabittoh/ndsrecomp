@@ -2163,6 +2163,11 @@ void runtime_menu_serve_title(RuntimeMenuState* state,
     nds_title_menu_publish(std::move(rows));
 }
 
+nds::update::SelfUpdater& title_updater() {
+    static nds::update::SelfUpdater updater(nds::update::BuildConfig());
+    return updater;
+}
+
 // The self-updater for title hooks (title_update.h): checks once at
 // startup (unless `enabled` is false: then it stays Off and never contacts
 // the release host), takes the hooks' install request, and applies a
@@ -2171,7 +2176,7 @@ void runtime_menu_serve_title(RuntimeMenuState* state,
 // swap the files.
 std::string serve_title_update(bool enabled, bool* quit) {
     using nds::update::SelfUpdater;
-    static SelfUpdater updater(nds::update::BuildConfig());
+    SelfUpdater& updater = title_updater();
     static const std::filesystem::path install_root = SelfUpdater::InstallRoot();
     static bool started = false;
     static bool installing = false;
@@ -2184,7 +2189,7 @@ std::string serve_title_update(bool enabled, bool* quit) {
         if (!enabled) {
             std::fprintf(stderr, "[update] update check disabled\n");
         } else if (updater.Enabled() && !install_root.empty()) {
-            // Also drops a stale staged APK on Android.
+            // Also drops a stale staged APK on Android, or .nro on the Switch.
             SelfUpdater::HasPendingSelfUpdate(install_root, config.current_version);
             updater.CheckAsync();
         }
@@ -4764,6 +4769,10 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
 }
 
 } // namespace
+
+#if defined(__SWITCH__)
+void nds_stop_title_updater() { title_updater().Stop(); }
+#endif
 
 int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     NdsFrontendOptions options = initial_options;

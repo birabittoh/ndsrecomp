@@ -17,7 +17,8 @@
 // it to exit, does the swap and relaunches the game; see
 // self_update_win.cpp, self_update_posix.cpp and self_update_mac.cpp.
 // Android hands the staged APK to the system package installer instead
-// (self_update_android.cpp).
+// (self_update_android.cpp). The Switch swaps its .nro at once, since the
+// homebrew loader read it whole into memory (self_update_switch.cpp).
 #pragma once
 
 #include <atomic>
@@ -29,6 +30,8 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+
+#include "update/http.h"
 
 namespace nds::update {
 
@@ -62,7 +65,7 @@ struct Config {
 Config BuildConfig();
 
 // "win-amd64", "linux-amd64", "linux-arm64", "mac-amd64", "mac-arm64",
-// "android-arm64": the {platform} of a release asset, so it has to match the
+// "android-arm64", "switch-arm64": the {platform} of a release asset, so it has to match the
 // release workflow's matrix.
 std::string HostPlatformId();
 
@@ -92,6 +95,12 @@ public:
     // !Enabled().
     void CheckAsync();
 
+#if defined(__SWITCH__)
+    // Cuts off a check or an install and ends their threads, for good. Only
+    // the Switch needs it: there no destructor runs at the end.
+    void Stop();
+#endif
+
     CheckState state() const { return state_.load(std::memory_order_acquire); }
 
     // The matched, newer release once state() is kUpdateAvailable.
@@ -114,7 +123,8 @@ public:
     // in a macOS .app, where the executable sits in Contents/MacOS and the
     // bundle's parent owns the install (the bundle is swapped whole; see
     // self_update_mac.cpp), and on Android, the app's internal files
-    // directory (the FileProvider serves the staged APK from there).
+    // directory (the FileProvider serves the staged APK from there). On the
+    // Switch, the data folder, wherever on the card the .nro is.
     static std::filesystem::path InstallRoot();
 
     // The .app holding `executable_path` (.../Foo.app/Contents/MacOS/foo),
@@ -139,12 +149,14 @@ public:
 
     // True if an update is staged and waiting for ApplyAndRestart(). On
     // Android a staged APK no newer than `current_version` is discarded
-    // here, since the system installer never clears the staging folder.
+    // here, since the system installer never clears the staging folder; so is
+    // a .nro on the Switch, left by an update that could not be applied.
     static bool HasPendingSelfUpdate(const std::filesystem::path& install_root,
                                      const std::string& current_version);
 
-    // The staged "update-<version>.apk" (empty if none) and the version its
-    // name carries. Android only in practice; pure path inspection.
+    // The staged "update-<version>.apk", or .nro (empty if none), and the
+    // version its name carries. Android and the Switch only in practice; pure
+    // path inspection.
     static std::filesystem::path StagedApkPath(const std::filesystem::path& install_root);
     static std::string StagedApkVersion(const std::filesystem::path& apk);
 
@@ -163,6 +175,9 @@ public:
     // FileProvider with authority "<applicationId>.fileprovider" whose paths
     // cover StagingRoot(), request REQUEST_INSTALL_PACKAGES, and depend on
     // androidx.core; `executable_path` is ignored.
+    //
+    // The Switch has the swap done when this returns; the caller quits, and
+    // the homebrew loader starts the new version.
     static bool ApplyAndRestart(const std::filesystem::path& install_root,
                                 const std::filesystem::path& executable_path);
 
@@ -181,6 +196,9 @@ private:
     void InstallWorker(UpdateInfo info, std::filesystem::path install_root);
 
     Config config_;
+#if defined(__SWITCH__)
+    net::CancelToken cancel_;
+#endif
 
     std::atomic<bool> check_in_flight_{false};
     std::thread check_thread_;

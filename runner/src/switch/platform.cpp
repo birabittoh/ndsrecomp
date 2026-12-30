@@ -334,6 +334,52 @@ bool nds_switch_keyboard_present() {
     return used.load() || (state.modifiers >> 32) != 0;
 }
 
+namespace {
+std::string g_nro_path;
+
+void find_nro_path(const char* argument) {
+    constexpr std::string_view kCard = "sdmc:";
+    std::string path = argument ? argument : "";
+    if (path.compare(0, kCard.size(), kCard) == 0) path.erase(0, kCard.size());
+    struct stat info;
+    if (!path.empty() && path[0] == '/' && stat(path.c_str(), &info) == 0 &&
+        S_ISREG(info.st_mode))
+        g_nro_path = path;
+}
+}  // namespace
+
+const std::string& nds_switch_nro_path() { return g_nro_path; }
+
+void nds_switch_start_next(const std::string& path) {
+    const std::string full = "sdmc:" + path;
+    if (!envHasNextLoad() ||
+        R_FAILED(envSetNextLoad(full.c_str(), ("\"" + full + "\"").c_str())))
+        std::fprintf(stderr, "[switch] the loader cannot start %s by itself\n",
+                     full.c_str());
+}
+
+std::string nds_switch_file_sha256(const std::string& path) {
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+    if (!file) return {};
+    std::vector<u8> buffer(1024 * 1024);
+    std::setvbuf(file, nullptr, _IONBF, 0);  // `buffer` is one already
+    Sha256Context context;
+    sha256ContextCreate(&context);
+    while (const size_t got = std::fread(buffer.data(), 1, buffer.size(), file))
+        sha256ContextUpdate(&context, buffer.data(), got);
+    const bool ok = !std::ferror(file);
+    std::fclose(file);
+    if (!ok) return {};
+    u8 hash[SHA256_HASH_SIZE];
+    sha256ContextGetHash(&context, hash);
+    std::string hex;
+    for (const u8 byte : hash) {
+        hex += "0123456789abcdef"[byte >> 4];
+        hex += "0123456789abcdef"[byte & 15];
+    }
+    return hex;
+}
+
 void nds_switch_screen_size(int* width, int* height) {
     const bool docked =
         appletGetOperationMode() == AppletOperationMode_Console;
@@ -445,6 +491,7 @@ void join_detached() {
 void stop_threads() {
     nds_io_stop_save_writer();
     nds_stop_settings_writer();
+    nds_stop_title_updater();
 #if NDS_ONLINE
     nds_online_set_enabled(false);  // frees the link, which has threads too
     nds_online_stop();
@@ -491,6 +538,7 @@ int main(int argc, char** argv) {
     mkdir("/switch", 0777);
     mkdir(kDataDir, 0777);
     chdir(kDataDir);
+    find_nro_path(argc > 0 ? argv[0] : nullptr);
     restore_replaced_files(kDataDir);
     restore_replaced_files(std::string(kDataDir) + "/saves");
 

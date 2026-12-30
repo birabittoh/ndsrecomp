@@ -39,6 +39,17 @@ bool nds_switch_exit_requested();
 // Switch port says yes even without one.
 bool nds_switch_keyboard_present();
 
+// This program's .nro, as an absolute path without "sdmc:"; empty when it is
+// not a file on the card.
+const std::string& nds_switch_nro_path();
+
+// Has the homebrew loader start the .nro at `path` once this program returns to
+// it, in place of the Homebrew Menu.
+void nds_switch_start_next(const std::string& path);
+
+// The file's SHA-256 in lowercase hex, empty when it cannot be read.
+std::string nds_switch_file_sha256(const std::string& path);
+
 // The screen in pixels: 1280x720 in the hands, 1920x1080 docked.
 void nds_switch_screen_size(int* width, int* height);
 
