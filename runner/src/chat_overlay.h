@@ -30,6 +30,9 @@ struct NdsChatOverlayInput {
     bool open = false;
     std::string text;   // UTF-8
     size_t cursor = 0;  // byte offset into text
+    // How much of the screen's height, from its top, the system's on-screen
+    // keyboard leaves uncovered (0..1): the panel sits at the bottom of that.
+    double visible = 1.0;
 };
 void nds_chat_overlay_set_input(const NdsChatOverlayInput& input);
 NdsChatOverlayInput nds_chat_overlay_input();

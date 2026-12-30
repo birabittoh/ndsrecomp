@@ -518,7 +518,12 @@ void nds_chat_overlay_layout(int width, int height,
     const int reserve = keep_clear <= 0 ? 0 : keep_clear;
     const int cols =
         (width - 2 * kMargin - kPad - 1 - reserve) / kNdsChatCellWidth;
-    int max_rows = (height - 2 * kMargin) / kNdsChatCellHeight;
+    // A row for the history and one for the input at the least.
+    const int area = input.open && input.visible < 1.0
+        ? std::min(height, std::max(int(height * input.visible),
+                                    2 * kMargin + 2 * kNdsChatWideCellHeight))
+        : height;
+    int max_rows = (area - 2 * kMargin) / kNdsChatCellHeight;
     if (cols < 8 || max_rows < 2) return;
 
     // History rows, newest last, each with its fade.
@@ -583,7 +588,7 @@ void nds_chat_overlay_layout(int width, int height,
     for (const Row& r : input_rows) wide = wide || HasWide(r);
     const int cell_h = wide ? kNdsChatWideCellHeight : kNdsChatCellHeight;
     const int drop = wide ? 2 : 0;
-    max_rows = (height - 2 * kMargin) / cell_h;
+    max_rows = (area - 2 * kMargin) / cell_h;
 
     // Keep everything on screen: input rows first (the last ones, if a
     // tiny screen cannot hold them all), then the newest history.
@@ -596,7 +601,7 @@ void nds_chat_overlay_layout(int width, int height,
     if (total == 0) return;
 
     const int x = kMargin;
-    int y = height - kMargin - total * cell_h;
+    int y = area - kMargin - total * cell_h;
     const int panel_w = kPad + cols * kNdsChatCellWidth + 1;
     if (input.open) {
         if (!history.empty())

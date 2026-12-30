@@ -180,6 +180,34 @@ bool TestKeepClear() {
     return ok;
 }
 
+// With the system's keyboard up, the open panel sits right above it, however
+// much there is to show; the input stays on it.
+bool TestAboveKeyboard() {
+    bool ok = true;
+    std::vector<NdsChatLine> lines;
+    for (int i = 0; i < 12; ++i) lines.push_back(Line("Ally", "hello", 0));
+    NdsChatOverlayInput input;
+    input.open = true;
+    for (const double visible : {0.25, 0.4, 0.75})
+    for (const size_t length : {size_t(0), size_t(5), size_t(240)}) {
+        input.text = std::string(length, 'w');
+        input.cursor = length;
+        input.visible = visible;
+        std::vector<NdsChatOverlayRect> out;
+        nds_chat_overlay_layout(256, 192, lines, input, 0, &out);
+        bool top = !out.empty(), cursor = false;
+        int bottom = 0;
+        for (const auto& r : out) {
+            top &= r.y >= 0 && r.y + r.h <= int(192 * visible);
+            bottom = std::max(bottom, r.y + r.h);
+            cursor |= r.w == 1 && r.h == kNdsChatCellHeight - 1;
+        }
+        ok = require(top && cursor && bottom >= int(192 * visible) - 4,
+                     "panel right above the keyboard") && ok;
+    }
+    return ok;
+}
+
 // Prints `rects` as text: '#' bright, '+' background.
 bool TestEditing() {
     bool ok = true;
@@ -251,6 +279,7 @@ int main(int argc, char** argv) {
     ok = TestWide() && ok;
     ok = TestLayout() && ok;
     ok = TestKeepClear() && ok;
+    ok = TestAboveKeyboard() && ok;
     ok = TestEditing() && ok;
     if (!ok) return 1;
     std::printf("chat_overlay_test: ok\n");

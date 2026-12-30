@@ -67,6 +67,9 @@
 #include "android_second_display.h"
 #endif
 #endif
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 
 namespace {
 std::function<void()> g_frontend_reset;
@@ -3367,6 +3370,35 @@ void draw_chat_overlay(const DsTarget& target) {
         draw_chat_overlay(target, frame);
 }
 
+// Where the system's on-screen keyboard starts, as a fraction of the window's
+// height; negative when the system does not say.
+double screen_keyboard_top(SDL_Window* window) {
+#if defined(__SWITCH__)
+    // A property of the patched SDL3 the Switch build links.
+    return SDL_GetFloatProperty(SDL_GetWindowProperties(window),
+                                "SDL.window.switch.keyboard_top", -1.0f);
+#elif defined(__ANDROID__)
+    (void)window;
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env || env->PushLocalFrame(4) != 0) return -1.0;
+    double top = -1.0;
+    if (auto activity = static_cast<jobject>(SDL_GetAndroidActivity())) {
+        jmethodID method = env->GetMethodID(env->GetObjectClass(activity),
+                                            "screenKeyboardTop", "()F");
+        if (method) top = env->CallFloatMethod(activity, method);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        top = -1.0;
+    }
+    env->PopLocalFrame(nullptr);
+    return top;
+#else
+    (void)window;
+    return -1.0;
+#endif
+}
+
 // The on-screen buttons (touch_buttons.h), every frame, over the target's
 // canvas in DS pixels. Whether any shows, for the presenter's overlay.
 bool touch_buttons_wanted() { return nds_touch_buttons_any(); }
@@ -3374,9 +3406,13 @@ bool touch_buttons_wanted() { return nds_touch_buttons_any(); }
 // The window's top and bottom edges and the inset against the screen the
 // buttons are on (touch_buttons.h), in that screen's DS pixels: the buttons
 // sit at the window's edges, not the screen's, where bars lie between (a
-// portrait phone has the screen mid-window).
+// portrait phone has the screen mid-window). `origin_y` and `line_height`: the
+// window pixels where the screen's 192 lines start and that each one takes,
+// left alone when there is no window to measure.
 NdsTouchButtonFrame touch_button_frame(const FrontendPresentation& presentation,
-                                       int ds_width) {
+                                       int ds_width,
+                                       double* origin_y = nullptr,
+                                       double* line_height = nullptr) {
     NdsTouchButtonFrame frame;
     if (!presentation.windows[0]) return frame;
     int drawable_w = 0, drawable_h = 0;
@@ -3409,6 +3445,8 @@ NdsTouchButtonFrame touch_button_frame(const FrontendPresentation& presentation,
     // A taller view: its 2D is the middle 192 lines.
     const int extra = bottom_free ? std::max(content_h - kScreenHeight, 0) / 2
                                   : 0;
+    if (origin_y) *origin_y = main.y + extra * scale;
+    if (line_height) *line_height = scale;
     frame.top = std::min(
         0, -static_cast<int>(std::floor(std::max(main.y, 0) / scale)) - extra);
     if (bottom_free)
@@ -5994,11 +6032,21 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     constexpr uint16_t kChatStartMask = 1u << 3;
     constexpr uint16_t kChatBMask = 1u << 1;
     bool chat_screen_keyboard_seen = false;
+#if defined(__SWITCH__)
+    // The Switch's keyboard has the pad to itself and hands its text over once,
+    // as it closes: whether it did, and until when a pad press is the one that
+    // closed it (performance counter), still down as the pad is read again.
+    bool chat_text_submitted = false;
+    uint64_t chat_pad_ignored_until = 0;
+#endif
     SDL_Window* chat_window = nullptr;
     auto open_chat = [&]() {
         chat_input = {};
         chat_input.open = true;
         chat_screen_keyboard_seen = false;
+#if defined(__SWITCH__)
+        chat_text_submitted = false;
+#endif
         // Drop everything held, so nothing stays pressed for the guest
         // underneath and nothing comes back by itself once the chat closes.
         keyboard_pressed = controller_pressed = mouse_pressed = 0;
@@ -6035,6 +6083,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         nds_chat_overlay_set_input(chat_input);
         chat_window = SDL_GetKeyboardFocus();
         if (!chat_window) chat_window = presentation.windows[0];
+#if defined(__ANDROID__)
+        // SDL's hidden text field goes here. Android scrolls the whole picture
+        // to bring it into view when it is under the display cutout (the
+        // window's top, SDL's default) or the keyboard.
+        int window_w = 0, window_h = 0;
+        SDL_GetWindowSize(chat_window, &window_w, &window_h);
+        const SDL_Rect text_area{0, window_h / 4, 1, 1};
+        SDL_SetTextInputArea(chat_window, &text_area, 0);
+#endif
 #if defined(NDS_HAVE_SDL3)
         SDL_PropertiesID props = SDL_CreateProperties();
         SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN,
@@ -6173,6 +6230,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #else
             case SDL_TEXTINPUT:
 #endif
+#if defined(__SWITCH__)
+                // The whole line, in place of what showed while it was typed.
+                chat_input.text.clear();
+                chat_input.cursor = 0;
+                chat_text_submitted = true;
+#endif
                 nds_chat_edit_insert(&chat_input, event.text.text);
                 chat_edited();
                 return true;
@@ -6193,10 +6256,33 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 chat_screen_keyboard_seen = true;
                 return true;
             case SDL_EVENT_SCREEN_KEYBOARD_HIDDEN:
+                if (!chat_screen_keyboard_seen) return true;
+#if defined(__SWITCH__)
+                chat_pad_ignored_until =
+                    SDL_GetPerformanceCounter() + frequency * 3u / 10u;
+                if (chat_text_submitted && !chat_input.text.empty()) {
+                    send_chat();
+                    return true;
+                }
+#endif
                 // Dismissed on a touchscreen: nothing would type any more.
-                if (chat_screen_keyboard_seen) close_chat();
+                close_chat();
                 return true;
             case SDL_EVENT_TEXT_EDITING:
+#if defined(__SWITCH__)
+            {
+                // The line so far, whole; `start` is the cursor, in characters.
+                chat_input.text.clear();
+                chat_input.cursor = 0;
+                nds_chat_edit_insert(&chat_input, event.edit.text);
+                nds_chat_edit_key(&chat_input, NdsChatEditKey::Home);
+                for (int i = 0; i < event.edit.start &&
+                                chat_input.cursor < chat_input.text.size(); ++i)
+                    nds_chat_edit_key(&chat_input, NdsChatEditKey::Right);
+                chat_edited();
+                return true;
+            }
+#endif
             case SDL_EVENT_FINGER_DOWN:
             case SDL_EVENT_FINGER_UP:
             case SDL_EVENT_FINGER_MOTION:
@@ -6897,6 +6983,23 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // lets its keys go.
         nds_touch_buttons_update();
         check_chat_hold();
+        // The chat's panel stays above the system's keyboard, whose height can
+        // change while it is up.
+        if (chat_input.open && chat_screen_keyboard_seen) {
+            double visible = 1.0, origin = 0.0, line = 0.0;
+            const double top = screen_keyboard_top(presentation.windows[0]);
+            int drawable_w = 0, drawable_h = 0;
+            window_drawable_size(presentation, 0, &drawable_w, &drawable_h);
+            touch_button_frame(presentation, presentation.screen_widths[0],
+                               &origin, &line);
+            if (top >= 0.0 && line > 0.0)
+                visible = std::clamp((top * drawable_h - origin) /
+                                         (line * kScreenHeight), 0.0, 1.0);
+            if (visible != chat_input.visible) {
+                chat_input.visible = visible;
+                chat_edited();
+            }
+        }
         // A close request's answer: a quick save may have run first, and then
         // the game closes (close_prompt.h).
         serve_close_prompt();
@@ -7063,6 +7166,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 if (event.type == SDL_CONTROLLERBUTTONDOWN)
                     runtime_menu_state.key_capture = -1;
             }
+#if defined(__SWITCH__)
+            // The button that closed the keyboard is not a press of its own.
+            if (event.type == SDL_CONTROLLERBUTTONDOWN &&
+                SDL_GetPerformanceCounter() < chat_pad_ignored_until)
+                continue;
+#endif
             // The chat's pending press: its repeats go nowhere, its release
             // before the hold opens the chat input here.
             if (bool up = false;
