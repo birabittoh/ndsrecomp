@@ -324,6 +324,9 @@ std::shared_ptr<IceLink::Peer> IceLink::CreateAgent(int seat, int gen,
     juice_config_t config;
     std::memset(&config, 0, sizeof(config));
     config.concurrency_mode = JUICE_CONCURRENCY_MODE_POLL;
+#if defined(__SWITCH__)
+    config.bind_address = "0.0.0.0";  // IPv4 only, no dual-stack socket
+#endif
     // Relay only, unless the player chose direct connections (SetDirect):
     // then a STUN server gives the agent its public address, and a direct
     // pair is used when one works, the relay otherwise.

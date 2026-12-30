@@ -18,6 +18,9 @@
 #include "../gpu2d.h"
 #include "../gpu3d.h"
 #include "../io.h"
+#if NDS_ONLINE
+#include "../net/online_lobby.h"
+#endif
 #include "../progress.h"
 #include "../spu.h"
 #include "../title_progress.h"
@@ -431,6 +434,10 @@ void join_detached() {
 void stop_threads() {
     nds_io_stop_save_writer();
     nds_stop_settings_writer();
+#if NDS_ONLINE
+    nds_online_set_enabled(false);  // frees the link, which has threads too
+    nds_online_stop();
+#endif
     nds_wifi3d_detach();
     nds_gpu3d_set_geometry_thread(false);
     nds_gpu3d_set_threaded(false);
@@ -476,9 +483,15 @@ int main(int argc, char** argv) {
     restore_replaced_files(kDataDir);
     restore_replaced_files(std::string(kDataDir) + "/saves");
 
+    // A blocking call (a poll, a select) holds a session until it returns, and
+    // the default 3 are fewer than the threads that wait on the network: local
+    // wireless, the online lobby and its link, the companion app.
+    SocketInitConfig socket_config = *socketGetDefaultInitConfig();
+    socket_config.num_bsd_sessions = 8;
+    bool sockets = R_SUCCEEDED(socketInitialize(&socket_config));
+    if (!sockets) sockets = R_SUCCEEDED(socketInitializeDefault());
     // nxlink -s shows the output on the computer that sent the file;
     // otherwise it goes to the card.
-    const bool sockets = R_SUCCEEDED(socketInitializeDefault());
     if (!sockets || nxlinkStdio() < 0) {
         std::freopen("switch.log", "w", stderr);
     }

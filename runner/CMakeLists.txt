@@ -1081,6 +1081,20 @@ if(NDS_ONLINE)
         # recomp-net's browser launcher needs xdg-open: use SDL's instead.
         target_sources(nds_runner PRIVATE src/net/open_url_android.cpp)
     endif()
+    if(NDS_SWITCH)
+        target_sources(nds_runner PRIVATE src/switch/online_shims.c)
+        # The POSIX headers newlib lacks, and what it hides from strict C11.
+        foreach(_target IN ITEMS recomp_net juice-static)
+            target_include_directories(${_target} PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/switch/include")
+            target_compile_definitions(${_target} PRIVATE _GNU_SOURCE)
+        endforeach()
+        target_compile_definitions(juice-static PRIVATE
+            pipe=nds_switch_pipe poll=nds_switch_poll)
+        # Its sources count on other headers to bring these in.
+        target_compile_options(recomp_net PRIVATE
+            "SHELL:-include sys/socket.h" "SHELL:-include arpa/inet.h")
+    endif()
     target_link_libraries(nds_runner PRIVATE recomp_net Libjuice::Libjuice)
     target_include_directories(nds_runner PRIVATE
         "${NDS_RECOMP_NET_ROOT}/include")

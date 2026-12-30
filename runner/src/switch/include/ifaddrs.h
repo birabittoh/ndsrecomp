@@ -1,8 +1,8 @@
 // ifaddrs.h -- minimal <ifaddrs.h> for the Switch build.
 //
-// devkitPro newlib has no getifaddrs(). src/net/mp_link.cpp only uses it to
-// find IPv4 broadcast subnets for LAN discovery; returning "no interfaces"
-// leaves discovery to explicit addresses instead of failing the build.
+// devkitPro newlib has no getifaddrs(). LAN discovery (src/net/mp_link.cpp)
+// and the online lobbies' link (libjuice) use it: runtime_stubs.c has one that
+// lists the console's IPv4 connection.
 #pragma once
 
 #include <sys/socket.h>
