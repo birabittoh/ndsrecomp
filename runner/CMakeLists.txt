@@ -1966,7 +1966,8 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   add_executable(gpu3d_queue_test tests/gpu3d_queue_test.cpp
       src/gpu3d_queue.cpp
       vendor/melonds/GPU3D.cpp vendor/melonds/GPU3D_Soft.cpp vendor/melonds/Savestate.cpp)
-  target_include_directories(gpu3d_queue_test PRIVATE src vendor/melonds)
+  target_include_directories(gpu3d_queue_test PRIVATE src vendor/melonds
+      ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t ${NDS_ARM_RECOMP_INCLUDE_DIRS})
   target_link_libraries(gpu3d_queue_test PRIVATE Threads::Threads)
   ndsrecomp_test_stack(gpu3d_queue_test)
   add_test(NAME gpu3d_queue_test COMMAND gpu3d_queue_test)

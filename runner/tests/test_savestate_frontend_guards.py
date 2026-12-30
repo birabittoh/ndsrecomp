@@ -25,16 +25,24 @@ def check(name, condition, detail=""):
         failures.append(name)
 
 
+# Every command, a hotkey's or the load prompt's, goes through one lambda, and
+# its load branch is the last thing in it.
 load_branch = re.search(
+    r"auto run_state_command = \[&\]\(.*?"
     r"if\s*\(\s*result\.success\s*&&\s*state_command\.action\s*==\s*"
     r"NdsSavestateSlotAction::Load\s*\)\s*\{(?P<body>.*?)"
-    r"\n\s*\}\s*\n\s*\}\s*else\s+if\s*\(\s*scancode == SDL_SCANCODE_ESCAPE\b",
+    r"\n        \}\n    \};",
     source,
     re.S,
 )
 
 check("successful load branch exists", load_branch is not None)
 body = load_branch.group("body") if load_branch else ""
+check(
+    "state commands run in one place",
+    source.count("nds_savestate_slot_execute(") == 1
+    and "nds_savestate_slot_execute(" in (load_branch.group(0) if load_branch else ""),
+)
 check("successful load invalidates blend cache", "blend_cache.valid = false;" in body)
 check("successful load republishes host keys", "publish_keys();" in body)
 check(
