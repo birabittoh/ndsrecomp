@@ -39,6 +39,7 @@
 #include "rom_folder.h"
 #include "release_recipe.h"
 #include "progress.h"
+#include "title_progress.h"
 #include "rom_title.h"
 
 namespace fs = std::filesystem;
@@ -485,29 +486,45 @@ DialogResult pick_folder(const std::string&, std::string*) {
 #endif
 
 // Runs `work` on another thread while a small window shows its progress
-// (progress.h), titled `title`; closing the window quits (what the work
-// leaves half done is removed by the next run). Without a window to show
+// (progress.h), titled `title`, and `animation` (title_progress.h) in its
+// corner; closing the window quits (what the work leaves half done is removed
+// by the next run). Without a window to show
 // (no SDL video, Android) the work runs here.
 #if defined(__SWITCH__)
 bool run_with_progress(const std::string& title,
+                       NdsProgressAnimation* animation,
                        const std::function<bool()>& work) {
     return nds_switch_run_with_progress(
-        title, "This happens once. Please do not close the game.", work);
+        title, "This happens once. Please do not close the game.", animation,
+        work);
 }
 #elif defined(NDS_HAVE_SDL3) && !defined(__ANDROID__)
 bool run_with_progress(const std::string& title,
+                       NdsProgressAnimation* animation,
                        const std::function<bool()>& work) {
     nds_progress_reset();
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) return work();
-    constexpr int kWidth = 420, kHeight = 76;
+    // The animation goes below the bar, at twice its size.
+    constexpr int kWidth = 420, kBarHeight = 76, kScale = 2;
+    const int art_width = animation->width() * kScale;
+    const int art_height = animation->height() * kScale;
+    const int height = art_height ? kBarHeight - 16 + art_height : kBarHeight;
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
-    if (!SDL_CreateWindowAndRenderer(title.c_str(), kWidth, kHeight, 0, &window,
+    if (!SDL_CreateWindowAndRenderer(title.c_str(), kWidth, height, 0, &window,
                                      &renderer)) {
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return work();
     }
     SDL_SetRenderVSync(renderer, 1);
+    SDL_Texture* art = nullptr;
+    if (art_height) {
+        art = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                SDL_TEXTUREACCESS_STREAMING,
+                                animation->width(), animation->height());
+        SDL_SetTextureBlendMode(art, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(art, SDL_SCALEMODE_NEAREST);
+    }
     std::atomic<bool> done{false};
     bool ok = false;
     std::thread worker([&] {
@@ -537,17 +554,28 @@ bool run_with_progress(const std::string& title,
         SDL_SetRenderDrawColor(renderer, 0xE8, 0xEA, 0xF0, 0xFF);
         SDL_RenderDebugText(renderer, kWidth - 16.0f - 8.0f * std::strlen(percent),
                             14, percent);
+        if (art) {
+            SDL_UpdateTexture(art, nullptr, animation->frame(),
+                              animation->width() * int(sizeof(uint32_t)));
+            const SDL_FRect corner{float(kWidth - art_width),
+                                   float(height - art_height),
+                                   float(art_width), float(art_height)};
+            SDL_RenderTexture(renderer, art, nullptr, &corner);
+        }
         SDL_RenderPresent(renderer);
-        SDL_Delay(16);
+        // Short, or with the wait for vsync it would skip every other frame.
+        SDL_Delay(4);
     }
     worker.join();
+    SDL_DestroyTexture(art);
     SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
     return ok;
 }
 #else
-bool run_with_progress(const std::string&, const std::function<bool()>& work) {
+bool run_with_progress(const std::string&, NdsProgressAnimation*,
+                       const std::function<bool()>& work) {
     return work();
 }
 #endif
@@ -809,10 +837,12 @@ Install install_rom(const fs::path& library, const NdsFrontendOptions& options,
     // The work runs on another thread under a progress window; its error is
     // shown here, after the window is gone.
     std::string error;
+    NdsProgressAnimation animation;
+    animation.open_rom(rom);
     if (!recipe) {
         std::fprintf(stderr, "[player] unpacking the ROM to %s\n",
                      dir->string().c_str());
-        const bool ok = run_with_progress(tr(Text::Preparing), [&] {
+        const bool ok = run_with_progress(tr(Text::Preparing), &animation, [&] {
             return nds_rom_folder_unpack(rom, *dir, &error);
         });
         if (!ok) {
@@ -825,7 +855,7 @@ Install install_rom(const fs::path& library, const NdsFrontendOptions& options,
     const bool unpacked = folder_is(*dir, sha1, "");
     fs::path source = *dir;
     Text failed = Text::CannotConvert;
-    const bool ok = run_with_progress(tr(Text::Preparing), [&] {
+    const bool ok = run_with_progress(tr(Text::Preparing), &animation, [&] {
         std::error_code ec;
         if (!unpacked) {
             source += ".unpacked";

@@ -2080,12 +2080,16 @@ bool nds_io_load_cartridge(const uint8_t* rom, uint32_t rom_size,
 
 bool nds_io_cartridge_file(const char* path, const uint8_t** data,
                            uint32_t* size) {
+    return nds_rom_file(g_card_rom, path, data, size);
+}
+
+bool nds_rom_file(const std::vector<uint8_t>& rom, const char* path,
+                  const uint8_t** data, uint32_t* size) {
     // Header: FNT offset/size at 0x40/0x44, FAT offset/size at 0x48/0x4C.
     // FNT: 8-byte directory entries (u32 sub-table offset, u16 first file
     // id, u16 parent), directory 0xF000 first; a sub-table lists u8
     // type/length (0 ends it, bit 7 = directory), the name, and for a
     // directory its u16 id. FAT: u32 start, u32 end per file id.
-    const std::vector<uint8_t>& rom = g_card_rom;
     if (!path || !data || !size || rom.size() < 0x50u) return false;
     const uint64_t fnt = load_le32(rom.data() + 0x40u);
     const uint64_t fnt_size = load_le32(rom.data() + 0x44u);

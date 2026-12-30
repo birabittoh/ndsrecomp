@@ -20,8 +20,10 @@
 #include "../io.h"
 #include "../progress.h"
 #include "../spu.h"
+#include "../title_progress.h"
 #include "../wifi_net.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
@@ -181,11 +183,90 @@ void nds_switch_show_error(const std::string& message) {
     consoleExit(nullptr);
 }
 
+namespace {
+// The window's surface, drawn by the CPU as libnx's text console does it: the
+// console itself gives no way to its pixels.
+class ProgressScreen {
+public:
+    static constexpr u32 kWidth = 1280, kHeight = 720;
+
+    ProgressScreen() {
+        NWindow* window = nwindowGetDefault();
+        if (R_FAILED(nwindowSetDimensions(window, kWidth, kHeight)) ||
+            R_FAILED(framebufferCreate(&buffer_, window, kWidth, kHeight,
+                                       PIXEL_FORMAT_RGB_565, 2)))
+            return;
+        ok_ = R_SUCCEEDED(framebufferMakeLinear(&buffer_));
+        if (!ok_) framebufferClose(&buffer_);
+    }
+    // Leaves the screen to the game's window.
+    ~ProgressScreen() {
+        if (ok_) framebufferClose(&buffer_);
+    }
+    ProgressScreen(const ProgressScreen&) = delete;
+    ProgressScreen& operator=(const ProgressScreen&) = delete;
+
+    bool ok() const { return ok_; }
+
+    void begin() {
+        u32 bytes = 0;
+        pixels_ = static_cast<u16*>(framebufferBegin(&buffer_, &bytes));
+        stride_ = bytes / sizeof(u16);
+        fill(0, 0, kWidth, kHeight, RGB565_FROM_RGB8(0x20, 0x22, 0x28));
+    }
+    void end() { framebufferEnd(&buffer_); }  // waits for the next frame
+
+    void fill(u32 x, u32 y, u32 width, u32 height, u16 colour) {
+        for (u32 v = y; v < y + height; ++v)
+            std::fill_n(pixels_ + v * stride_ + x, width, colour);
+    }
+
+    // In the console's font, 16 x 16 pixels a character: a row is a u16 whose
+    // top bit is the leftmost pixel.
+    void text(u32 x, u32 y, const std::string& text) {
+        const ConsoleFont& font = consoleGetDefault()->font;
+        for (const char c : text) {
+            const unsigned glyph = u8(c) - font.asciiOffset;
+            if (x + 16 > kWidth) return;
+            if (glyph < font.numChars) {
+                const u16* rows = static_cast<const u16*>(font.gfx) + 16 * glyph;
+                for (u32 v = 0; v < 16; ++v)
+                    for (u32 u = 0; u < 16; ++u)
+                        if (rows[v] & (0x8000u >> u))
+                            pixels_[(y + v) * stride_ + x + u] =
+                                RGB565_FROM_RGB8(0xE8, 0xEA, 0xF0);
+            }
+            x += 16;
+        }
+    }
+
+    // In the bottom right corner, `scale` times its size.
+    void corner(const u32* picture, u32 width, u32 height, u32 scale) {
+        const u32 left = kWidth - width * scale, top = kHeight - height * scale;
+        for (u32 y = 0; y < height * scale; ++y) {
+            for (u32 x = 0; x < width * scale; ++x) {
+                const u32 c = picture[y / scale * width + x / scale];
+                if (c >> 24)
+                    pixels_[(top + y) * stride_ + left + x] = RGB565_FROM_RGB8(
+                        c & 0xFF, c >> 8 & 0xFF, c >> 16 & 0xFF);
+            }
+        }
+    }
+
+private:
+    Framebuffer buffer_{};
+    bool ok_ = false;
+    u16* pixels_ = nullptr;
+    u32 stride_ = 0;
+};
+}  // namespace
+
 bool nds_switch_run_with_progress(const std::string& title,
                                   const std::string& note,
+                                  NdsProgressAnimation* animation,
                                   const std::function<bool()>& work) {
     nds_progress_reset();
-    PrintConsole* console = consoleInit(nullptr);
+    ProgressScreen screen;
     std::atomic<bool> done{false};
     bool ok = false;
     std::thread worker([&] {
@@ -194,22 +275,32 @@ bool nds_switch_run_with_progress(const std::string& title,
     });
     while (!done.load()) {
         appletMainLoop();
-        const int percent =
-            static_cast<int>(nds_progress_value() * 100.0 + 0.5);
-        std::string bar(50, '.');
-        for (int i = 0; i < percent / 2 && i < 50; ++i) bar[i] = '#';
-        if (console) {
-            std::printf("\x1b[20;14H%s\x1b[22;14H[%s] %3d%%"
-                        "\x1b[24;14H%s",
-                        title.c_str(), bar.c_str(), percent, note.c_str());
-            consoleUpdate(nullptr);  // waits for the next frame
-        } else {
+        if (!screen.ok()) {
             svcSleepThread(16000000);
+            continue;
         }
+        // The desktop's window (player_launch.cpp), larger.
+        constexpr u32 kLeft = 208, kTop = 336, kBarHeight = 44, kBorder = 4;
+        constexpr u32 kBarWidth = ProgressScreen::kWidth - 2 * kLeft;
+        const double value = nds_progress_value();
+        const std::string percent =
+            std::to_string(static_cast<int>(value * 100.0 + 0.5)) + "%";
+        screen.begin();
+        screen.text(kLeft, kTop - 32, title);
+        screen.text(kLeft + kBarWidth - 16 * u32(percent.size()), kTop - 32,
+                    percent);
+        screen.fill(kLeft, kTop, kBarWidth, kBarHeight,
+                    RGB565_FROM_RGB8(0x3A, 0x3D, 0x46));
+        screen.fill(kLeft + kBorder, kTop + kBorder,
+                    u32((kBarWidth - 2 * kBorder) * value),
+                    kBarHeight - 2 * kBorder,
+                    RGB565_FROM_RGB8(0x4C, 0x9A, 0xFF));
+        screen.text(kLeft, kTop + kBarHeight + 16, note);
+        if (const uint32_t* picture = animation ? animation->frame() : nullptr)
+            screen.corner(picture, animation->width(), animation->height(), 4);
+        screen.end();
     }
     worker.join();
-    // Leaves the screen to the game's window.
-    if (console) consoleExit(nullptr);
     return ok;
 }
 

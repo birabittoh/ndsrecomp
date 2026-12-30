@@ -8,6 +8,8 @@
 #include <functional>
 #include <string>
 
+class NdsProgressAnimation;
+
 // Settings, saves, logs and the unpacked ROM. No "sdmc:" device prefix:
 // std::filesystem would not take that for an absolute path, and the card is
 // the default device.
@@ -21,10 +23,12 @@ int nds_switch_runner_main(int argc, char** argv);
 // window exists.
 void nds_switch_show_error(const std::string& message);
 
-// Runs `work` on a thread of its own under a text screen with its progress
-// (progress.h). Only before the game's window exists.
+// Runs `work` on a thread of its own under a screen with its progress
+// (progress.h) and, in the corner, the title's animation (title_progress.h).
+// Only before the game's window exists.
 bool nds_switch_run_with_progress(const std::string& title,
                                   const std::string& note,
+                                  NdsProgressAnimation* animation,
                                   const std::function<bool()>& work);
 
 // Whether the console asked the game to close (HOME menu, "Close"). It then has

@@ -53,6 +53,7 @@
 #include "frontend.h"
 #include "gpu2d.h"
 #include "gpu3d.h"
+#include "title_progress.h"
 #include "title_settings.h"
 #include "live_overlay.h"
 #include "live_overlay_platform.h"
@@ -2068,9 +2069,12 @@ int main(int argc, char** argv) {
 #if defined(__SWITCH__)
         // Thousands of files off the SD card: say so instead of a black
         // screen.
-        const bool packed = nds_switch_run_with_progress("Loading", "", [&] {
-            return nds_rom_folder_pack(rom_path, &rom, &folder_error);
-        });
+        NdsProgressAnimation animation;
+        animation.open_folder(rom_path);
+        const bool packed = nds_switch_run_with_progress(
+            "Loading", "", &animation, [&] {
+                return nds_rom_folder_pack(rom_path, &rom, &folder_error);
+            });
 #else
         const bool packed = nds_rom_folder_pack(rom_path, &rom, &folder_error);
 #endif

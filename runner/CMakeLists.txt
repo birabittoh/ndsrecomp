@@ -844,6 +844,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/title_settings.cpp
     src/title_menu.cpp
     src/title_presence.cpp
+    src/title_progress.cpp
     src/title_dls.cpp
     src/discord_rpc.cpp
     src/title_save.cpp
