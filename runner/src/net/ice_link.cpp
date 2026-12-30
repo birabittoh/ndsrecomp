@@ -130,6 +130,7 @@ struct IceLink::Peer {
     bool answered = false;  // an offerer has the hub's answer
     Clock::time_point started{};
     Clock::time_point failed_at{};
+    Clock::time_point heard_at{};  // the last datagram
 
     ~Peer() {
         dead = true;
@@ -564,6 +565,14 @@ std::vector<IceLink::PeerStatus> IceLink::Status() const {
     return out;
 }
 
+bool IceLink::HeardFrom(int seat, Clock::duration within) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = peers_.find(seat);
+    return it != peers_.end() && it->second->relay &&
+           it->second->heard_at != Clock::time_point{} &&
+           Clock::now() - it->second->heard_at <= within;
+}
+
 // ---- libjuice callbacks ---------------------------------------------------
 
 void IceLink::OnState(Peer* peer, int state) {
@@ -599,6 +608,7 @@ void IceLink::OnRecv(Peer* peer, const char* data, size_t size) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!in_room_) return;
+        peer->heard_at = Clock::now();
         const bool is_hub = self_seat_ == hub_seat_;
         const bool for_us = dst == kSeatEveryone ||
                             dst == static_cast<uint8_t>(self_seat_);

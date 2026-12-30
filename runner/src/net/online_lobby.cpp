@@ -48,6 +48,14 @@ constexpr auto kConnectBackoffMax = std::chrono::seconds(60);
 // hosting. With the radio still on, wait this long before closing.
 constexpr auto kHostGoneWithRadioOn = std::chrono::seconds(30);
 constexpr int kConnectTimeoutMs = 8000;
+// The players' link does not need the lobby server once it is up. When the
+// room is lost under it, the link is kept for as long as the players hear
+// each other: the transport says hello every second and forgets a peer
+// after 5 s of silence, so past this there is no session left to keep.
+constexpr auto kLinkAlive = std::chrono::seconds(6);
+// A guest that lost only its own connection asks for its seat again this
+// often (the server may still hold the seat for the dead connection).
+constexpr auto kRejoinInterval = std::chrono::seconds(30);
 
 // Lobby beacons, for a game's own host list: a
 // runner that is in no lobby asks each open lobby's host for its current
@@ -143,6 +151,10 @@ struct Room {
     bool linked = false;   // IceLink::SetRoom done for this room
     int linked_slot = -1;  // the local seat it was done with
     int linked_hub = -1;
+    // The server no longer has us in this room, but the link is still up
+    // (HoldTick).
+    bool detached = false;
+    bool rejoin = false;  // detached guest: the lobby may still be there
 };
 
 const char* StateName(NdsOnlineState s) {
@@ -376,6 +388,7 @@ private:
             Disconnect("signed out");
             rnet_account_sign_out();
         }
+        if (room_.detached) HoldTick(now, leave);
         if (sign_in && rnet_account_state() != RNET_ACCOUNT_SIGNED_IN &&
             rnet_account_state() != RNET_ACCOUNT_WAITING) {
             std::fprintf(stderr,
@@ -462,6 +475,9 @@ private:
             last_ping_ = Clock::now();
             last_heard_ = last_ping_;
             last_list_ = {};
+            rejoin_pending_ = false;
+            rejoin_refused_ = false;
+            rejoin_at_ = {};
         }
 
         std::vector<std::string> messages;
@@ -510,6 +526,7 @@ private:
         HostLogic(now);
         TagLogic(now);
         BeaconLogic(now);
+        RejoinLogic(now);
         LinkLogic(now);
         PublishRoom();
     }
@@ -541,7 +558,7 @@ private:
         ws_.Close();
         welcomed_ = false;
         ForgetBeacons();
-        ClearRoom();
+        if (!DetachRoom(true)) ClearRoom();
         connect_backoff_ =
             std::max<Clock::duration>(kConnectBackoffMin, connect_backoff_);
         next_connect_ = Clock::now() + connect_backoff_;
@@ -595,7 +612,9 @@ private:
             if (msg.Str("lobby_id", "") == room_.lobby_id ||
                 msg.Str("lobby_id", "").empty()) {
                 std::fprintf(stderr, "[online] lobby closed\n");
-                ClearRoom();
+                // The server closes a lobby when the host's connection to it
+                // drops, which says nothing about the link to the host.
+                if (op == "kicked" || !DetachRoom(false)) ClearRoom();
             }
         } else if (op == "signal") {
             OnSignal(msg);
@@ -630,7 +649,7 @@ private:
     void SendChat() {
         std::string text;
         while (nds_netplay_chat_take_online(&text)) {
-            if (room_.lobby_id.empty()) continue;
+            if (room_.lobby_id.empty() || room_.detached) continue;
             if (!Send(JsonOp("chat").Str("text", text).Text())) return;
             last_chat_sent_ = Clock::now();
         }
@@ -756,6 +775,10 @@ private:
     }
 
     void OnJoined(const Json& msg) {
+        if (rejoin_pending_) {
+            OnRejoined(msg);
+            return;
+        }
         join_pending_ = false;
         const std::string id = msg.Str("lobby_id", "");
         if (msg.Bool("spectator", false)) {
@@ -775,7 +798,7 @@ private:
     }
 
     void OnUpdate(const Json& msg) {
-        if (room_.lobby_id.empty() ||
+        if (room_.lobby_id.empty() || room_.detached ||
             msg.Str("lobby_id", "") != room_.lobby_id)
             return;
         const auto before = room_.members.size();
@@ -791,7 +814,7 @@ private:
     }
 
     void OnSignal(const Json& msg) {
-        if (room_.lobby_id.empty() || !link_ref_) return;
+        if (room_.lobby_id.empty() || room_.detached || !link_ref_) return;
         const int type = msg.Int("type", 0);
         if (type != mpnet::kIceSignalSdp && type != mpnet::kIceSignalCandidate &&
             type != mpnet::kIceSignalDone)
@@ -803,6 +826,11 @@ private:
         // in the same poll as the lobby_update that seats it: give the
         // link the new seat first, or the hub drops the offer.
         if (!SyncLink()) return;
+        // The seat's link still carries the player who had it before.
+        if (room_.is_host) {
+            const auto owner = seat_owner_.find(m->slot);
+            if (owner != seat_owner_.end() && owner->second != from) return;
+        }
         mpnet::IceSignal s;
         s.seat = m->slot;
         s.type = type;
@@ -823,6 +851,12 @@ private:
             return;
         }
         std::fprintf(stderr, "[online] server error: %s\n", code.c_str());
+        if (rejoin_pending_ && code != "login_required") {
+            // Asked again after kRejoinInterval, unless the lobby is gone.
+            rejoin_pending_ = false;
+            if (code == "gone") room_.rejoin = false;
+            return;
+        }
         // A refused chat line: said where the line would have shown.
         // not_in_lobby answers other ops too, so only just after a line.
         const bool chat_refused =
@@ -917,7 +951,7 @@ private:
             return;
         }
         if (!room_.lobby_id.empty()) {
-            if (room_.lobby_id == id) return;
+            if (room_.lobby_id == id && !room_.detached) return;
             LeaveRoom("joining another lobby");
         }
         pending_name_ = id;
@@ -941,7 +975,7 @@ private:
         if (room_.lobby_id.empty()) return;
         std::fprintf(stderr, "[online] leaving \"%s\" (%s)\n",
                      room_.name.c_str(), why);
-        if (ws_.IsOpen())
+        if (ws_.IsOpen() && !room_.detached)
             ws_.SendText(JsonOp(room_.is_host ? "close" : "leave").Text());
         ClearRoom();
     }
@@ -951,7 +985,88 @@ private:
         room_ = Room{};
         create_pending_ = false;
         join_pending_ = false;
+        seat_owner_.clear();
         if (link_ref_) link_ref_->ClearRoom();
+    }
+
+    // ---- a room lost under a live link ----------------------------------------
+
+    bool LinkAlive() const {
+        if (!link_ref_) return false;
+        for (const auto& p : link_ref_->Status())
+            if (link_ref_->HeardFrom(p.seat, kLinkAlive)) return true;
+        return false;
+    }
+
+    // The server dropped this room. Keeps the link and returns true when
+    // the players on it still hear each other. Tag rooms are never kept:
+    // the runner just looks for another.
+    bool DetachRoom(bool may_rejoin) {
+        if (room_.lobby_id.empty() || room_.tag || !LinkAlive()) return false;
+        create_pending_ = false;
+        join_pending_ = false;
+        rejoin_pending_ = false;
+        nds_netplay_chat_set_online_room(false);
+        if (!room_.detached) {
+            std::fprintf(stderr, "[online] out of \"%s\", still linked to its "
+                                 "players: link kept\n",
+                         room_.name.c_str());
+            room_.detached = true;
+            room_.rejoin = may_rejoin && !room_.is_host;
+            radio_seen_ = Clock::now();
+        }
+        return true;
+    }
+
+    // Runs with or without the lobby server, until the session on the kept
+    // link is over. A host opens a new lobby only then (HostLogic): a new
+    // lobby's seats would clash with those of the players still linked.
+    void HoldTick(Clock::time_point now, bool leave) {
+        const char* over = nullptr;
+        if (nds_wifi_local_mp_radio_on()) radio_seen_ = now;
+        if (leave) over = "left";
+        else if (!link_ref_ || !link_ref_->InRoom()) over = "Netplay off";
+        else if (!LinkAlive()) over = "its players went silent";
+        else if (!room_.is_host && now - radio_seen_ > kHostGoneWithRadioOn)
+            over = "the game's radio is off";
+        if (over) {
+            LeaveRoom(over);
+            return;
+        }
+        link_ref_->TakeSignals();  // nobody to carry them
+        HostLogic(now);
+    }
+
+    // A detached guest whose lobby is still there takes its seat again, so
+    // that the lobby's count and chat include it. The link is left alone.
+    void RejoinLogic(Clock::time_point now) {
+        if (!room_.detached || !room_.rejoin || !turn_ok_ || rejoin_pending_ ||
+            rejoin_refused_ || now < rejoin_at_)
+            return;
+        rejoin_at_ = now + kRejoinInterval;
+        rejoin_pending_ = true;
+        Send(JsonOp("join")
+                 .Str("lobby_id", room_.lobby_id)
+                 .Str("game_name", config_.game_name)
+                 .Str("game_version", config_.game_version)
+                 .Text());
+    }
+
+    void OnRejoined(const Json& msg) {
+        rejoin_pending_ = false;
+        // The link is tied to the old seat, so any other is no use; and the
+        // session may have ended while the server answered.
+        if (!room_.detached || msg.Bool("spectator", false) ||
+            msg.Str("lobby_id", "") != room_.lobby_id ||
+            msg.Int("local_slot", -1) != room_.local_slot) {
+            rejoin_refused_ = true;
+            Send(JsonOp("leave").Text());
+            return;
+        }
+        room_.detached = false;
+        room_.rejoin = false;
+        std::fprintf(stderr, "[online] back in \"%s\", seat %d\n",
+                     room_.name.c_str(), room_.local_slot);
     }
 
     // ---- tag mode -------------------------------------------------------------
@@ -1190,7 +1305,7 @@ private:
     // Brings the link's room and peer seats in line with room_. False
     // while there is no room to link yet.
     bool SyncLink() {
-        if (!link_ref_) return false;
+        if (!link_ref_ || room_.detached) return false;
         if (room_.lobby_id.empty() || !turn_ok_) {
             if (link_ref_->InRoom()) link_ref_->ClearRoom();
             return false;
@@ -1206,8 +1321,24 @@ private:
         }
         std::vector<int> seats;
         if (room_.is_host) {
-            for (const auto& m : room_.members)
-                if (m.slot != room_.local_slot) seats.push_back(m.slot);
+            // A guest that is out of the lobby but still heard keeps its
+            // link, and its seat's: whoever sits there next has to wait.
+            for (auto it = seat_owner_.begin(); it != seat_owner_.end();) {
+                const Member* m = MemberBySlot(it->first);
+                if (m && m->player_id == it->second) {
+                    ++it;
+                } else if (link_ref_->HeardFrom(it->first, kLinkAlive)) {
+                    if (!m) seats.push_back(it->first);
+                    ++it;
+                } else {
+                    it = seat_owner_.erase(it);
+                }
+            }
+            for (const auto& m : room_.members) {
+                if (m.slot == room_.local_slot) continue;
+                seats.push_back(m.slot);
+                seat_owner_.emplace(m.slot, m.player_id);
+            }
         } else {
             seats.push_back(hub->slot);
         }
@@ -1240,6 +1371,7 @@ private:
 
     void PublishRoom() {
         nds_netplay_chat_set_online_room(welcomed_ && ws_.IsOpen() &&
+                                         !room_.detached &&
                                          !room_.lobby_id.empty());
         int linked = 0;
         if (link_ref_)
@@ -1272,6 +1404,14 @@ private:
             return;
         }
         const int players = static_cast<int>(room_.members.size());
+        if (room_.detached) {
+            Publish(room_.is_host ? NdsOnlineState::Hosting
+                                  : NdsOnlineState::Guest,
+                    "Out of \"" + room_.name +
+                        "\", still linked to its players",
+                    players, linked);
+            return;
+        }
         char count[32];
         std::snprintf(count, sizeof(count), " (%d/%d)", players,
                       room_.max_slots);
@@ -1386,6 +1526,13 @@ private:
     Clock::time_point tag_list_at_{};
     bool host_while_guest_logged_ = false;
     std::vector<int> linked_seats_;
+    // Hub: the player each seat's link belongs to.
+    std::map<int, std::string> seat_owner_;
+    // Detached rooms.
+    Clock::time_point radio_seen_{};
+    bool rejoin_pending_ = false;
+    bool rejoin_refused_ = false;  // this connection: seated elsewhere
+    Clock::time_point rejoin_at_{};
     bool peers_set_ = false;
     std::string last_error_;
     Clock::time_point last_error_at_{};

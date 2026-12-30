@@ -15,6 +15,10 @@
 // lists, sends a datagram to the hub over the relay, and the hub echoes it.
 // Each process prints PASS and exits 0 when its half worked.
 //
+// `host-hold` and `guest-hold` take the same arguments and check that the
+// link outlives the lobby server: tests/online_lobby_hold.py runs them and
+// cuts one side's connection to the server.
+//
 // `online_lobby_test turn` runs only that TURN server, for two runners
 // playing over a local lobby server (--netplay-lobby-url, NDS_ONLINE_TURN
 // as above).
@@ -25,9 +29,11 @@
 
 #include <juice/juice.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -41,6 +47,7 @@
 
 namespace {
 std::atomic<bool> g_hosting{false};
+std::atomic<bool> g_radio{false};
 }
 
 // What the runner's transport would report.
@@ -54,7 +61,7 @@ bool nds_netplay_host_info(NdsNetplayHostInfo* out) {
     return true;
 }
 
-bool nds_wifi_local_mp_radio_on() { return g_hosting; }
+bool nds_wifi_local_mp_radio_on() { return g_hosting || g_radio; }
 
 // No radio here: no beacons to answer probes with or to replay.
 bool nds_wifi_local_mp_own_beacon(std::vector<uint8_t>*) { return false; }
@@ -78,10 +85,13 @@ juice_server_t* StartTurn() {
     sc.max_allocations = 16;
     sc.bind_address = "127.0.0.2";
     sc.external_address = "127.0.0.2";
-    sc.port = 34780;
+    // The hold test runs two of these at once.
+    const char* port = std::getenv("NDS_TEST_TURN_PORT");
+    sc.port = static_cast<uint16_t>(port ? std::atoi(port) : 34780);
     sc.realm = "test";
     juice_server_t* turn = juice_server_create(&sc);
-    if (!turn) std::fprintf(stderr, "FAIL: TURN server on 127.0.0.2:34780\n");
+    if (!turn) std::fprintf(stderr, "FAIL: TURN server on 127.0.0.2:%d\n",
+                            static_cast<int>(sc.port));
     return turn;
 }
 
@@ -209,6 +219,84 @@ int Guest(const std::string& url) {
     return rc;
 }
 
+// The host echoes for this long, then stops hosting.
+constexpr int kHoldSeconds = 55;
+
+int HostHold(const std::string& url) {
+    juice_server_t* turn = StartTurn();
+    if (!turn) return 1;
+    NdsOnlineConfig config;
+    config.lobby_url = url;
+    config.game_name = "OnlineLobbyTest";
+    config.game_version = "1";
+    config.enabled = true;
+    nds_online_start(config);
+    g_hosting = true;
+    int rc = 1;
+    if (WaitStatus(NdsOnlineState::Hosting, 1, 60)) {
+        auto link = nds_online_link();
+        link->Open();
+        const auto end = Clock::now() + std::chrono::seconds(kHoldSeconds);
+        std::string text;
+        mpnet::PeerAddr from;
+        while (Clock::now() < end)
+            if (RecvOne(*link, &text, &from, 1))
+                link->SendTo(from,
+                             reinterpret_cast<const uint8_t*>(text.data()),
+                             text.size());
+        rc = 0;
+    }
+    g_hosting = false;
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    nds_online_stop();
+    juice_server_destroy(turn);
+    return rc;
+}
+
+// Pings until the host stops: no gap may come near the transport's 5 s.
+int GuestHold(const std::string& url) {
+    NdsOnlineConfig config;
+    config.lobby_url = url;
+    config.game_name = "OnlineLobbyTest";
+    config.game_version = "1";
+    config.enabled = true;
+    config.join = "first";
+    nds_online_start(config);
+    int rc = 1;
+    if (WaitStatus(NdsOnlineState::Guest, 1, 60)) {
+        g_radio = true;
+        auto link = nds_online_link();
+        link->Open();
+        const auto start = Clock::now();
+        const auto end = start + std::chrono::seconds(kHoldSeconds - 10);
+        auto last = start;
+        Clock::duration worst{};
+        const std::string ping = "ping";
+        std::string text;
+        mpnet::PeerAddr from;
+        while (Clock::now() < end) {
+            link->SendTo(mpnet::SeatAddr(0),
+                         reinterpret_cast<const uint8_t*>(ping.data()),
+                         ping.size());
+            if (RecvOne(*link, &text, &from, 1)) {
+                last = Clock::now();
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            worst = std::max(worst, Clock::now() - last);
+        }
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            worst).count();
+        rc = ms < 4000 ? 0 : 1;
+        std::printf("guest-hold: longest gap %lld ms\n",
+                    static_cast<long long>(ms));
+        // The session ends with the host: the room must be let go.
+        if (!WaitStatus(NdsOnlineState::Idle, 0, 60)) rc = 1;
+        std::printf("guest-hold: %s\n", rc == 0 ? "PASS" : "FAIL");
+    }
+    nds_online_stop();
+    return rc;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -225,5 +313,7 @@ int main(int argc, char** argv) {
     const std::string role = argv[1];
     if (role == "host") return Host(argv[2]);
     if (role == "guest") return Guest(argv[2]);
+    if (role == "host-hold") return HostHold(argv[2]);
+    if (role == "guest-hold") return GuestHold(argv[2]);
     return 2;
 }

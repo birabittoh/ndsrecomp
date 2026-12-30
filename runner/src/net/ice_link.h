@@ -122,6 +122,8 @@ public:
     // agent whose selected pair is not relay on both ends is dropped.
     void Poll(std::chrono::steady_clock::time_point now);
     std::vector<PeerStatus> Status() const;
+    // Whether a datagram came over this seat's agent in the last `within`.
+    bool HeardFrom(int seat, std::chrono::steady_clock::duration within) const;
     bool InRoom() const;
 
     // ---- MpLink (emulation thread) ---------------------------------------
