@@ -963,6 +963,13 @@ int main(int argc, char** argv) {
             ? std::filesystem::path(argv[0]).stem().string()
             : frontend_options.app_name;
         nds_log_file_open(cli_log_file, log_dir, log_app);
+        // Always logged, also with the updater off or offline: which build a
+        // player's log comes from.
+        const std::string release = nds_title_update_status().current_version;
+        std::fprintf(stderr, "[version] %s (build %s, ndsrecomp %s %s)\n",
+                     release.empty() ? "no release" : release.c_str(),
+                     NDS_GAME_VERSION[0] ? NDS_GAME_VERSION : "unknown",
+                     NDS_FRAMEWORK_VERSION, NDS_RUNNER_BUILD_ID);
     }
     NdsFullscreenOverrideError fullscreen_error =
         NdsFullscreenOverrideError::None;
