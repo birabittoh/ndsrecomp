@@ -35,6 +35,10 @@ bool nds_switch_run_with_progress(const std::string& title,
 // a few seconds to do so by itself: no prompt.
 bool nds_switch_exit_requested();
 
+// Whether a USB keyboard is connected (or was used since the start). SDL's
+// Switch port says yes even without one.
+bool nds_switch_keyboard_present();
+
 // The screen in pixels: 1280x720 in the hands, 1920x1080 docked.
 void nds_switch_screen_size(int* width, int* height);
 

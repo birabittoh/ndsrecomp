@@ -323,6 +323,17 @@ void on_applet_message(AppletHookType hook, void*) {
 
 bool nds_switch_exit_requested() { return g_exit_requested.load(); }
 
+bool nds_switch_keyboard_present() {
+    static std::atomic<bool> used{false};
+    HidKeyboardState state{};
+    if (used.load() || !hidGetKeyboardStates(&state, 1)) return used.load();
+    // The upper half of libnx's `modifiers` is the keyboard's attributes, which
+    // say that it is connected. A key held down is proof without them.
+    for (const u64 keys : state.keys)
+        if (keys) used.store(true);
+    return used.load() || (state.modifiers >> 32) != 0;
+}
+
 void nds_switch_screen_size(int* width, int* height) {
     const bool docked =
         appletGetOperationMode() == AppletOperationMode_Console;

@@ -1470,6 +1470,8 @@ bool runtime_menu_keyboard_available(const NdsFrontendOptions& options,
         return false;
 #if defined(__ANDROID__) && defined(NDS_HAVE_SDL3)
     return SDL_HasKeyboard();
+#elif defined(__SWITCH__)
+    return nds_switch_keyboard_present();
 #else
     return true;
 #endif
