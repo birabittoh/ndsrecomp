@@ -5300,8 +5300,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
          "Silence all audio output.",
          NdsMenuItemType::Bool, 0, 1, 1, nullptr, 0, nullptr},
         {kRuntimeGamepadLayoutKey, "Input", "Gamepad layout",
-         "By label, pad A is DS A. By position, the pad's right button is "
-         "DS A, as on a DS.",
+         "By label, the pad's A button is A. By position, the pad's right "
+         "button is A.",
          NdsMenuItemType::Choice, 0, 1, 1, gamepad_layout_choices, 2,
          nullptr},
     };
