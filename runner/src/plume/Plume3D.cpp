@@ -321,6 +321,7 @@ struct Renderer {
     size_t saved_pipelines = 0;
     uint32_t built_this_frame = 0;
     uint32_t pending_width = 0, pending_height = 0, pending_frames = 0;
+    bool resize_at_once = false;
     uint32_t edge_pixels = 0, want_edge_pixels = 0;
     std::unique_ptr<RenderShader> shaders_vs[2];             // Z, W
     std::unique_ptr<RenderShader> shaders_ps[kNull][2];      // program x Z/W
@@ -1573,11 +1574,13 @@ bool nds_plume3d_ready() {
     return g_renderer && g_renderer->ready;
 }
 
-void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pixels) {
+void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pixels,
+                              bool at_once) {
     if (!g_renderer) return;
     g_renderer->want_width = std::clamp(width, 64u, kMaxRasterWidth);
     g_renderer->want_height = std::clamp(height, 48u, kMaxRasterHeight);
     g_renderer->want_edge_pixels = std::min(edge_pixels, 64u);
+    g_renderer->resize_at_once |= at_once;
 }
 
 uint64_t nds_plume3d_frames_drawn() {
@@ -1912,8 +1915,10 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
             r.pending_height = r.want_height;
             r.pending_frames = 0;
         }
-        resized = r.targets.width == 0 || ++r.pending_frames >= kResizeSettleFrames;
+        resized = r.targets.width == 0 || r.resize_at_once ||
+                  ++r.pending_frames >= kResizeSettleFrames;
     }
+    r.resize_at_once = false;
     if (resized) {
         if (!resize_targets(r, r.want_width, r.want_height)) {
             std::fprintf(stderr, "[plume3d] %ux%u raster allocation failed\n",

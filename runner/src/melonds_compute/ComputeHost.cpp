@@ -521,8 +521,19 @@ void nds_compute_host_set_layer(const uint32_t*, const uint32_t*, unsigned,
 {
 }
 
+bool nds_compute_host_supports_inset_3d()
+{
+    return false;
+}
+
+bool nds_compute_host_inset_3d_ready(const NdsComputePresentationFrame*,
+                                     unsigned, NdsGpu2dHdFrame*)
+{
+    return false;
+}
+
 void nds_compute_host_set_inset(const uint32_t* argb, unsigned width,
-                                int percent)
+                                int percent, const NdsComputeInset3d&)
 {
     const bool shown = argb && percent > 0 && width > 0 && width <= 448;
     g_inset_pixels = shown ? argb : nullptr;

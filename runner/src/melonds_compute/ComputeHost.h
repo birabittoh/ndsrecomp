@@ -97,8 +97,28 @@ unsigned nds_compute_host_overlay_max_scale();
 // Optional second LCD for the next present, in the nds_single_layout() inset:
 // `width` x 192 ARGB at `percent` of the main screen, which moves left to make
 // room. The pointer is read during that present only; pass nullptr to clear.
+//
+// The 3D may be on that LCD instead of the main one (`here`): the raster is
+// then sized by the inset. With `composed` too, the host composes the HD frame
+// there, `opacity` (of 255) solid when the inset is over the main screen, and
+// `argb` is only what goes over it (straight alpha), or nullptr. At percent 0
+// the frame still counts as presented, so the CPU does not draw the 3D of an
+// LCD nobody sees.
+struct NdsComputeInset3d {
+    bool here = false;
+    bool composed = false;
+    unsigned opacity = 255;
+};
 void nds_compute_host_set_inset(const uint32_t* argb, unsigned width,
-                                int percent);
+                                int percent,
+                                const NdsComputeInset3d& inset_3d = {});
+// Whether this host can compose the HD frame in the inset at all, and
+// whether it can for the next present: the frame (`owned`'s when given, else
+// gpu2d's, not consumed) is `width` wide and there is a raster for it. *hd is
+// that frame.
+bool nds_compute_host_supports_inset_3d();
+bool nds_compute_host_inset_3d_ready(const NdsComputePresentationFrame* owned,
+                                     unsigned width, NdsGpu2dHdFrame* hd);
 // Optional layer image for the next present: `layer` is 256 x 192
 // premultiplied-alpha ARGB, drawn over the image into the sub-rectangle
 // (x, y, w, h) of its native 256 x 192 middle, given as fractions of it.

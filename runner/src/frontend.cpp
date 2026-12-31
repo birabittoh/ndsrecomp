@@ -2309,8 +2309,9 @@ struct FrontendPresentation {
     // window_ids[1] is kSecondDisplayWindowId, the id the surface's touches
     // arrive under, already in bottom-LCD content coordinates.
     bool dual = false;
-    // The LCD that takes the HD surfaces: shown_screen, or with dual the one
-    // engine A (the 3D) is on, whichever panel shows it.
+    // The LCD that takes the HD surfaces: the one engine A (the 3D) is on,
+    // the main screen or the inset (or, with dual, whichever panel shows
+    // it); shown_screen on a host that cannot compose them in the inset.
     int hd_screen = 0;
     SDL_Window* windows[2]{};
     SDL_Renderer* renderers[2]{};
@@ -2652,6 +2653,9 @@ WideSize dynamic_wide_size(const FrontendPresentation& presentation,
         presentation.stacked || presentation.dual || !presentation.gl_top ||
         !presentation.windows[0] || !nds_title_wide_wanted())
         return size;
+    // The 3D is in the inset, which has the DS's shape: a widened view would
+    // be squashed into it.
+    if (presentation.hd_screen != presentation.shown_screen) return size;
     int drawable_w = 0, drawable_h = 0;
     window_drawable_size(presentation, 0, &drawable_w, &drawable_h);
     if (drawable_w <= 0 || drawable_h <= 0) return size;
@@ -4240,6 +4244,24 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
     const int width = shown ? bottom_width : top_width;
     const uint32_t* other_pixels = shown ? top_pixels : bottom_pixels;
     const int other_width = shown ? top_width : bottom_width;
+    // The inset's LCD may be the one with the 3D, which the host composes
+    // there: its pixels here then lack the 3D.
+    bool inset_composed = false;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+    NdsComputeInset3d inset_3d{};
+    bool inset_black = false;  // faded out
+    if (presentation.gl_top && !presentation.dual && other_width > 0 &&
+        nds_compute_host_supports_inset_3d() &&
+        (packet ? packet->hd_screen : presentation.hd_screen) == (shown ^ 1)) {
+        NdsGpu2dHdFrame hd{};
+        inset_3d.here = true;
+        inset_3d.composed = inset_composed = nds_compute_host_inset_3d_ready(
+            packet ? &packet->gl : nullptr,
+            static_cast<unsigned>(other_width), &hd);
+        inset_black = inset_composed && (hd.master_bright >> 14) == 2u &&
+                      (hd.master_bright & 0x1Fu) >= 16u;
+    }
+#endif
     // The title may draw the inset over the main screen, see-through, whole
     // or cut into pieces.
     int overlay = 0;
@@ -4249,9 +4271,26 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
         other_pixels && other_width > 0) {
         static std::vector<uint32_t> overlay_pixels;
         overlay_pixels.resize(size_t(other_width) * kScreenHeight);
-        overlay = nds_title_inset_overlay(shown ^ 1, other_pixels,
+        const uint32_t* asked = other_pixels;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        // The title sets each pixel's alpha from the image. The composed one
+        // is only on the GPU: a plain grey one (black when faded out) gives
+        // the opacity of the whole.
+        static std::vector<uint32_t> plain;
+        if (inset_composed) {
+            plain.assign(overlay_pixels.size(),
+                         inset_black ? 0xFF000000u : 0xFF808080u);
+            asked = plain.data();
+        }
+#endif
+        overlay = nds_title_inset_overlay(shown ^ 1, asked,
                                           other_width, overlay_pixels.data(),
                                           pieces.piece, &pieces.count);
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+        if (overlay > 0 && inset_composed)
+            inset_3d.opacity = overlay_pixels[
+                size_t(kScreenHeight / 2) * other_width + other_width / 2] >> 24;
+#endif
         if (overlay > 0) other_pixels = overlay_pixels.data();
     }
     {
@@ -4272,12 +4311,19 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
                                   std::memory_order_relaxed);
     const bool stylus =
         virtual_stylus_visible && shown == g_virtual_stylus_screen;
-    // On the inset, the cursor is drawn on a copy of its LCD.
+    // On the inset, the cursor is drawn on a copy of its LCD, or alone when
+    // the host composes that LCD.
+    bool inset_cursor = false;
     if (virtual_stylus_visible && g_virtual_stylus_screen == (shown ^ 1) &&
         presentation.inset_percent > 0 && other_pixels && other_width > 0) {
         static std::vector<uint32_t> inset_stylus;
-        inset_stylus.assign(other_pixels,
-                            other_pixels + size_t(other_width) * kScreenHeight);
+        if (inset_composed)
+            inset_stylus.assign(size_t(other_width) * kScreenHeight, 0u);
+        else
+            inset_stylus.assign(
+                other_pixels,
+                other_pixels + size_t(other_width) * kScreenHeight);
+        inset_cursor = true;
         DsTarget target{};
         target.pixels = inset_stylus.data();
         target.pixels_width = other_width;
@@ -4287,6 +4333,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
         draw_virtual_stylus(target, virtual_stylus_x, virtual_stylus_y);
         other_pixels = inset_stylus.data();
     }
+    if (inset_composed && !inset_cursor) other_pixels = nullptr;
     if (presentation.gl_top) {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
         // The OBJ-only direct path draws engine A on the top LCD only.
@@ -4294,13 +4341,13 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
         const bool direct = shown == 0 &&
             (packet ? (direct_frame = packet->gl.direct, packet->gl.has_direct)
                     : nds_gpu2d_direct_frame(&direct_frame));
-        // A packet made for the other LCD (the shown one just changed) has
-        // no HD surfaces or fixed layers for this one.
+        // A packet made for the other LCD has no fixed layers for this one,
+        // and its HD surfaces are the inset's.
         const bool packet_screen = packet && packet->hd_screen == shown;
         NdsComputePresentationFrame owned{};
         if (packet) {
             owned = packet->gl;
-            owned.has_hd = packet_screen && owned.has_hd;
+            owned.has_hd = (packet_screen || inset_composed) && owned.has_hd;
         }
         static std::vector<uint32_t> overlay;
         static ChatFrame chat;
@@ -4344,7 +4391,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
                                             presentation.internal_resolution);
         nds_compute_host_set_inset(other_pixels,
                                    static_cast<unsigned>(other_width),
-                                   presentation.inset_percent);
+                                   presentation.inset_percent, inset_3d);
         const bool layer_set = !direct &&
             (packet ? packet_screen && packet->has_fixed &&
                           set_fixed_layers(width, &packet->fixed)
@@ -8419,10 +8466,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     }
                     presentation.shown_screen = shown;
                 }
-                // With the second display the 3D is HD on whichever panel
-                // shows engine A's LCD (DQ9's field: the bottom one).
-                hd_screen = presentation.dual ? (main_screen.main ? 1 : 0)
-                                              : shown;
+                // The 3D is HD on whichever shows engine A's LCD (DQ9's
+                // field: the bottom one): the main screen or the inset, or
+                // with the second display either panel.
+                bool follow_3d = presentation.dual;
+#if defined(NDS_HAVE_COMPUTE_RENDERER)
+                follow_3d = follow_3d || (presentation.gl_top &&
+                                          nds_compute_host_supports_inset_3d());
+#endif
+                hd_screen = follow_3d ? (main_screen.main ? 1 : 0) : shown;
             }
             presentation.hd_screen = hd_screen;
             return hd_screen;
@@ -8495,7 +8547,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             nds_gpu2d_set_hd_screen(handoff_hd_screen);
             nds_gpu2d_set_fixed_layers_consumer(
                 presentation.gl_top && nds_compute_host_supports_layer() &&
-                !(presentation.dual && handoff_hd_screen == 1));
+                handoff_hd_screen == presentation.shown_screen);
             update_smooth_3d();
         };
 #endif
@@ -8657,11 +8709,11 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             // them: the GPU host's window, for engine A's LCD (hd_screen,
             // also at 1x, without HD).
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
-            // The second display's present draws no layer: its LCD keeps
-            // those BGs in its image.
+            // The second display's present and the inset draw no layer:
+            // their LCD keeps those BGs in its image.
             nds_gpu2d_set_fixed_layers_consumer(
                 presentation.gl_top && nds_compute_host_supports_layer() &&
-                !(presentation.dual && hd_screen == 1));
+                hd_screen == presentation.shown_screen);
 #endif
             const bool fixed_layers=nds_gpu2d_fixed_layers_requested();
             if (((options.adaptive_screens & NDS_ADAPTIVE_TOP) ||

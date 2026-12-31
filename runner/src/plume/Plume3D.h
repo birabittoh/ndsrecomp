@@ -27,8 +27,10 @@ bool nds_plume3d_ready();
 
 // The raster the next frame is drawn at, clamped to the device limit, and
 // the outline width in raster pixels. A changed size is
-// taken once it has been asked for over several frames.
-void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pixels);
+// taken once it has been asked for over several frames, or with `at_once`
+// (the 3D moved to another place on screen) by the next frame.
+void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pixels,
+                              bool at_once = false);
 
 // Draws a render list (the one GPU3D latched at VBlank, or smooth_3d's
 // halfway list) after the faithful renderer's RenderFrame, which made the

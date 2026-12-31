@@ -9,7 +9,8 @@
 // supersample resolve for integer scaling, where the source is a whole
 // multiple of the rect and the mean is an exact box filter. kKeepAlpha is the
 // overlay, alpha blended by its pipeline; every other image is opaque by
-// construction and its alpha byte means nothing, so the window gets 1.
+// construction and its alpha byte means nothing, so the window gets 1, or with
+// kOpacity (an opaque image drawn see-through) the given opacity.
 
 struct VSOutput {
     float4 position : SV_POSITION;
@@ -21,11 +22,12 @@ struct VSOutput {
 
 static const uint kBoxResolve = 1u;
 static const uint kKeepAlpha = 2u;
+static const uint kOpacity = 8u;
 
 [[vk::push_constant]]
 struct Constants {
     uint flags;
-    uint pad;
+    uint opacity;   // of 255
     int2 rectSize;
 } constants;
 
@@ -50,5 +52,7 @@ float4 PSMain(VSOutput input) : SV_TARGET {
     }
     if ((constants.flags & kKeepAlpha) == 0u)
         color.a = 1.0;
+    if ((constants.flags & kOpacity) != 0u)
+        color.a = float(constants.opacity) / 255.0;
     return color;
 }

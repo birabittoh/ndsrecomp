@@ -124,9 +124,11 @@ constexpr uint32_t kBlitKeepAlpha = 2u;
 // Host only (the shader ignores it): with kBlitKeepAlpha, the image's colour
 // is premultiplied by its alpha, drawn with (ONE, INV_SRC_ALPHA).
 constexpr uint32_t kBlitPremultiplied = 4u;
+// With kBlitKeepAlpha: an opaque image drawn g_inset_3d.opacity solid.
+constexpr uint32_t kBlitOpacity = 8u;
 struct BlitConstants {
     uint32_t flags;
-    uint32_t pad;
+    uint32_t opacity;
     int32_t rect_size[2];
 };
 
@@ -264,6 +266,7 @@ float g_layer_rect[4] = {};
 const uint32_t* g_inset_pixels = nullptr;
 unsigned g_inset_width = 0;
 int g_inset_percent = 0;
+NdsComputeInset3d g_inset_3d{};
 uint64_t g_presented = 0;
 uint64_t g_dropped = 0;
 // [display] resolution_scale (percent of the presented rect, 0 = fixed) and
@@ -988,7 +991,7 @@ void record_blit(FrameSlot& slot, RenderDescriptorSet* set, const NdsPresentRect
             ? g_backend.premultiplied_pipeline.get()
             : g_backend.blended_pipeline.get());
     commands.setGraphicsDescriptorSet(set, 0);
-    const BlitConstants constants{flags, 0u, {rect.w, rect.h}};
+    const BlitConstants constants{flags, g_inset_3d.opacity, {rect.w, rect.h}};
     commands.setGraphicsPushConstants(0, &constants, 0, sizeof(constants));
     commands.setViewports(RenderViewport(float(rect.x), float(rect.y),
                                          float(rect.w), float(rect.h)));
@@ -1151,7 +1154,31 @@ struct UiImages {
     // keeps it in its game image, not its UI.
     bool inset_apart;
     bool overlay_extent;  // g_shown knows which part of the overlay is used
+    bool inset_hd;  // the inset is the HD composite (slot.compose)
 };
+
+// The second screen into `rect`: its image, or the HD composite and then
+// what goes over it. `over`: see-through, over the main screen.
+void record_inset(FrameSlot& slot, const UiImages& u, const NdsPresentRect& rect,
+                  bool over, uint32_t fb_width, uint32_t fb_height,
+                  const NdsPresentRect* clip = nullptr) {
+    // Point sampling a shrunk inset drops whole rows of text.
+    const bool linear = u.bilinear || rect.w < int(g_inset_width);
+    if (!u.inset_hd) {
+        record_blit(slot, kInset, rect, linear, over ? kBlitKeepAlpha : 0u,
+                    fb_width, fb_height, clip);
+        return;
+    }
+    const bool denser = int(slot.compose.width) > rect.w ||
+                        int(slot.compose.height) > rect.h;
+    record_blit(slot, slot.compose.set.get(), rect, u.bilinear && !denser,
+                (denser ? kBlitBoxResolve : 0u) |
+                    (over ? kBlitKeepAlpha | kBlitOpacity : 0u),
+                fb_width, fb_height, clip);
+    if (g_inset_pixels)
+        record_blit(slot, kInset, rect, linear, kBlitKeepAlpha, fb_width,
+                    fb_height, clip);
+}
 
 bool rects_meet(const NdsPresentRect& a, const NdsPresentRect& b) {
     return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
@@ -1294,8 +1321,6 @@ void record_ui_images(FrameSlot& slot, const UiImages& u, int dx, int dy,
         return r;
     };
     if (with_inset && inset && layout.inset.w > 0 && layout.inset.h > 0) {
-        // Point sampling a shrunk inset drops whole rows of text.
-        const bool linear = bilinear || layout.inset.w < int(g_inset_width);
         // Over the main screen its alpha is how solid each pixel is.
         const bool over =
             nds_inset_overlay_flag().load(std::memory_order_relaxed) > 0;
@@ -1310,13 +1335,11 @@ void record_ui_images(FrameSlot& slot, const UiImages& u, int dx, int dy,
                                            pieces.piece[i], &clip, &view))
                     continue;
                 const NdsPresentRect clip_at = shift(clip);
-                record_blit(slot, kInset, shift(view),
-                            bilinear || view.w < int(g_inset_width),
-                            kBlitKeepAlpha, fb_width, fb_height, &clip_at);
+                record_inset(slot, u, shift(view), true, fb_width, fb_height,
+                             &clip_at);
             }
         } else {
-            record_blit(slot, kInset, shift(layout.inset), linear,
-                        over ? kBlitKeepAlpha : 0u, fb_width, fb_height);
+            record_inset(slot, u, shift(layout.inset), over, fb_width, fb_height);
         }
     }
     // The fixed-size UI goes over the inset too, so it is never hidden by it.
@@ -1489,9 +1512,8 @@ void record_capture(FrameSlot& slot, RenderTexture* const raster3d[2],
         }
         if (i == 0 && ui.inset_apart) {
             // The second screen, a screen of the game like the main one.
-            record_blit(slot, kInset, shift(ui.layout.inset),
-                        ui.bilinear || ui.layout.inset.w < int(g_inset_width), 0u,
-                        c.target_w, c.target_h);
+            record_inset(slot, ui, shift(ui.layout.inset), false, c.target_w,
+                         c.target_h);
         }
         if (i == 1)
             record_ui_images(slot, ui, area.x, area.y, c.target_w, c.target_h,
@@ -1571,7 +1593,13 @@ void record_hd_into_rect(FrameSlot& slot, RenderTexture* raster,
 
 // The 3D raster for a presented rect: resolution_scale percent of the rect
 // itself, any size, or the fixed internal_resolution multiple of native.
-void request_raster(const NdsPresentRect& rect, int width, int height) {
+// `in_inset`: that rect is the second screen's. The 3D moving between it and
+// the main screen changes the size a lot, so that one is taken at once.
+void request_raster(const NdsPresentRect& rect, int width, int height,
+                    bool in_inset = false) {
+    static bool was_in_inset = false;
+    const bool moved = in_inset != was_in_inset;
+    was_in_inset = in_inset;
     uint32_t raster_w, raster_h;
     if (g_raster_percent > 0) {
         raster_w = uint32_t((uint64_t(std::max(rect.w, 1)) * g_raster_percent + 50) / 100);
@@ -1585,7 +1613,7 @@ void request_raster(const NdsPresentRect& rect, int width, int height) {
     // too wide for content the title draws below DS scale.
     const uint32_t rect_h = uint32_t(std::max(rect.h, 1));
     const uint32_t edge = std::max(1u, (raster_h + rect_h / 2) / rect_h);
-    nds_plume3d_request_size(raster_w, raster_h, edge);
+    nds_plume3d_request_size(raster_w, raster_h, edge, moved);
 }
 }  // namespace
 
@@ -1772,13 +1800,31 @@ void nds_compute_host_set_layer(const uint32_t* layer, const uint32_t* base,
     g_layer_rect[3] = h;
 }
 
-void nds_compute_host_set_inset(const uint32_t* argb, unsigned width,
-                                int percent)
+bool nds_compute_host_supports_inset_3d()
 {
-    const bool shown = argb && percent > 0 && width > 0 && width <= kMaxWidth;
+    return true;
+}
+
+bool nds_compute_host_inset_3d_ready(const NdsComputePresentationFrame* owned,
+                                     unsigned width, NdsGpu2dHdFrame* hd)
+{
+    if (!g_active || g_bottom_hd || nds_gpu3d_internal_scale() <= 1u ||
+        !nds_plume3d_output(nullptr, nullptr))
+        return false;
+    if (owned ? !owned->has_hd : !nds_gpu2d_hd_frame_peek(hd)) return false;
+    if (owned) *hd = owned->hd;
+    return hd->width == width && hd->top_pixels && hd->below_pixels;
+}
+
+void nds_compute_host_set_inset(const uint32_t* argb, unsigned width,
+                                int percent, const NdsComputeInset3d& inset_3d)
+{
+    const bool valid = (argb || inset_3d.composed) && width > 0 && width <= kMaxWidth;
+    const bool shown = valid && percent > 0;
     g_inset_pixels = shown ? argb : nullptr;
-    g_inset_width = shown ? width : 0;
+    g_inset_width = shown || (valid && inset_3d.composed) ? width : 0;
     g_inset_percent = shown ? percent : 0;
+    g_inset_3d = inset_3d;
 }
 
 void nds_compute_host_set_present_mode(NdsWindowMode mode,
@@ -1843,7 +1889,13 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     // Size the next 3D frame by this rect: from here on 3D follows the
     // window pixel for pixel, whatever its size. Unless the second display
     // shows the 3D: then that window sizes it and composes the HD frame.
-    if (!g_bottom_hd) request_raster(rect, view_w, view_h);
+    // With the 3D on the second screen, the inset sizes it (hidden, it keeps
+    // the size it has).
+    const bool inset_drawn = layout.inset.w > 0 && layout.inset.h > 0;
+    if (!g_bottom_hd && !g_inset_3d.here)
+        request_raster(rect, view_w, view_h);
+    else if (!g_bottom_hd && inset_drawn)
+        request_raster(layout.inset, int(g_inset_width), int(kHeight), true);
 
     // HD: the compositor's layer surfaces for this frame plus a Plume raster.
     NdsGpu2dHdFrame hd{};
@@ -1852,13 +1904,24 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
         ? nds_plume3d_output(&raster_w, &raster_h) : nullptr;
     const bool have_hd = owned ? (hd = owned->hd, owned->has_hd)
                                : (raster && nds_gpu2d_hd_frame(&hd));
-    const bool hd_active = raster && have_hd && hd.width == width &&
-                           hd.top_pixels && hd.below_pixels;
-    if (owned && hd_active) nds_gpu2d_note_owned_hd_presented();
+    const bool hd_usable = raster && have_hd && hd.top_pixels && hd.below_pixels;
+    const bool hd_active = hd_usable && !g_inset_3d.here && hd.width == width;
+    // In the inset instead; nothing to draw while that is hidden.
+    const bool hd_on_inset = hd_usable && g_inset_3d.here && g_inset_3d.composed &&
+                             hd.width == int(g_inset_width);
+    const bool hd_inset = hd_on_inset && inset_drawn;
+    if (owned && (hd_active || hd_on_inset)) nds_gpu2d_note_owned_hd_presented();
     if (hd_active && !g_logged_hd) {
         g_logged_hd = true;
         std::fprintf(stderr, "[plume] HD compose: 3D raster %ux%u into a %dx%d rect\n",
                      raster_w, raster_h, rect.w, rect.h);
+    }
+    static bool logged_inset_hd = false;
+    if (hd_inset && !logged_inset_hd) {
+        logged_inset_hd = true;
+        std::fprintf(stderr, "[plume] HD compose in the second screen: 3D raster "
+                             "%ux%u into a %dx%d rect\n",
+                     raster_w, raster_h, layout.inset.w, layout.inset.h);
     }
 
     log_gpu_times();
@@ -1880,7 +1943,8 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     if (ticks->diagnostic) ticks->setup = start - diagnostic_begin;
     auto* staging = static_cast<uint8_t*>(slot.staging->map());
     if (!staging) return false;
-    const bool inset = g_inset_pixels != nullptr;
+    const bool inset_image = g_inset_pixels != nullptr;
+    const bool inset = hd_inset || (inset_image && !g_inset_3d.composed);
     const bool overlay = g_overlay_pixels != nullptr;
     const bool fine_overlay = overlay && (g_overlay_height != kHeight ||
                                           g_overlay_width > kMaxWidth);
@@ -1890,7 +1954,7 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     bool staged = hd_active || stage_image(slot, staging, kMain, main_pixels, width);
     if (staged && layer)
         staged = stage_image(slot, staging, kLayer, g_layer_pixels, int(kNativeWidth));
-    if (staged && inset)
+    if (staged && inset_image)
         staged = stage_image(slot, staging, kInset, g_inset_pixels, int(g_inset_width));
     if (staged && overlay && !fine_overlay)
         staged = stage_image(slot, staging, kOverlay, g_overlay_pixels,
@@ -1899,16 +1963,19 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     if (staged && fine_overlay)
         staged = stage_fine_overlay(slot, g_overlay_pixels, g_overlay_width,
                                     g_overlay_height);
-    if (staged && hd_active) staged = stage_hd(slot, hd);
+    if (staged && (hd_active || hd_inset)) staged = stage_hd(slot, hd);
     if (!staged) return false;
     ticks->upload += SDL_GetPerformanceCounter() - start;
 
     // Straight into the rect, or offscreen (record_compose_offscreen).
     const bool compose_direct =
         hd_active && int(raster_w) == rect.w && int(raster_h) == rect.h;
-    const bool compose_offscreen = hd_active && !compose_direct &&
-        ensure_compose_target(slot, raster_w, raster_h);
-    if (hd_active && !compose_direct && !compose_offscreen) return false;
+    // Always offscreen for the inset: it may be see-through, cut into pieces,
+    // or drawn twice (a screenshot).
+    const bool want_offscreen = (hd_active && !compose_direct) || hd_inset;
+    const bool compose_offscreen =
+        want_offscreen && ensure_compose_target(slot, raster_w, raster_h);
+    if (want_offscreen && !compose_offscreen) return false;
 
     // Acquired last: every failure above returns before an image is taken,
     // because an acquired image that is never presented stays out of the
@@ -1931,19 +1998,19 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     commands.begin();
     slot.stamps.begin(*g_backend.device, commands);
     if (!hd_active) record_upload(slot, kMain);
-    if (inset) record_upload(slot, kInset);
+    if (inset_image) record_upload(slot, kInset);
     if (overlay && !fine_overlay) record_upload(slot, kOverlay);
     if (fine_overlay) record_fine_overlay_upload(slot);
     if (layer) record_upload(slot, kLayer);
-    if (hd_active) record_hd_upload(slot);
+    if (hd_active || hd_inset) record_hd_upload(slot);
     slot.stamps.mark(commands);
     if (compose_offscreen)
-        record_compose_offscreen(slot, raster, hd, width, raster_w, raster_h);
+        record_compose_offscreen(slot, raster, hd, hd.width, raster_w, raster_h);
     const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
     const bool inset_apart = inset && layout.inset.w > 0 && layout.inset.h > 0 &&
                              !rects_meet(layout.inset, rect);
     const UiImages ui{layout, rect, band, view_w, view_h, width, inset, layer,
-                      overlay, bilinear, inset_apart, tracked};
+                      overlay, bilinear, inset_apart, tracked, hd_inset};
     // The shot covers the main view, and the second screen when it is apart.
     NdsPresentRect area = rect;
     if (inset_apart) {
