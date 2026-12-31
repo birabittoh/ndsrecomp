@@ -1819,6 +1819,16 @@ void Wifi::MSTimer()
             BlockBeaconIRQ14 = false;
             SetIRQ14(0);
         }
+        else if (BlockBeaconIRQ14 && USCounter > USCompare)
+        {
+            // ndsrecomp (patch 0033): the driver writes USCOMPARE a few
+            // hundred us after each beacon, which can be just past the time
+            // it writes. Only the next beacon would lift the block then, and
+            // a host that is gone sends none: without IRQ14 the driver never
+            // allows its LOC1-3 slots again, so its deauth is never sent and
+            // the game never hears that the link is lost.
+            BlockBeaconIRQ14 = false;
+        }
     }
 
     if (IOPORT(W_BeaconCount1) != 0)

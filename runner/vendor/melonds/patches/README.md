@@ -578,3 +578,13 @@ rounding, computed from W and the projection matrix (`ComputeHiresZ`). Only the
 Plume renderer reads it, against z-fighting between close surfaces; `FinalZ`
 and what the other renderers draw are unchanged. Host-only: not serialized, a
 loaded state starts from `FinalZ`.
+
+## 0033-wifi-overdue-beacon-irq-block.patch
+
+2026-12-31: `Wifi.cpp`'s `MSTimer` also lifts the beacon IRQ14 block
+(`USCOMPARE` bit 0) once `USCOUNT` is past `USCOMPARE`, not only when they
+match. An MP client's driver writes `USCOMPARE` a few hundred us after each
+beacon, sometimes just past the time it writes. The next beacon used to put
+that right, but a host that had gone sent none: IRQ14 stopped, LOC1-3 were
+never allowed again, the driver's deauth stayed queued and the game kept a
+dead link.
