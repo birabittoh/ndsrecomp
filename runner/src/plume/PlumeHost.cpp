@@ -98,17 +98,17 @@ constexpr bool kWaitBeforePresent = true;
 #else
 constexpr bool kWaitBeforePresent = false;
 #endif
-// Whether a present that would show what the window already shows is left out.
-// A game drawing at 30 gives every picture twice, and the second one costs a
-// slow GPU a whole composite. Not where another program's window system wants
-// a steady stream of frames.
-#if defined(__SWITCH__)
-constexpr bool kSkipUnchangedPresents = true;
-#else
-constexpr bool kSkipUnchangedPresents = false;
-#endif
-// One is drawn anyway after this many.
+// A present that would show what the window already shows is left out: a game
+// drawing at 30 gives every picture twice, and the second one costs a whole
+// composite (NDS_SKIP_PRESENTS=0 draws them all). One is drawn anyway after
+// this many. On a desktop that is every other one: overlays (Steam, Discord)
+// and recorders draw and capture at the rate of the presents, and would crawl
+// on a still picture.
+#if defined(__SWITCH__) || defined(__ANDROID__)
 constexpr uint32_t kMaxSkippedPresents = 30;
+#else
+constexpr uint32_t kMaxSkippedPresents = 1;
+#endif
 constexpr uint32_t kNativeWidth = 256;
 constexpr uint32_t kMaxWidth = 448;
 constexpr uint32_t kHeight = 192;
@@ -1193,7 +1193,7 @@ struct Shown {
     ComposeConstants constants{};
     // Sizes, rects and modes.
     std::vector<int64_t> numbers;
-    std::vector<uint32_t> top, below, inset, layer, overlay;
+    std::vector<uint32_t> main, top, below, inset, layer, overlay;
     // The part of the overlay that is not transparent, in its pixels: empty
     // for none.
     int overlay_x0 = 0, overlay_y0 = 0, overlay_x1 = 0, overlay_y1 = 0;
@@ -1203,7 +1203,7 @@ Shown g_shown;
 bool skip_unchanged_presents() {
     static const bool on = [] {
         const char* v = std::getenv("NDS_SKIP_PRESENTS");
-        return v && *v ? std::strcmp(v, "0") != 0 : kSkipUnchangedPresents;
+        return !v || !*v || std::strcmp(v, "0") != 0;
     }();
     return on;
 }
@@ -1237,7 +1237,10 @@ void find_overlay_extent(Shown& s) {
 }
 
 // Notes what this present is made of; true when the window shows it already.
-bool already_shown(const NdsGpu2dHdFrame& hd, int width, const NdsSingleLayout& layout,
+// `main_pixels`: the main screen's image, nullptr when it is the HD composite
+// (`hd` is the inset's otherwise).
+bool already_shown(const NdsGpu2dHdFrame& hd, const uint32_t* main_pixels,
+                   int width, const NdsSingleLayout& layout,
                    const NdsPresentRect& band, uint32_t fb_width, uint32_t fb_height,
                    int view_w, int view_h) {
     Shown& s = g_shown;
@@ -1245,7 +1248,7 @@ bool already_shown(const NdsGpu2dHdFrame& hd, int width, const NdsSingleLayout& 
     const uint64_t raster = nds_plume3d_frames_drawn();
     same &= s.raster == raster;
     s.raster = raster;
-    const ComposeConstants constants = compose_constants(hd, width);
+    const ComposeConstants constants = compose_constants(hd, hd.width);
     same &= std::memcmp(&s.constants, &constants, sizeof(constants)) == 0;
     s.constants = constants;
     static std::vector<int64_t> numbers;
@@ -1255,7 +1258,8 @@ bool already_shown(const NdsGpu2dHdFrame& hd, int width, const NdsSingleLayout& 
     for (int64_t v : {int64_t(fb_width), int64_t(fb_height), int64_t(view_w), int64_t(view_h),
                       g_chain_serial, int64_t(g_scaling), int64_t(g_overlay_width), int64_t(g_overlay_height),
                       int64_t(g_overlay_margin_up), int64_t(g_overlay_margin_down),
-                      int64_t(g_overlay_margin_left), int64_t(g_inset_width),
+                      int64_t(g_overlay_margin_left), int64_t(width), int64_t(g_inset_width),
+                      int64_t(g_inset_3d.composed), int64_t(g_inset_3d.opacity),
                       int64_t(nds_inset_overlay_flag().load(std::memory_order_relaxed))})
         numbers.push_back(v);
     const auto bytes = [](const void* from, size_t size) {
@@ -1267,13 +1271,14 @@ bool already_shown(const NdsGpu2dHdFrame& hd, int width, const NdsSingleLayout& 
         }
     };
     if (g_layer_pixels) bytes(g_layer_rect, sizeof(g_layer_rect));
-    if (g_inset_pixels) {
+    if (g_inset_pixels || g_inset_3d.composed) {
         const NdsInsetPieces& pieces = nds_inset_pieces();
         for (int i = 0; i < pieces.count; ++i) bytes(&pieces.piece[i], sizeof(pieces.piece[i]));
     }
     same &= s.numbers == numbers;
     s.numbers = numbers;
     const size_t surface = size_t(hd.width) * kHeight * 2u;
+    same &= same_pixels(s.main, main_pixels, size_t(width) * kHeight);
     same &= same_pixels(s.top, hd.top_pixels, surface);
     same &= same_pixels(s.below, hd.below_pixels, surface);
     same &= same_pixels(s.inset, g_inset_pixels, size_t(g_inset_width) * kHeight);
@@ -1925,8 +1930,12 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     }
 
     log_gpu_times();
-    const bool tracked = hd_active && skip_unchanged_presents();
-    if (tracked && already_shown(hd, width, layout, band, fb_width, fb_height, view_w, view_h) &&
+    // The layer goes with an image of the same width that lacks it.
+    const bool layer = g_layer_pixels != nullptr && int(g_layer_width) == width;
+    const uint32_t* main_pixels = layer ? g_layer_base : fallback_pixels;
+    const bool tracked = (hd_active || hd_inset) && skip_unchanged_presents();
+    if (tracked && already_shown(hd, hd_active ? nullptr : main_pixels, width, layout, band,
+                                 fb_width, fb_height, view_w, view_h) &&
         !capture_requested()) {
         ++g_unchanged;
         return true;
@@ -1948,9 +1957,6 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     const bool overlay = g_overlay_pixels != nullptr;
     const bool fine_overlay = overlay && (g_overlay_height != kHeight ||
                                           g_overlay_width > kMaxWidth);
-    // The layer goes with an image of the same width that lacks it.
-    const bool layer = g_layer_pixels != nullptr && int(g_layer_width) == width;
-    const uint32_t* main_pixels = layer ? g_layer_base : fallback_pixels;
     bool staged = hd_active || stage_image(slot, staging, kMain, main_pixels, width);
     if (staged && layer)
         staged = stage_image(slot, staging, kLayer, g_layer_pixels, int(kNativeWidth));
