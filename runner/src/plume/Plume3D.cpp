@@ -297,6 +297,8 @@ struct Targets {
 // Screenshots: 0 none, 1 asked for, 2 the capture outputs hold the last
 // frame drawn.
 std::atomic<int> g_capture_state{0};
+// The last raster drawn: width << 32 | height.
+std::atomic<uint64_t> g_raster_size{0};
 
 // Which polygons a pass draws.
 enum PassFilter { kAllPolygons, kWorldPolygons, kScreenPolygons };
@@ -1583,6 +1585,12 @@ void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pix
     g_renderer->resize_at_once |= at_once;
 }
 
+void nds_plume3d_raster_size(uint32_t* width, uint32_t* height) {
+    const uint64_t size = g_raster_size.load(std::memory_order_relaxed);
+    *width = uint32_t(size >> 32);
+    *height = uint32_t(size);
+}
+
 uint64_t nds_plume3d_frames_drawn() {
     return g_renderer ? g_renderer->frames : 0;
 }
@@ -1651,6 +1659,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         if (r.num_opaque_polys < 0 && poly->Translucent) r.num_opaque_polys = r.num_polys;
         ++r.num_polys;
     }
+    g_raster_size.store(uint64_t(t.width) << 32 | t.height, std::memory_order_relaxed);
     const Scale scale{float(t.width) / float(render_width) / 16.0f,
                       float(t.height) / 192.0f / 16.0f};
     r.hole_world = filter == kScreenPolygons;

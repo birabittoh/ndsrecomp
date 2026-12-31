@@ -65,6 +65,9 @@ uint32_t nds_gpu3d_compute_output_texture();
 bool nds_gpu3d_set_internal_scale(uint8_t scale);
 bool nds_gpu3d_set_runtime_internal_scale(uint8_t scale);
 uint8_t nds_gpu3d_internal_scale();
+// How many raster pixels a DS pixel of the view takes, across and down: not
+// whole numbers where the raster is the size of the window's picture (Plume).
+void nds_gpu3d_raster_scale(double* x, double* y);
 void nds_gpu3d_set_display_readback_latency(bool enabled);
 bool nds_gpu3d_display_readback_latency();
 // Presentation handle for the high-resolution RGBA8 surface, whose channels

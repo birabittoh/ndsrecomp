@@ -992,6 +992,17 @@ uint8_t nds_gpu3d_internal_scale() {
 #endif
 }
 
+void nds_gpu3d_raster_scale(double* x, double* y) {
+    *x = *y = nds_gpu3d_internal_scale();
+#if defined(NDS_USE_PLUME) && !defined(NDS_GPU3D_GL_BRIDGE)
+    uint32_t width = 0, height = 0;
+    nds_plume3d_raster_size(&width, &height);
+    if (*x <= 1.0 || width == 0u || height == 0u) return;
+    *x = double(width) / nds_gpu3d_output_width();
+    *y = double(height) / nds_gpu3d_output_height();
+#endif
+}
+
 void nds_gpu3d_set_display_readback_latency(bool enabled) {
 #if defined(NDS_GPU3D_GL_BRIDGE)
     g_display_readback_latency = enabled;
