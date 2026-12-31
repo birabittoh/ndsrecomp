@@ -42,3 +42,15 @@ bool nds_rom_folder_unpack(const std::vector<uint8_t>& rom,
 
 bool nds_rom_folder_pack(const std::filesystem::path& dir,
                          std::vector<uint8_t>* rom, std::string* error);
+
+// Deletes the files rom.toml names, the ROM images kept beside them, and the
+// folders that leaves empty; anything else in `dir` stays. rom.toml is renamed
+// first, so an interrupted removal is no longer a ROM folder, and calling this
+// again finishes it.
+void nds_rom_folder_remove(const std::filesystem::path& dir);
+bool nds_rom_folder_half_removed(const std::filesystem::path& dir);
+
+// Gives a trimmed ROM back the filler it was cut from: everything past the
+// used size (header 0x80) up to the chip's capacity (header 0x14, 128 KB <<
+// n) is 0xFF on the cartridge, so padding restores the dump byte for byte.
+void nds_rom_untrim(std::vector<uint8_t>* rom);

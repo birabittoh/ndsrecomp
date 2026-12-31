@@ -5,8 +5,13 @@
 #include <cstdio>
 #include <cstring>
 
+#if defined(__SWITCH__)
+#include <switch.h>  // its own headers have no extern "C"
+#endif
+
 namespace gba {
 
+#if !defined(__SWITCH__)
 namespace {
 
 inline uint32_t rotl32(uint32_t x, int n) {
@@ -38,6 +43,7 @@ void process_block(uint32_t h[5], const uint8_t* block) {
 }
 
 }  // namespace
+#endif
 
 std::string Sha1Digest::hex() const {
     char buf[41];
@@ -48,6 +54,15 @@ std::string Sha1Digest::hex() const {
     return std::string(buf);
 }
 
+#if defined(__SWITCH__)
+// libnx's, on the CPU's SHA instructions: the cartridge is hashed at every
+// start.
+Sha1Digest sha1(const void* data, std::size_t len) {
+    Sha1Digest out{};
+    sha1CalculateHash(out.bytes.data(), data, len);
+    return out;
+}
+#else
 Sha1Digest sha1(const void* data, std::size_t len) {
     uint32_t h[5] = {
         0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u,
@@ -81,5 +96,6 @@ Sha1Digest sha1(const void* data, std::size_t len) {
     }
     return out;
 }
+#endif
 
 }  // namespace gba

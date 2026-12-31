@@ -603,6 +603,9 @@ int main(int argc, char** argv) {
     int positional = 0;
     // No arguments on a title build: find everything and just play.
     const bool player_mode = nds_player_requested(argc, argv);
+    // The ROM when the player's launch has read it already (player_launch.h).
+    std::vector<uint8_t> player_rom;
+    std::string player_rom_sha1, player_rom_identity;
     if (player_mode) {
         NdsPlayerLaunch launch;
         if (!nds_player_prepare(argc, argv, &frontend_options, &launch))
@@ -613,6 +616,9 @@ int main(int argc, char** argv) {
         g_nds_rtc_host = true;
         dir = launch.bios_dir;
         rom_path = launch.rom;
+        player_rom = std::move(launch.rom_bytes);
+        player_rom_sha1 = std::move(launch.rom_sha1);
+        player_rom_identity = std::move(launch.rom_identity);
         cli_firmware_path = launch.firmware;
         use_embedded_dumps = launch.embedded_dumps;
         cli_save_path = launch.save;
@@ -2066,7 +2072,12 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> rom;
     // A folder converted to another release's code names that release here.
     std::string rom_identity;
-    if (!rom_path.empty() && nds_rom_folder_is(rom_path)) {
+    std::string rom_sha1;  // of `rom`, once known
+    if (!player_rom.empty()) {
+        rom = std::move(player_rom);
+        rom_sha1 = player_rom_sha1;
+        rom_identity = player_rom_identity;
+    } else if (!rom_path.empty() && nds_rom_folder_is(rom_path)) {
         // An unpacked ROM (rom_folder.h): packed back into the image here,
         // so everything below sees a cartridge as before.
         std::string folder_error;
@@ -2098,7 +2109,6 @@ int main(int argc, char** argv) {
     }
     nds_rom_banner_icon_rgba(rom.data(), rom.size(), 8,
                              &frontend_options.window_icon_rgba);
-    std::string rom_sha1;
     bool sm64ds_wide_policy = false;
     bool mph_mouse_aim_policy = false;
 #ifdef NDS_HAVE_SM64DS_BANKS
@@ -2157,7 +2167,8 @@ int main(int argc, char** argv) {
             startup_failure(rom_path + " is missing or truncated.");
             return 1;
         }
-        rom_sha1 = gba::sha1(rom.data(), rom.size()).hex();
+        if (rom_sha1.empty())
+            rom_sha1 = gba::sha1(rom.data(), rom.size()).hex();
         std::fprintf(stderr, "[load] cartridge: %zu bytes, SHA-1 %s\n",
                      rom.size(), rom_sha1.c_str());
         if (!rom_identity.empty() && rom_identity != rom_sha1) {

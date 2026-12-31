@@ -44,6 +44,36 @@ bool NdsProgressAnimation::open_folder(const std::filesystem::path& dir) {
                 data.size());
 }
 
+bool NdsProgressAnimation::open_file(const std::filesystem::path& path) {
+    const auto* animation = g_animation.load(std::memory_order_acquire);
+    std::error_code ec;
+    const uint64_t image = std::filesystem::file_size(path, ec);
+    std::ifstream in(path, std::ios::binary);
+    if (!animation || ec || !in) return false;
+    const auto read = [&](uint64_t at, size_t size, std::vector<uint8_t>* to) {
+        to->resize(size);
+        in.seekg(static_cast<std::streamoff>(at));
+        return bool(in.read(reinterpret_cast<char*>(to->data()),
+                            static_cast<std::streamsize>(size)));
+    };
+    const auto u32 = [](const std::vector<uint8_t>& d, size_t at) {
+        return uint64_t{d[at]} | uint64_t{d[at + 1]} << 8 |
+               uint64_t{d[at + 2]} << 16 | uint64_t{d[at + 3]} << 24;
+    };
+    // The ROM up to the end of its file tables, which come before its files.
+    std::vector<uint8_t> head;
+    if (!read(0, 0x200, &head)) return false;
+    const uint64_t tables = std::max(u32(head, 0x40) + u32(head, 0x44),
+                                     u32(head, 0x48) + u32(head, 0x4C));
+    if (tables < 0x200 || tables > 16u * 1024u * 1024u ||
+        !read(0, static_cast<size_t>(tables), &head))
+        return false;
+    uint32_t offset = 0, size = 0;
+    std::vector<uint8_t> data;
+    return nds_rom_file_place(head, image, animation->file, &offset, &size) &&
+           read(offset, size, &data) && open(animation, data.data(), size);
+}
+
 const uint32_t* NdsProgressAnimation::frame() {
     if (!animation_) return nullptr;
     const auto now = std::chrono::steady_clock::now();

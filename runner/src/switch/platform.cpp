@@ -224,12 +224,15 @@ public:
             std::fill_n(pixels_ + v * stride_ + x, width, colour);
     }
 
-    // In the console's font, 16 x 16 pixels a character: a row is a u16 whose
-    // top bit is the leftmost pixel.
+    // In the console's font, 16 x 16 pixels a character of code page 437: a row
+    // is a u16 whose top bit is the leftmost pixel.
     void text(u32 x, u32 y, const std::string& text) {
         const ConsoleFont& font = consoleGetDefault()->font;
-        for (const char c : text) {
-            const unsigned glyph = u8(c) - font.asciiOffset;
+        for (size_t i = 0; i < text.size(); ++i) {
+            unsigned code = u8(text[i]);
+            if (code == 0xC3 && i + 1 < text.size())  // UTF-8, U+00C0-00FF
+                code = code_page_437(0xC0 + (u8(text[++i]) & 0x3F));
+            const unsigned glyph = code - font.asciiOffset;
             if (x + 16 > kWidth) return;
             if (glyph < font.numChars) {
                 const u16* rows = static_cast<const u16*>(font.gfx) + 16 * glyph;
@@ -257,6 +260,25 @@ public:
     }
 
 private:
+    static unsigned code_page_437(unsigned letter) {
+        // From U+00E0 on; of the capitals, those it has.
+        static constexpr u8 kSmall[32] = {
+            0x85, 0xA0, 0x83, 'a',  0x84, 0x86, 0x91, 0x87,
+            0x8A, 0x82, 0x88, 0x89, 0x8D, 0xA1, 0x8C, 0x8B,
+            'd',  0xA4, 0x95, 0xA2, 0x93, 'o',  0x94, 0xF6,
+            'o',  0x97, 0xA3, 0x96, 0x81, 'y',  'b',  0x98};
+        switch (letter) {
+            case 0xC4: return 0x8E;
+            case 0xC7: return 0x80;
+            case 0xC9: return 0x90;
+            case 0xD1: return 0xA5;
+            case 0xD6: return 0x99;
+            case 0xDC: return 0x9A;
+            case 0xDF: return 0xE1;
+            default: return letter >= 0xE0 ? kSmall[letter - 0xE0] : '?';
+        }
+    }
+
     Framebuffer buffer_{};
     bool ok_ = false;
     u16* pixels_ = nullptr;
@@ -273,6 +295,8 @@ bool nds_switch_run_with_progress(const std::string& title,
     std::atomic<bool> done{false};
     bool ok = false;
     std::thread worker([&] {
+        // Away from this loop, which draws every frame.
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 0x7);
         ok = work();
         done.store(true);
     });

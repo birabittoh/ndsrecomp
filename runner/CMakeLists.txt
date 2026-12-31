@@ -868,6 +868,7 @@ cmake_language(CALL ${NDS_RUNNER_TARGET_KIND} nds_runner ${NDS_RUNNER_TARGET_TYP
     src/settings_writer.cpp
     src/player_launch.cpp
     src/rom_folder.cpp
+    src/rom_store.cpp
     src/release_recipe.cpp
     src/progress.cpp
     src/log_file.cpp
@@ -1797,6 +1798,17 @@ target_include_directories(rom_folder_test PRIVATE src
     ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support)
 ndsrecomp_link_tomlpp(rom_folder_test)
   add_test(NAME rom_folder_test COMMAND rom_folder_test)
+
+  add_executable(rom_store_test
+      tests/rom_store_test.cpp
+      src/rom_store.cpp
+      src/rom_folder.cpp
+      src/progress.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support/sha1.cpp)
+target_include_directories(rom_store_test PRIVATE src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/support)
+ndsrecomp_link_tomlpp(rom_store_test)
+  add_test(NAME rom_store_test COMMAND rom_store_test)
 
   add_executable(frontend_config_test
       tests/frontend_config_test.cpp

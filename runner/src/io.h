@@ -374,6 +374,9 @@ bool     nds_io_cartridge_file(const char* path, const uint8_t** data,
 // The same in an image that is not loaded: the pointer is into `rom`.
 bool     nds_rom_file(const std::vector<uint8_t>& rom, const char* path,
                       const uint8_t** data, uint32_t* size);
+// The same from the image's first bytes, up to the end of its file tables.
+bool     nds_rom_file_place(const std::vector<uint8_t>& head, uint64_t image_size,
+                        const char* path, uint32_t* offset, uint32_t* size);
 // Read-only memory a title adds for the ARM9, for data that does not fit the
 // game's own heaps: `size` bytes at `data` (kept alive by the caller) appear
 // at `base`, which must lie in the GBA slot's ROM range 0x08000000-0x09FFFFFF

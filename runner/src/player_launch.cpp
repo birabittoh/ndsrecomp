@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@
 
 #include "sha1.h"
 #include "rom_folder.h"
+#include "rom_store.h"
 #include "release_recipe.h"
 #include "progress.h"
 #include "title_progress.h"
@@ -196,7 +198,7 @@ enum class Text {
     AskRom, NoRomSelected, ChooseRom, Quit, PickRomTitle, ErrorTitle,
     FileUnreadable, SelectedFile, NotThisRom, NotThisFolder, NoPicker,
     CannotUnpack, CannotConvert, PickBiosTitle, PutBios, BiosMissing, And,
-    SupportedReleases, Preparing, Count
+    SupportedReleases, Preparing, Once, Loading, Count
 };
 
 const char* const kTexts[][static_cast<int>(Text::Count)] = {
@@ -223,6 +225,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "and",
         "Supported releases: {releases}.",
         "Preparing the game files",
+        "This happens once. Please do not close the game.",
+        "Loading",
     },
     {   // French
         "Pour jouer, sélectionnez votre propre ROM de {game} (un fichier "
@@ -248,6 +252,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "et",
         "Versions prises en charge : {releases}.",
         "Préparation des fichiers du jeu",
+        "Cela n'arrive qu'une fois. Ne fermez pas le jeu.",
+        "Chargement",
     },
     {   // German
         "Wähle zum Spielen auf dem nächsten Bildschirm dein eigenes ROM von "
@@ -273,6 +279,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "und",
         "Unterstützte Versionen: {releases}.",
         "Spieldateien werden vorbereitet",
+        "Das passiert nur einmal. Bitte das Spiel nicht schließen.",
+        "Wird geladen",
     },
     {   // Italian
         "Per giocare, seleziona la tua ROM di {game} (un file .nds) nella "
@@ -297,6 +305,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "e",
         "Versioni supportate: {releases}.",
         "Preparazione dei file di gioco",
+        "Succede una volta sola. Non chiudere il gioco.",
+        "Caricamento",
     },
     {   // Spanish
         "Para jugar, selecciona tu propia ROM de {game} (un archivo .nds) en "
@@ -321,6 +331,8 @@ const char* const kTexts[][static_cast<int>(Text::Count)] = {
         "y",
         "Versiones compatibles: {releases}.",
         "Preparando los archivos del juego",
+        "Solo ocurre una vez. No cierres el juego, por favor.",
+        "Cargando",
     },
 };
 
@@ -356,7 +368,7 @@ bool write_default_settings(const fs::path& path,
         << "\n[paths]\n"
         << "# Empty means the default. Relative paths start from this "
            "folder.\n"
-        << "rom = \"\"    # asked for on first launch, unpacked into assets/\n"
+        << "rom = \"\"    # the .nds file, asked for on first launch\n"
         << "bios = \"\"   # folder with biosnds7.rom, biosnds9.rom, "
            "firmware.bin\n"
         << "save = \"\"   # default: saves/" << options.app_name << ".sav\n"
@@ -495,8 +507,7 @@ bool run_with_progress(const std::string& title,
                        NdsProgressAnimation* animation,
                        const std::function<bool()>& work) {
     return nds_switch_run_with_progress(
-        title, "This happens once. Please do not close the game.", animation,
-        work);
+        title, tr(Text::Once), animation, work);
 }
 #elif defined(NDS_HAVE_SDL3) && !defined(__ANDROID__)
 bool run_with_progress(const std::string& title,
@@ -703,27 +714,16 @@ bool import_uri(const std::string& uri, const fs::path& dest) {
 #endif
 
 bool read_bytes(const fs::path& path, std::vector<uint8_t>* bytes) {
-    std::ifstream in(path, std::ios::binary);
+    // One bulk read: a byte at a time takes seconds for a ROM.
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) return false;
-    bytes->assign(std::istreambuf_iterator<char>(in),
-                  std::istreambuf_iterator<char>());
-    return true;
-}
-
-// Gives a trimmed ROM back the filler it was cut from: everything past the
-// used size (header 0x80) up to the chip's capacity (header 0x14, 128 KB <<
-// n) is 0xFF on the cartridge, so padding restores the dump byte for byte.
-void untrim(std::vector<uint8_t>* rom) {
-    if (rom->size() < 0x200u) return;
-    const uint8_t* h = rom->data();
-    if (h[0x14] > 12) return;  // over 512 MB: not a DS cartridge
-    const size_t capacity = size_t{0x20000} << h[0x14];
-    const size_t used = static_cast<size_t>(h[0x80]) | (size_t{h[0x81]} << 8) |
-                        (size_t{h[0x82]} << 16) | (size_t{h[0x83]} << 24);
-    if (used == 0 || used > capacity || rom->size() < used ||
-        rom->size() >= capacity)
-        return;
-    rom->resize(capacity, 0xFF);
+    const std::streamoff size = in.tellg();
+    if (size < 0) return false;
+    in.seekg(0);
+    bytes->resize(static_cast<size_t>(size));
+    return size == 0 ||
+           static_cast<bool>(in.read(reinterpret_cast<char*>(bytes->data()),
+                                     static_cast<std::streamsize>(size)));
 }
 
 // A folder converted from another release keeps that release's image here
@@ -731,6 +731,11 @@ void untrim(std::vector<uint8_t>* rom) {
 // step prepares the data differently converts it again from this copy,
 // without asking for the ROM.
 constexpr const char* kOriginalRom = "original.nds";
+
+// The ROM in the data directory: a copy of the one the player picked, or put
+// there by the player (the Switch has no file picker), or made from an
+// unpacked folder.
+constexpr const char* kRomFile = "dq9.nds";
 
 bool write_bytes(const fs::path& path, const std::vector<uint8_t>& bytes) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
@@ -769,156 +774,6 @@ bool folder_matches(const fs::path& dir, const std::string& expected_sha1) {
     }
     return expected_sha1.empty() || info.sha1 == expected_sha1 ||
            info.identity == expected_sha1;
-}
-
-// The library folder for an image: its [[game.releases]] id, else its game
-// code. An existing folder holding another image is left alone.
-fs::path release_dir(const fs::path& library, const NdsFrontendOptions& options,
-                     const std::vector<uint8_t>& rom, const std::string& sha1) {
-    std::string id;
-    for (const NdsRelease& release : options.releases)
-        if (release.sha1 == sha1) id = release.id;
-    if (id.empty()) {
-        for (size_t i = 0x0C; i < 0x10 && i < rom.size(); ++i) {
-            const unsigned char c = rom[i];
-            id.push_back(std::isalnum(c) ? static_cast<char>(std::tolower(c))
-                                         : '_');
-        }
-        if (rom.size() > 0x1E && rom[0x1E])
-            id += "-rev" + std::to_string(rom[0x1E]);
-    }
-    fs::path dir = library / id;
-    for (int n = 2; fs::exists(dir) && !folder_matches(dir, sha1); ++n)
-        dir = library / (id + "-" + std::to_string(n));
-    return dir;
-}
-
-enum class Install { Done, NotThisGame, Failed };
-
-// A folder unpacked from `sha1` and, if `identity` is set, converted to run
-// as it, its data prepared (if at all) by this build's step.
-bool folder_is(const fs::path& dir, const std::string& sha1,
-               const std::string& identity) {
-    if (!nds_rom_folder_is(dir)) return false;
-    NdsRomFolderInfo info;
-    if (!nds_rom_folder_info(dir, &info, nullptr) || info.sha1 != sha1 ||
-        info.identity != identity)
-        return false;
-    if (!info.prepared.empty() &&
-        info.prepared != nds_release_prepare_version()) {
-        std::fprintf(stderr, "[player] %s was prepared by another build, "
-                             "converting it again\n", dir.string().c_str());
-        return false;
-    }
-    return true;
-}
-
-// Unpacks `rom` into the library, or finds it already there. Another release
-// with a built-in recipe is unpacked and its code rebuilt (release_recipe.h).
-Install install_rom(const fs::path& library, const NdsFrontendOptions& options,
-                    const std::vector<uint8_t>& rom, fs::path* dir) {
-    const std::string sha1 = gba::sha1(rom.data(), rom.size()).hex();
-    const std::string& expected = options.expected_rom_sha1;
-    const NdsBuiltinRecipe* recipe =
-        expected.empty() || sha1 == expected ? nullptr
-                                             : recipe_for(sha1, expected);
-    if (!expected.empty() && sha1 != expected && !recipe)
-        return Install::NotThisGame;
-    *dir = release_dir(library, options, rom, sha1);
-    if (recipe ? folder_is(*dir, sha1, expected) : folder_matches(*dir, sha1)) {
-        // Converted before folders kept their ROM.
-        std::error_code ec;
-        if (recipe && !fs::is_regular_file(*dir / kOriginalRom, ec))
-            keep_original(*dir, rom);
-        return Install::Done;
-    }
-    std::error_code ec;
-    fs::create_directories(library, ec);
-    // The work runs on another thread under a progress window; its error is
-    // shown here, after the window is gone.
-    std::string error;
-    NdsProgressAnimation animation;
-    animation.open_rom(rom);
-    if (!recipe) {
-        std::fprintf(stderr, "[player] unpacking the ROM to %s\n",
-                     dir->string().c_str());
-        const bool ok = run_with_progress(tr(Text::Preparing), &animation, [&] {
-            return nds_rom_folder_unpack(rom, *dir, &error);
-        });
-        if (!ok) {
-            nds_player_error(tr(Text::CannotUnpack, {{"error", error}}));
-            return Install::Failed;
-        }
-        return Install::Done;
-    }
-    // A plain unpack of this image already in place is converted as it is.
-    const bool unpacked = folder_is(*dir, sha1, "");
-    fs::path source = *dir;
-    Text failed = Text::CannotConvert;
-    const bool ok = run_with_progress(tr(Text::Preparing), &animation, [&] {
-        std::error_code ec;
-        if (!unpacked) {
-            source += ".unpacked";
-            fs::remove_all(source, ec);
-            std::fprintf(stderr, "[player] unpacking the ROM to %s\n",
-                         source.string().c_str());
-            nds_progress_stage(0, 0.35);
-            if (!nds_rom_folder_unpack(rom, source, &error)) {
-                failed = Text::CannotUnpack;
-                return false;
-            }
-        }
-        fs::path converted = *dir;
-        converted += ".converted";
-        fs::remove_all(converted, ec);
-        std::fprintf(stderr, "[player] rebuilding the code of %s to run as %s\n",
-                     source.string().c_str(), expected.c_str());
-        nds_progress_stage(unpacked ? 0 : 0.35, 1);
-        if (!nds_release_convert_folder(source, converted, recipe->data,
-                                        recipe->size, &error)) {
-            fs::remove_all(converted, ec);
-            if (!unpacked) fs::remove_all(source, ec);
-            return false;
-        }
-        keep_original(converted, rom);
-        fs::remove_all(source, ec);
-        fs::remove_all(*dir, ec);
-        fs::rename(converted, *dir, ec);
-        if (ec) {
-            failed = Text::Count;
-            error = "Cannot create " + dir->string() + ": " + ec.message();
-            return false;
-        }
-        return true;
-    });
-    if (!ok) {
-        nds_player_error(failed == Text::Count ? error
-                                               : tr(failed, {{"error", error}}));
-        return Install::Failed;
-    }
-    return Install::Done;
-}
-
-// The folder `dir` found for this build: used as it is, or, when its data
-// was prepared by another build, converted again from the ROM it keeps.
-// False when that cannot be done (no ROM kept: the player is asked for it).
-bool use_folder(const fs::path& library, const NdsFrontendOptions& options,
-                const fs::path& dir, fs::path* rom) {
-    if (!prepared_by_another_build(dir)) {
-        *rom = dir;
-        return true;
-    }
-    std::vector<uint8_t> bytes;
-    if (!read_bytes(dir / kOriginalRom, &bytes)) {
-        std::fprintf(stderr, "[player] %s was prepared by another build and "
-                             "keeps no ROM to convert it again from\n",
-                     dir.string().c_str());
-        return false;
-    }
-    std::fprintf(stderr, "[player] %s was prepared by another build, "
-                         "converting it again from %s\n",
-                 dir.string().c_str(), kOriginalRom);
-    return install_rom(library, options, bytes, rom) == Install::Done;
 }
 
 // Which dumps the folder has to hold. system.freebios replaces the two BIOS
@@ -965,81 +820,170 @@ bool remember(const fs::path& settings, const char* key,
     return false;
 }
 
-// The ROM is kept unpacked, one folder per release, in <data>/assets
-// (rom_folder.h); paths.rom names the folder in use. A picked .nds is
-// unpacked there and can then be moved or deleted. A folder can also be
-// picked or given on the command line, and is then used where it is.
+void open_animation(const fs::path& rom, NdsProgressAnimation* animation) {
+    if (nds_rom_folder_is(rom)) animation->open_folder(rom);
+    else animation->open_file(rom);
+}
+
+// Reads the ROM, first converting it or taking an unpacked folder over if
+// that is still to be done.
+NdsRomStoreResult read_store(const NdsRomStore& store, NdsStoredRom* rom,
+                             std::string* error) {
+    const auto start = std::chrono::steady_clock::now();
+    NdsRomStoreResult result = NdsRomStoreResult::Failed;
+#if defined(__SWITCH__)
+    // Seconds off the SD card: say so instead of a black screen.
+    {
+        NdsProgressAnimation animation;
+        open_animation(nds_rom_store_file(store), &animation);
+        nds_switch_run_with_progress(tr(Text::Loading), "", &animation, [&] {
+            result = nds_rom_store_load(store, rom);
+            return true;
+        });
+    }
+#else
+    result = nds_rom_store_load(store, rom);
+#endif
+    if (result == NdsRomStoreResult::NeedsWork) {
+        NdsProgressAnimation animation;
+        if (rom->bytes.empty())
+            open_animation(nds_rom_store_file(store), &animation);
+        else animation.open_rom(rom->bytes);
+        run_with_progress(tr(Text::Preparing), &animation, [&] {
+            result = nds_rom_store_prepare(store, rom, error);
+            return true;
+        });
+    }
+    if (result == NdsRomStoreResult::Ready)
+        std::fprintf(stderr, "[load] read %s in %lld ms\n",
+                     rom->path.string().c_str(),
+                     static_cast<long long>(
+                         std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count()));
+    return result;
+}
+
+// The ROM stays one file (rom_store.h), read here into `out`: <data>/dq9.nds.
+// One the player picks or gives on the command line is copied there once it is
+// known to run, and can then be moved or deleted. paths.rom names the file, or
+// another one the player wrote there. An unpacked folder outside <data>/assets
+// runs as it is (out->rom_bytes stays empty: main packs it).
 // False: the player cancelled (*cancelled), or an error was already shown.
 bool resolve_rom(const fs::path& root, const fs::path& settings,
                  const NdsFrontendOptions& options, const char* argument,
-                 fs::path* rom, bool* cancelled) {
-    const fs::path library = root / "assets";
+                 NdsPlayerLaunch* out, bool* cancelled) {
     const std::string& expected = options.expected_rom_sha1;
-    const fs::path old_copy = root / (options.app_name + ".nds");
-    if (!argument && !options.paths.rom.empty()) {
+    std::error_code ec;
+    const auto run_folder = [&](const fs::path& dir) {
+        out->rom = dir.string();
+        if (to_stored(root, dir) != options.paths.rom)
+            remember(settings, "rom", to_stored(root, dir));
+        return true;
+    };
+
+    NdsRomStore store;
+    store.rom_file = root / kRomFile;
+    store.assets = root / "assets";
+    store.expected_sha1 = expected;
+    store.prepared_version = nds_release_prepare_version();
+    store.convertible = [&](const std::string& sha1) {
+        return recipe_for(sha1, expected) != nullptr;
+    };
+    store.convert = [&](const std::string& sha1, const fs::path& source,
+                        const fs::path& dest, std::string* error) {
+        const NdsBuiltinRecipe* recipe = recipe_for(sha1, expected);
+        return nds_release_convert_folder(source, dest, recipe->data,
+                                          recipe->size, error);
+    };
+
+    if (argument && fs::is_directory(argument, ec)) {
+        const fs::path dir = fs::absolute(argument);
+        if (folder_matches(dir, expected)) return run_folder(dir);
+        nds_player_error(tr(Text::NotThisFolder, {{"path", dir.string()}}));
+        return false;
+    }
+    if (argument) {
+        store.rom_file = fs::absolute(argument);
+        store.use_folders = false;
+    } else if (!options.paths.rom.empty()) {
         const fs::path stored = resolve_stored(root, options.paths.rom);
-        if (folder_matches(stored, expected) &&
-            use_folder(library, options, stored, rom)) {
-            if (*rom != stored) remember(settings, "rom", to_stored(root, *rom));
-            return true;
-        }
-        std::vector<uint8_t> bytes;
-        if (fs::is_regular_file(stored) && read_bytes(stored, &bytes)) {
-            // A .nds from before ROMs were unpacked.
-            const Install install = install_rom(library, options, bytes, rom);
-            if (install == Install::Failed) return false;
-            if (install == Install::Done) {
-                remember(settings, "rom", to_stored(root, *rom));
-                std::error_code ec;
-                if (fs::equivalent(stored, old_copy, ec)) {
-                    fs::remove(old_copy, ec);
-                    std::fprintf(stderr, "[player] removed %s\n",
-                                 old_copy.string().c_str());
-                }
-                return true;
-            }
-        }
-        std::fprintf(stderr, "[player] remembered ROM %s is gone\n",
-                     stored.string().c_str());
-    }
-    if (!argument && !expected.empty()) {
-        // A folder unpacked earlier, or next to the executable (a build).
-        for (const fs::path& dir : {library, executable_dir() / "assets"}) {
-            // Listed first: converting one again changes the directory.
-            std::error_code ec;
-            std::vector<fs::path> found;
-            for (const fs::directory_entry& entry :
-                 fs::directory_iterator(dir, ec))
-                if (folder_matches(entry.path(), expected))
-                    found.push_back(entry.path());
-            for (const fs::path& path : found) {
-                if (!use_folder(library, options, path, rom)) continue;
-                remember(settings, "rom", to_stored(root, *rom));
-                return true;
-            }
-        }
-    }
-#if defined(__SWITCH__)
-    // No file picker: the ROM has one place on the card, and is only read
-    // until it is unpacked.
-    const std::string fixed = (root / "dq9.nds").string();
-    if (!argument) {
-        std::error_code ec;
-        if (!fs::is_regular_file(fixed, ec)) {
-            nds_player_error("Copy your " + nds_game_display_name(options) +
-                             " ROM to the SD card as\n" + fixed +
-                             "\nand start the game again.");
-            return false;
-        }
-        argument = fixed.c_str();
-    }
+        if (fs::is_regular_file(stored, ec)) {
+            store.rom_file = stored;
+            store.use_folders = false;
+        } else if (folder_matches(stored, expected)) {
+            bool ours = fs::equivalent(stored.parent_path(), store.assets, ec);
+#if !defined(__SWITCH__)
+            ours = ours && !fs::exists(stored / kNdsContentOwner, ec);
 #endif
-    std::string candidate = argument ? argument : "";
+            if (ours) {
+                store.folder = stored;
+            } else if (!prepared_by_another_build(stored)) {
+                return run_folder(stored);
+            } else if (fs::is_regular_file(stored / kOriginalRom, ec)) {
+                store.rom_file = stored / kOriginalRom;
+                store.use_folders = false;
+            }
+        } else {
+            std::fprintf(stderr, "[player] remembered ROM %s is gone\n",
+                         stored.string().c_str());
+        }
+    }
+
+    NdsStoredRom rom;
+    fs::path import;  // a copy made here, not yet under its final name
+#if !defined(__SWITCH__)
+    bool picked = false;
 #if defined(NDS_HAVE_SDL3)
     bool asked_before = false;
 #endif
+#endif
     for (;;) {
-        if (candidate.empty()) {
+        std::string error;
+        const NdsRomStoreResult result = read_store(store, &rom, &error);
+        if (result == NdsRomStoreResult::Ready) break;
+        if (!import.empty()) fs::remove(import, ec);
+        if (result == NdsRomStoreResult::Failed) {
+            nds_player_error(tr(Text::CannotConvert, {{"error", error}}));
+            return false;
+        }
+        if (result == NdsRomStoreResult::NotThisGame) {
+            std::string message =
+                tr(Text::NotThisRom,
+                   {{"file", import.empty() ? store.rom_file.filename().string()
+                                            : tr(Text::SelectedFile)},
+                    {"game", nds_game_display_name(options)}});
+            const std::string releases = supported_releases(options);
+            if (!releases.empty())
+                message += " " + tr(Text::SupportedReleases,
+                                    {{"releases", releases}});
+            nds_player_error(message);
+        }
+#if defined(__SWITCH__)
+        if (result == NdsRomStoreResult::Missing)  // no file picker
+            nds_player_error("Copy your " + nds_game_display_name(options) +
+                             " ROM to the SD card as\n" +
+                             store.rom_file.string() +
+                             "\nand start the game again.");
+        else if (result == NdsRomStoreResult::Unreadable)
+            nds_player_error(tr(Text::FileUnreadable));
+        return false;
+#else
+        if (result == NdsRomStoreResult::Unreadable ||
+            (result == NdsRomStoreResult::Missing && (argument || picked)))
+            nds_player_error(tr(Text::FileUnreadable));
+        if (argument) return false;
+        if (result == NdsRomStoreResult::Missing && !picked) {
+            // A folder unpacked next to the executable (a build).
+            for (const fs::directory_entry& entry :
+                 fs::directory_iterator(executable_dir() / "assets", ec))
+                if (folder_matches(entry.path(), expected) &&
+                    !prepared_by_another_build(entry.path()))
+                    return run_folder(entry.path());
+        }
+
+        std::string candidate;
+        while (candidate.empty()) {
 #if defined(NDS_HAVE_SDL3)
             if (!ask_to_pick_rom(options, asked_before)) {
                 *cancelled = true;
@@ -1054,6 +998,7 @@ bool resolve_rom(const fs::path& root, const fs::path& settings,
                 case DialogResult::Cancelled:
 #if defined(NDS_HAVE_SDL3)
                     asked_before = true;
+                    candidate.clear();
                     continue;
 #else
                     *cancelled = true;
@@ -1064,67 +1009,39 @@ bool resolve_rom(const fs::path& root, const fs::path& settings,
                     return false;
             }
         }
-        bool imported = false;
+        import.clear();
+        store.rom_file = candidate;
 #if defined(__ANDROID__) && defined(NDS_HAVE_SDL3)
-        // A file the code below can read, unpacked and then removed.
+        // Only this program's picker can open it: keep a copy.
         if (candidate.rfind("content://", 0) == 0) {
-            const fs::path copy = root / (options.app_name + ".import.nds");
-            if (!import_uri(candidate, copy)) {
-                nds_player_error(tr(Text::FileUnreadable));
-                candidate.clear();
-                continue;
-            }
-            candidate = copy.string();
-            imported = true;
+            import = root / (options.app_name + ".import.nds");
+            store.rom_file = import;
+            import_uri(candidate, import);
         }
 #endif
-        const fs::path path = fs::absolute(candidate);
-        if (fs::is_directory(path)) {
-            if (folder_matches(path, expected)) {
-                *rom = path;
-                remember(settings, "rom", to_stored(root, *rom));
-                return true;
-            }
-            nds_player_error(
-                tr(Text::NotThisFolder, {{"path", path.string()}}));
-            if (argument) return false;
-            candidate.clear();
-            continue;
-        }
-        std::vector<uint8_t> bytes;
-        const bool read = read_bytes(path, &bytes);
-        if (imported) {
-            std::error_code ec;
-            fs::remove(path, ec);
-        }
-        untrim(&bytes);
-        if (read) {
-            const Install install = install_rom(library, options, bytes, rom);
-            if (install == Install::Failed) return false;
-            if (install == Install::Done) {
-                remember(settings, "rom", to_stored(root, *rom));
-                return true;
-            }
-        }
-        if (!read) {
-            nds_player_error(tr(Text::FileUnreadable));
-            if (argument) return false;
-            candidate.clear();
-            continue;
-        }
-        std::string message = tr(
-            Text::NotThisRom,
-            {{"file", imported ? tr(Text::SelectedFile)
-                               : path.filename().string()},
-             {"game", nds_game_display_name(options)}});
-        const std::string releases = supported_releases(options);
-        if (!releases.empty())
-            message += " " + tr(Text::SupportedReleases,
-                                {{"releases", releases}});
-        nds_player_error(message);
-        if (argument) return false;
-        candidate.clear();
+        store.rom_file = fs::absolute(store.rom_file);
+        store.use_folders = false;
+        picked = true;
+#endif
     }
+#if !defined(__SWITCH__)  // there the player puts it in its place
+    if (argument || picked) {
+        const bool runs = rom.path == store.rom_file;
+        store.rom_file = nds_rom_store_adopt(store, store.rom_file,
+                                             root / kRomFile, !import.empty());
+        if (runs) rom.path = store.rom_file;
+    }
+#endif
+    // A converted ROM is not named itself: the one it was made from is.
+    const fs::path named =
+        nds_rom_folder_is(rom.path) ? rom.path : store.rom_file;
+    if (fs::exists(named, ec) && to_stored(root, named) != options.paths.rom)
+        remember(settings, "rom", to_stored(root, named));
+    out->rom = rom.path.string();
+    out->rom_bytes = std::move(rom.bytes);
+    out->rom_sha1 = std::move(rom.sha1);
+    out->rom_identity = std::move(rom.identity);
+    return true;
 }
 
 bool resolve_bios(const fs::path& root, const fs::path& settings,
@@ -1374,7 +1291,6 @@ bool nds_player_prepare(int argc, char** argv, NdsFrontendOptions* options,
 
     if (options->discrete_gpu) prefer_discrete_gpu();
 
-    fs::path rom;
     fs::path bios;
     bool cancelled = false;
 #if defined(NDS_EMBEDDED_DUMPS)
@@ -1402,13 +1318,12 @@ bool nds_player_prepare(int argc, char** argv, NdsFrontendOptions* options,
             return false;
         }
     }
-    if (!resolve_rom(root, settings, *options, args.rom, &rom, &cancelled) ||
+    if (!resolve_rom(root, settings, *options, args.rom, out, &cancelled) ||
         (!have_bios &&
          !resolve_bios(root, settings, *options, &bios, &cancelled))) {
         if (cancelled) out->exit_code = 0;
         return false;
     }
-    out->rom = rom.string();
     out->bios_dir = bios.string();
     // A generated image replaces the dump; passing the dump's path too
     // would make main refuse --generated-firmware with --firmware-path.
@@ -1436,7 +1351,7 @@ bool nds_player_prepare(int argc, char** argv, NdsFrontendOptions* options,
 
 namespace {
 
-constexpr const char* kOwnerFile = ".recomplauncher-content";
+constexpr const char* kOwnerFile = kNdsContentOwner;
 constexpr const char* kOwnerText = "ndsrecomp content v1\n";
 
 bool owned(const fs::path& dir) {
@@ -1496,7 +1411,7 @@ std::string read_source(const fs::path& source, std::vector<uint8_t>* rom) {
     }
     if (!fs::is_regular_file(source, ec) || !read_bytes(source, rom))
         return "Cannot read " + source.string() + ".";
-    untrim(rom);
+    nds_rom_untrim(rom);
     return {};
 }
 

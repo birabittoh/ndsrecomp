@@ -33,6 +33,8 @@ class NdsProgressAnimation {
 public:
     bool open_rom(const std::vector<uint8_t>& rom);
     bool open_folder(const std::filesystem::path& dir);  // rom_folder.h
+    // A ROM file, of which only what this needs is read.
+    bool open_file(const std::filesystem::path& path);
     // The picture for now, or nullptr when there is nothing to show.
     const uint32_t* frame();
     int width() const { return animation_ ? animation_->width : 0; }

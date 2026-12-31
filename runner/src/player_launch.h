@@ -12,7 +12,9 @@
 // directory, and everything the player owns lives in one data directory:
 //
 //   settings.toml   editable; the runtime menu writes changes back to it
-//   assets/<id>/    the ROM, unpacked, one folder per release (rom_folder.h)
+//   dq9.nds         the ROM, copied here when the player picks it, unless
+//                   paths.rom names another file; and
+//   assets/         converted.nds, made from another release's (rom_store.h)
 //   saves/          cartridge battery save
 //   savestates/     savestate slots
 //   bios/           optional home for the BIOS and firmware dumps
@@ -43,6 +45,10 @@
 
 struct NdsPlayerLaunch {
     std::string rom;
+    // The image itself, with its SHA-1 and NdsRomFolderInfo::identity; empty
+    // when `rom` is an unpacked folder that runs as it is.
+    std::vector<uint8_t> rom_bytes;
+    std::string rom_sha1, rom_identity;
     std::string bios_dir;
     std::string firmware;
     bool embedded_dumps = false;  // dumps come from the executable

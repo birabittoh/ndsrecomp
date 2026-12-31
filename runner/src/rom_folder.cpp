@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -18,6 +19,7 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kManifest = "rom.toml";
+constexpr const char* kRemoving = "rom.toml.old";
 constexpr int64_t kFormat = 1;
 
 uint16_t u16(const std::vector<uint8_t>& d, size_t at) {
@@ -160,7 +162,85 @@ bool parse_manifest(const fs::path& dir, toml::table* root,
     return true;
 }
 
+// The [rom] table alone, which is at the top: the file list below it is
+// hundreds of kilobytes. False when it is not laid out so.
+bool parse_manifest_head(const fs::path& dir, toml::table* root) {
+    std::ifstream in(dir / kManifest, std::ios::binary);
+    std::string head, line;
+    while (std::getline(in, line)) {
+        if (line.compare(0, 9, "[regions]") == 0) {
+            try {
+                *root = toml::parse(head);
+            } catch (const std::exception&) {
+                return false;
+            }
+            return (*root)["rom"]["format"].value<int64_t>() == kFormat;
+        }
+        head += line + "\n";
+    }
+    return false;
+}
+
 }  // namespace
+
+bool nds_rom_folder_half_removed(const fs::path& dir) {
+    std::error_code ec;
+    return fs::is_regular_file(dir / kRemoving, ec);
+}
+
+void nds_rom_folder_remove(const fs::path& dir) {
+    std::error_code ec;
+    if (nds_rom_folder_is(dir)) {
+        fs::rename(dir / kManifest, dir / kRemoving, ec);
+        if (ec) return;
+    }
+    std::vector<std::string> names = {"original.nds", "image.nds", "image.txt",
+                                      "keep.txt",
+                                      // kNdsContentOwner
+                                      ".recomplauncher-content"};
+    try {
+        const toml::table root = toml::parse_file((dir / kRemoving).string());
+        for (const char* table : {"regions", "extra"})
+            if (const toml::table* entries = root[table].as_table())
+                for (const auto& [key, value] : *entries)
+                    names.emplace_back(key.str());
+        if (const toml::array* fat = root["files"]["fat"].as_array())
+            for (const toml::node& node : *fat)
+                if (const toml::array* entry = node.as_array())
+                    if (!entry->empty())
+                        names.push_back(
+                            (*entry)[0].value_or(std::string()));
+    } catch (const std::exception&) {
+        // Unreadable: only the images above are known to be the ROM's.
+    }
+    std::set<std::string> folders;
+    for (size_t i = 0; i < names.size(); ++i) {
+        const std::string& name = names[i];
+        if (!safe_name(name)) continue;
+        fs::remove(dir / name, ec);
+        for (size_t slash = name.rfind('/'); slash != std::string::npos;
+             slash = slash ? name.rfind('/', slash - 1) : std::string::npos)
+            folders.insert(name.substr(0, slash));
+        nds_progress_step(i + 1, names.size());
+    }
+    // Inner ones first; one that is not empty refuses.
+    for (auto it = folders.rbegin(); it != folders.rend(); ++it)
+        fs::remove(dir / *it, ec);
+    fs::remove(dir / kRemoving, ec);
+    fs::remove(dir, ec);
+}
+
+void nds_rom_untrim(std::vector<uint8_t>* rom) {
+    if (rom->size() < 0x200u) return;
+    const uint8_t* h = rom->data();
+    if (h[0x14] > 12) return;  // over 512 MB: not a DS cartridge
+    const size_t capacity = size_t{0x20000} << h[0x14];
+    const size_t used = u32(*rom, 0x80);
+    if (used == 0 || used > capacity || rom->size() < used ||
+        rom->size() >= capacity)
+        return;
+    rom->resize(capacity, 0xFF);
+}
 
 bool nds_rom_folder_is(const fs::path& dir) {
     std::error_code ec;
@@ -170,7 +250,8 @@ bool nds_rom_folder_is(const fs::path& dir) {
 bool nds_rom_folder_info(const fs::path& dir, NdsRomFolderInfo* info,
                          std::string* error) {
     toml::table root;
-    if (!parse_manifest(dir, &root, error)) return false;
+    if (!parse_manifest_head(dir, &root) && !parse_manifest(dir, &root, error))
+        return false;
     info->game_code = root["rom"]["game_code"].value_or(std::string());
     info->revision =
         static_cast<uint32_t>(root["rom"]["revision"].value_or(int64_t{0}));
