@@ -59,10 +59,14 @@
 #include "shaders/ndsFullscreenVert.hlsl.spirv.h"
 #include "shaders/ndsBlitFrag.hlsl.spirv.h"
 #include "shaders/ndsComposeFrag.hlsl.spirv.h"
+#include "shaders/ndsComposeUi.hlsl.spirv.h"
+#include "shaders/ndsComposeRaster.hlsl.spirv.h"
 #if defined(_WIN32)
 #include "shaders/ndsFullscreenVert.hlsl.dxil.h"
 #include "shaders/ndsBlitFrag.hlsl.dxil.h"
 #include "shaders/ndsComposeFrag.hlsl.dxil.h"
+#include "shaders/ndsComposeUi.hlsl.dxil.h"
+#include "shaders/ndsComposeRaster.hlsl.dxil.h"
 #endif
 
 namespace plume {
@@ -149,6 +153,9 @@ struct ComposeConstants {
     uint32_t output_view_width;
     uint32_t capture;  // 0 the frame, 1 the game only, 2 the UI only
     uint32_t surface_width, surface_height, raster_width, raster_height;
+    // The title's UI in the view, 0..1 (PSUi); the output's size in w, h
+    // (PSRaster).
+    float ui_x, ui_y, ui_w, ui_h;
 };
 
 // The HD surfaces (NdsGpu2dHdFrame), both in one RGBA32UI texture: top
@@ -175,8 +182,8 @@ struct ImageSlot {
     int height = 0;
 };
 
-// The offscreen HD composite, when it is not drawn straight into the rect:
-// at the 3D raster's size, then resampled into the rect like any image.
+// An offscreen image of the HD path: the 3D raster resampled to the rect's
+// size, or the composite of the second screen's inset.
 struct ComposeTarget {
     std::unique_ptr<RenderTexture> texture;
     std::unique_ptr<RenderFramebuffer> framebuffer;
@@ -196,7 +203,10 @@ struct FrameSlot {
     std::unique_ptr<RenderTexture> hd_layers;
     int hd_width = 0;
     std::unique_ptr<RenderDescriptorSet> compose_set;
-    ComposeTarget compose;
+    std::unique_ptr<RenderDescriptorSet> ui_set;  // the title's 3D UI, same layout
+    std::unique_ptr<RenderDescriptorSet> raster_set;  // for `raster`, same layout
+    ComposeTarget raster;   // the 3D at the rect's size (resample_raster)
+    ComposeTarget compose;  // the inset's composite
     // A fine overlay (g_overlay_height != kHeight): kOverlayBytes.
     std::unique_ptr<RenderBuffer> overlay_staging;
     NdsGpuStamps stamps;
@@ -217,8 +227,8 @@ struct Backend {
     std::unique_ptr<RenderPipeline> blended_pipeline;
     std::unique_ptr<RenderPipeline> premultiplied_pipeline;
     std::unique_ptr<RenderPipelineLayout> compose_layout;
-    std::unique_ptr<RenderShader> compose_shader;
-    std::unique_ptr<RenderPipeline> compose_pipeline;
+    std::unique_ptr<RenderShader> compose_shader, ui_shader, raster_shader;
+    std::unique_ptr<RenderPipeline> compose_pipeline, ui_pipeline, raster_pipeline;
     std::unique_ptr<RenderSampler> nearest;
     std::unique_ptr<RenderSampler> linear;
     FrameSlot slots[kFramesInFlight];
@@ -429,6 +439,10 @@ bool create_pipelines() {
     const size_t blit_dxil_size = sizeof(ndsBlitFragBlobDXIL);
     const void* compose_dxil = ndsComposeFragBlobDXIL;
     const size_t compose_dxil_size = sizeof(ndsComposeFragBlobDXIL);
+    const void* ui_dxil = ndsComposeUiBlobDXIL;
+    const size_t ui_dxil_size = sizeof(ndsComposeUiBlobDXIL);
+    const void* raster_dxil = ndsComposeRasterBlobDXIL;
+    const size_t raster_dxil_size = sizeof(ndsComposeRasterBlobDXIL);
 #else
     const void* vert_dxil = nullptr;
     const size_t vert_dxil_size = 0;
@@ -436,6 +450,10 @@ bool create_pipelines() {
     const size_t blit_dxil_size = 0;
     const void* compose_dxil = nullptr;
     const size_t compose_dxil_size = 0;
+    const void* ui_dxil = nullptr;
+    const size_t ui_dxil_size = 0;
+    const void* raster_dxil = nullptr;
+    const size_t raster_dxil_size = 0;
 #endif
     g_backend.vertex_shader = create_shader(
         ndsFullscreenVertBlobSPIRV, sizeof(ndsFullscreenVertBlobSPIRV),
@@ -446,8 +464,15 @@ bool create_pipelines() {
     g_backend.compose_shader = create_shader(
         ndsComposeFragBlobSPIRV, sizeof(ndsComposeFragBlobSPIRV),
         compose_dxil, compose_dxil_size, "PSMain");
+    g_backend.ui_shader = create_shader(
+        ndsComposeUiBlobSPIRV, sizeof(ndsComposeUiBlobSPIRV),
+        ui_dxil, ui_dxil_size, "PSUi");
+    g_backend.raster_shader = create_shader(
+        ndsComposeRasterBlobSPIRV, sizeof(ndsComposeRasterBlobSPIRV),
+        raster_dxil, raster_dxil_size, "PSRaster");
     if (!g_backend.vertex_shader || !g_backend.blit_shader ||
-        !g_backend.compose_shader) {
+        !g_backend.compose_shader || !g_backend.ui_shader ||
+        !g_backend.raster_shader) {
         std::fprintf(stderr,
             "[plume] no embedded shader blob for this API's shader format\n");
         return false;
@@ -491,7 +516,15 @@ bool create_pipelines() {
     desc.pixelShader = g_backend.compose_shader.get();
     desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
     g_backend.compose_pipeline = g_backend.device->createGraphicsPipeline(desc);
-    if (!g_backend.compose_pipeline) return false;
+    desc.pixelShader = g_backend.raster_shader.get();
+    g_backend.raster_pipeline = g_backend.device->createGraphicsPipeline(desc);
+    desc.pixelShader = g_backend.ui_shader.get();
+    desc.renderTargetBlend[0] = RenderBlendDesc::AlphaBlend();
+    desc.renderTargetBlend[0].srcBlend = RenderBlend::ONE;
+    g_backend.ui_pipeline = g_backend.device->createGraphicsPipeline(desc);
+    if (!g_backend.compose_pipeline || !g_backend.ui_pipeline ||
+        !g_backend.raster_pipeline)
+        return false;
 
     RenderSamplerDesc sampler;
     sampler.mipmapMode = RenderMipmapMode::NEAREST;
@@ -843,7 +876,11 @@ void release_backend() {
     g_backend.premultiplied_pipeline.reset();
     g_backend.opaque_pipeline.reset();
     g_backend.compose_pipeline.reset();
+    g_backend.ui_pipeline.reset();
+    g_backend.raster_pipeline.reset();
     g_backend.compose_shader.reset();
+    g_backend.ui_shader.reset();
+    g_backend.raster_shader.reset();
     g_backend.compose_layout.reset();
     g_backend.blit_shader.reset();
     g_backend.vertex_shader.reset();
@@ -1051,8 +1088,7 @@ void record_hd_upload(FrameSlot& slot) {
                       RenderTextureBarrier(texture, RenderTextureLayout::SHADER_READ));
 }
 
-bool ensure_compose_target(FrameSlot& slot, uint32_t width, uint32_t height) {
-    ComposeTarget& target = slot.compose;
+bool ensure_compose_target(ComposeTarget& target, uint32_t width, uint32_t height) {
     if (target.texture && target.width == width && target.height == height) return true;
     target.framebuffer.reset();
     target.texture = g_backend.device->createTexture(
@@ -1096,18 +1132,24 @@ ComposeConstants compose_constants(const NdsGpu2dHdFrame& hd, int width) {
     return constants;
 }
 
+// The 3D an HD composite takes: the raster, or its resampled copy.
+struct Raster3d {
+    RenderTexture* texture;
+    uint32_t w, h;
+};
+
 // The HD compose draw under whatever framebuffer, viewport and scissor are
 // set: the output pixel grid is the viewport, whatever its size.
-void record_compose(FrameSlot& slot, RenderTexture* raster, const NdsGpu2dHdFrame& hd,
+void record_compose(FrameSlot& slot, const Raster3d& raster, const NdsGpu2dHdFrame& hd,
                     int width, uint32_t capture = 0,
                     RenderDescriptorSet* own_set = nullptr,
                     RenderTexture* world = nullptr) {
     RenderCommandList& commands = *slot.commands;
     // A draw with another raster in the same command list needs its own set.
     RenderDescriptorSet* set = own_set ? own_set : slot.compose_set.get();
-    set->setTexture(0, raster, RenderTextureLayout::SHADER_READ);
+    set->setTexture(0, raster.texture, RenderTextureLayout::SHADER_READ);
     set->setTexture(1, slot.hd_layers.get(), RenderTextureLayout::SHADER_READ);
-    set->setTexture(2, world ? world : raster, RenderTextureLayout::SHADER_READ);
+    set->setTexture(2, world ? world : raster.texture, RenderTextureLayout::SHADER_READ);
     commands.setGraphicsPipelineLayout(g_backend.compose_layout.get());
     commands.setPipeline(g_backend.compose_pipeline.get());
     commands.setGraphicsDescriptorSet(set, 0);
@@ -1115,25 +1157,105 @@ void record_compose(FrameSlot& slot, RenderTexture* raster, const NdsGpu2dHdFram
     constants.capture = capture;
     constants.surface_width = uint32_t(slot.hd_width);
     constants.surface_height = kHeight;
-    nds_plume3d_output(&constants.raster_width, &constants.raster_height);
+    constants.raster_width = raster.w;
+    constants.raster_height = raster.h;
     commands.setGraphicsPushConstants(0, &constants, 0, sizeof(constants));
     commands.drawInstanced(3, 1, 0, 0);
 }
 
-// The HD composite is drawn at the raster's own density: straight into the
-// rect when the raster is exactly the rect's size (the default), otherwise
-// offscreen and then resampled like any image. This is the offscreen part,
-// recorded before the window's framebuffer is set.
-void record_compose_offscreen(FrameSlot& slot, RenderTexture* raster,
-                              const NdsGpu2dHdFrame& hd, int width,
-                              uint32_t raster_w, uint32_t raster_h) {
+// The polygons the title marked as its UI (nds_plume3d_ui) over the picture in
+// `rect`, at its own resolution.
+void record_title_ui(FrameSlot& slot, const NdsGpu2dHdFrame& hd, const NdsPresentRect& rect,
+                     uint32_t fb_width, uint32_t fb_height) {
+    NdsPlume3dUi ui;
+    RenderRect scissor;
+    if (!nds_plume3d_ui(&ui) || !clip_rect(rect, fb_width, fb_height, &scissor)) return;
+    if (!slot.ui_set &&
+        !(slot.ui_set = g_backend.device->createDescriptorSet(compose_set_desc())))
+        return;
+    // Drawn for this rect, or for the last one while a resize is under way.
+    const float scale_x = float(rect.w) / float(ui.view_w);
+    const float scale_y = float(rect.h) / float(ui.view_h);
+    // The 3D layer's scroll moves it, as it does the raster.
+    const int xpos = int(hd.render_xpos);
+    const int shift = (xpos & 0x100) ? 512 - xpos : -xpos;
+    const float shift_px = std::round(float(shift) * float(rect.w) / float(std::max<int>(hd.width, 1)));
+    const float x = float(ui.x) * scale_x + shift_px, y = float(ui.y) * scale_y;
+    const float w = float(ui.w) * scale_x, h = float(ui.h) * scale_y;
+    RenderCommandList& commands = *slot.commands;
+    slot.ui_set->setTexture(0, ui.texture, RenderTextureLayout::SHADER_READ);
+    slot.ui_set->setTexture(1, slot.hd_layers.get(), RenderTextureLayout::SHADER_READ);
+    slot.ui_set->setTexture(2, ui.texture, RenderTextureLayout::SHADER_READ);
+    commands.setGraphicsPipelineLayout(g_backend.compose_layout.get());
+    commands.setPipeline(g_backend.ui_pipeline.get());
+    commands.setGraphicsDescriptorSet(slot.ui_set.get(), 0);
+    ComposeConstants constants = compose_constants(hd, hd.width);
+    constants.surface_width = uint32_t(slot.hd_width);
+    constants.surface_height = kHeight;
+    constants.raster_width = ui.w;
+    constants.raster_height = ui.h;
+    constants.ui_x = x / float(rect.w);
+    constants.ui_y = y / float(rect.h);
+    constants.ui_w = w / float(rect.w);
+    constants.ui_h = h / float(rect.h);
+    commands.setGraphicsPushConstants(0, &constants, 0, sizeof(constants));
+    commands.setViewports(RenderViewport(float(rect.x) + x, float(rect.y) + y, w, h));
+    commands.setScissors(scissor);
+    commands.drawInstanced(3, 1, 0, 0);
+}
+
+// The composite is drawn at the presented rect's own resolution whatever the
+// 3D raster's, so the 2D layers never get the 3D's. A raster of another size
+// is resampled to the rect's first, alone: a denser one box resolved, a
+// sparser one filtered, or left for the composite to point sample without
+// `bilinear`. Recorded before the window's framebuffer is set; returns what to
+// compose with.
+Raster3d resample_raster(FrameSlot& slot, const Raster3d& raster, const NdsGpu2dHdFrame& hd,
+                         const NdsPresentRect& rect, bool bilinear) {
+    if (rect.w <= 0 || rect.h <= 0) return raster;
+    const uint32_t w = uint32_t(rect.w), h = uint32_t(rect.h);
+    const bool denser = raster.w > w || raster.h > h;
+    if ((raster.w == w && raster.h == h) || (!denser && !bilinear)) return raster;
+    if (!slot.raster_set)
+        slot.raster_set = g_backend.device->createDescriptorSet(compose_set_desc());
+    if (!slot.raster_set || !ensure_compose_target(slot.raster, w, h)) return raster;
+    RenderCommandList& commands = *slot.commands;
+    RenderTexture* target = slot.raster.texture.get();
+    commands.barriers(RenderBarrierStage::GRAPHICS,
+                      RenderTextureBarrier(target, RenderTextureLayout::COLOR_WRITE));
+    commands.setFramebuffer(slot.raster.framebuffer.get());
+    commands.setViewports(RenderViewport(0.0f, 0.0f, float(w), float(h)));
+    commands.setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
+    slot.raster_set->setTexture(0, raster.texture, RenderTextureLayout::SHADER_READ);
+    slot.raster_set->setTexture(1, slot.hd_layers.get(), RenderTextureLayout::SHADER_READ);
+    slot.raster_set->setTexture(2, raster.texture, RenderTextureLayout::SHADER_READ);
+    commands.setGraphicsPipelineLayout(g_backend.compose_layout.get());
+    commands.setPipeline(g_backend.raster_pipeline.get());
+    commands.setGraphicsDescriptorSet(slot.raster_set.get(), 0);
+    ComposeConstants constants = compose_constants(hd, hd.width);
+    constants.raster_width = raster.w;
+    constants.raster_height = raster.h;
+    constants.ui_w = float(w);
+    constants.ui_h = float(h);
+    commands.setGraphicsPushConstants(0, &constants, 0, sizeof(constants));
+    commands.drawInstanced(3, 1, 0, 0);
+    commands.barriers(RenderBarrierStage::GRAPHICS,
+                      RenderTextureBarrier(target, RenderTextureLayout::SHADER_READ));
+    return {target, w, h};
+}
+
+// The HD composite into slot.compose, the size of the inset that shows it.
+// Recorded before the window's framebuffer is set.
+void record_compose_offscreen(FrameSlot& slot, const Raster3d& raster,
+                              const NdsGpu2dHdFrame& hd, int width) {
     RenderCommandList& commands = *slot.commands;
     RenderTexture* target = slot.compose.texture.get();
+    const uint32_t w = slot.compose.width, h = slot.compose.height;
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(target, RenderTextureLayout::COLOR_WRITE));
     commands.setFramebuffer(slot.compose.framebuffer.get());
-    commands.setViewports(RenderViewport(0.0f, 0.0f, float(raster_w), float(raster_h)));
-    commands.setScissors(RenderRect(0, 0, int32_t(raster_w), int32_t(raster_h)));
+    commands.setViewports(RenderViewport(0.0f, 0.0f, float(w), float(h)));
+    commands.setScissors(RenderRect(0, 0, int32_t(w), int32_t(h)));
     record_compose(slot, raster, hd, width);
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(target, RenderTextureLayout::SHADER_READ));
@@ -1155,6 +1277,9 @@ struct UiImages {
     bool inset_apart;
     bool overlay_extent;  // g_shown knows which part of the overlay is used
     bool inset_hd;  // the inset is the HD composite (slot.compose)
+    // The main screen's HD frame, null without one: the title's 3D UI goes
+    // with it.
+    const NdsGpu2dHdFrame* hd;
 };
 
 // The second screen into `rect`: its image, or the HD composite and then
@@ -1169,11 +1294,8 @@ void record_inset(FrameSlot& slot, const UiImages& u, const NdsPresentRect& rect
                     fb_width, fb_height, clip);
         return;
     }
-    const bool denser = int(slot.compose.width) > rect.w ||
-                        int(slot.compose.height) > rect.h;
-    record_blit(slot, slot.compose.set.get(), rect, u.bilinear && !denser,
-                (denser ? kBlitBoxResolve : 0u) |
-                    (over ? kBlitKeepAlpha | kBlitOpacity : 0u),
+    record_blit(slot, slot.compose.set.get(), rect, false,
+                over ? kBlitKeepAlpha | kBlitOpacity : 0u,
                 fb_width, fb_height, clip);
     if (g_inset_pixels)
         record_blit(slot, kInset, rect, linear, kBlitKeepAlpha, fb_width,
@@ -1347,7 +1469,9 @@ void record_ui_images(FrameSlot& slot, const UiImages& u, int dx, int dy,
             record_inset(slot, u, shift(layout.inset), over, fb_width, fb_height);
         }
     }
-    // The fixed-size UI goes over the inset too, so it is never hidden by it.
+    // The title's UI goes over the inset too, so it is never hidden by it: what
+    // it draws with the 3D engine, then the fixed-size 2D.
+    if (u.hd) record_title_ui(slot, *u.hd, shift(rect), fb_width, fb_height);
     if (layer) {
         // Size and position each rounded to whole drawable pixels, so a
         // layer drawn at an integer magnification stays pixel exact
@@ -1499,7 +1623,9 @@ void record_capture(FrameSlot& slot, RenderTexture* const raster3d[2],
             commands.setViewports(RenderViewport(float(main.x), float(main.y),
                                                  float(main.w), float(main.h)));
             commands.setScissors(RenderRect(main.x, main.y, main.x + main.w, main.y + main.h));
-            record_compose(slot, raster3d[i], hd, ui.width, i + 1u, c.sets[i].get(),
+            Raster3d raster{raster3d[i], 0, 0};
+            nds_plume3d_output(&raster.w, &raster.h);
+            record_compose(slot, raster, hd, ui.width, i + 1u, c.sets[i].get(),
                            raster3d[0]);
             commands.setViewports(RenderViewport(0.0f, 0.0f, float(c.target_w),
                                                  float(c.target_h)));
@@ -1571,29 +1697,18 @@ void finish_capture() {
     c.ready = true;
 }
 
-// The HD composite into the window's rect, its framebuffer set: composed
-// there directly, or the offscreen one resampled (a denser raster is box
-// resolved, every raster texel whose centre falls in the output pixel, any
-// ratio; a sparser one is filtered).
-void record_hd_into_rect(FrameSlot& slot, RenderTexture* raster,
+// The HD composite into the window's rect, its framebuffer set.
+void record_hd_into_rect(FrameSlot& slot, const Raster3d& raster,
                          const NdsGpu2dHdFrame& hd, int width,
-                         const NdsPresentRect& rect, bool compose_direct,
-                         uint32_t raster_w, uint32_t raster_h, bool bilinear,
+                         const NdsPresentRect& rect,
                          uint32_t fb_width, uint32_t fb_height) {
-    if (compose_direct) {
-        RenderRect scissor;
-        if (clip_rect(rect, fb_width, fb_height, &scissor)) {
-            RenderCommandList& commands = *slot.commands;
-            commands.setViewports(RenderViewport(float(rect.x), float(rect.y),
-                                                 float(rect.w), float(rect.h)));
-            commands.setScissors(scissor);
-            record_compose(slot, raster, hd, width);
-        }
-        return;
-    }
-    const bool denser = int(raster_w) > rect.w || int(raster_h) > rect.h;
-    record_blit(slot, slot.compose.set.get(), rect, bilinear && !denser,
-                denser ? kBlitBoxResolve : 0u, fb_width, fb_height);
+    RenderRect scissor;
+    if (!clip_rect(rect, fb_width, fb_height, &scissor)) return;
+    RenderCommandList& commands = *slot.commands;
+    commands.setViewports(RenderViewport(float(rect.x), float(rect.y),
+                                         float(rect.w), float(rect.h)));
+    commands.setScissors(scissor);
+    record_compose(slot, raster, hd, width);
 }
 
 // The 3D raster for a presented rect: resolution_scale percent of the rect
@@ -1619,6 +1734,9 @@ void request_raster(const NdsPresentRect& rect, int width, int height,
     const uint32_t rect_h = uint32_t(std::max(rect.h, 1));
     const uint32_t edge = std::max(1u, (raster_h + rect_h / 2) / rect_h);
     nds_plume3d_request_size(raster_w, raster_h, edge, moved);
+    // The title's 3D UI at the rect's own resolution, over the main screen.
+    const bool apart = !in_inset && !g_bottom_hd && rect.w > 0 && rect.h > 0;
+    nds_plume3d_request_ui(apart ? uint32_t(rect.w) : 0u, apart ? uint32_t(rect.h) : 0u);
 }
 }  // namespace
 
@@ -1973,15 +2091,11 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     if (!staged) return false;
     ticks->upload += SDL_GetPerformanceCounter() - start;
 
-    // Straight into the rect, or offscreen (record_compose_offscreen).
-    const bool compose_direct =
-        hd_active && int(raster_w) == rect.w && int(raster_h) == rect.h;
-    // Always offscreen for the inset: it may be see-through, cut into pieces,
-    // or drawn twice (a screenshot).
-    const bool want_offscreen = (hd_active && !compose_direct) || hd_inset;
-    const bool compose_offscreen =
-        want_offscreen && ensure_compose_target(slot, raster_w, raster_h);
-    if (want_offscreen && !compose_offscreen) return false;
+    // Offscreen for the inset: it may be see-through, cut into pieces, or
+    // drawn twice (a screenshot).
+    if (hd_inset && !ensure_compose_target(slot.compose, uint32_t(layout.inset.w),
+                                           uint32_t(layout.inset.h)))
+        return false;
 
     // Acquired last: every failure above returns before an image is taken,
     // because an acquired image that is never presented stays out of the
@@ -2010,13 +2124,16 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     if (layer) record_upload(slot, kLayer);
     if (hd_active || hd_inset) record_hd_upload(slot);
     slot.stamps.mark(commands);
-    if (compose_offscreen)
-        record_compose_offscreen(slot, raster, hd, hd.width, raster_w, raster_h);
     const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
+    Raster3d shown_3d{raster, raster_w, raster_h};
+    if (hd_active || hd_inset)
+        shown_3d = resample_raster(slot, shown_3d, hd, hd_inset ? layout.inset : rect, bilinear);
+    if (hd_inset) record_compose_offscreen(slot, shown_3d, hd, hd.width);
     const bool inset_apart = inset && layout.inset.w > 0 && layout.inset.h > 0 &&
                              !rects_meet(layout.inset, rect);
     const UiImages ui{layout, rect, band, view_w, view_h, width, inset, layer,
-                      overlay, bilinear, inset_apart, tracked, hd_inset};
+                      overlay, bilinear, inset_apart, tracked, hd_inset,
+                      hd_active ? &hd : nullptr};
     // The shot covers the main view, and the second screen when it is apart.
     NdsPresentRect area = rect;
     if (inset_apart) {
@@ -2046,8 +2163,7 @@ bool nds_compute_host_present_top(const unsigned int* fallback_pixels,
     commands.clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
 
     if (hd_active) {
-        record_hd_into_rect(slot, raster, hd, width, rect, compose_direct,
-                            raster_w, raster_h, bilinear, fb_width, fb_height);
+        record_hd_into_rect(slot, shown_3d, hd, width, rect, fb_width, fb_height);
     } else {
         // The GL presenter's filter choice, at the CPU composite's own
         // density: nearest at the exact rect, bilinear resampled, and a box
@@ -2274,11 +2390,6 @@ bool nds_compute_host_present_bottom(const uint32_t* pixels, unsigned width,
     if (staged && hd_active) staged = stage_hd(slot, hd);
     if (!staged) return false;
     if (ticks) ticks->upload += SDL_GetPerformanceCounter() - begin;
-    const bool compose_direct =
-        hd_active && int(raster_w) == rect.w && int(raster_h) == rect.h;
-    const bool compose_offscreen = hd_active && !compose_direct &&
-        ensure_compose_target(slot, raster_w, raster_h);
-    if (hd_active && !compose_direct && !compose_offscreen) return false;
 
     // As on the top window: acquired only once nothing else can fail.
     uint32_t image_index = 0;
@@ -2299,18 +2410,17 @@ bool nds_compute_host_present_bottom(const uint32_t* pixels, unsigned width,
     if (have_overlay && !fine_overlay) record_upload(slot, kOverlay);
     if (fine_overlay) record_fine_overlay_upload(slot);
     if (hd_active) record_hd_upload(slot);
-    if (compose_offscreen)
-        record_compose_offscreen(slot, raster, hd, int(width), raster_w, raster_h);
+    const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
+    Raster3d shown_3d{raster, raster_w, raster_h};
+    if (hd_active) shown_3d = resample_raster(slot, shown_3d, hd, rect, bilinear);
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(backbuffer, RenderTextureLayout::COLOR_WRITE));
     commands.setFramebuffer(g_bottom.framebuffers[image_index].get());
     commands.setViewports(RenderViewport(0.0f, 0.0f, float(fb_width), float(fb_height)));
     commands.setScissors(RenderRect(0, 0, int32_t(fb_width), int32_t(fb_height)));
     commands.clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
-    const bool bilinear = g_scaling == NdsScalingFilter::Bilinear;
     if (hd_active) {
-        record_hd_into_rect(slot, raster, hd, int(width), rect, compose_direct,
-                            raster_w, raster_h, bilinear, fb_width, fb_height);
+        record_hd_into_rect(slot, shown_3d, hd, int(width), rect, fb_width, fb_height);
     } else {
         // The top window's CPU-composite filters.
         const bool supersampled = int(width) > rect.w || int(kHeight) > rect.h;

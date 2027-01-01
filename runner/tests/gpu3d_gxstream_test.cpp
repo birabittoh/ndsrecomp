@@ -184,6 +184,43 @@ void test_replay_matches_engine() {
           "a second replay is the same");
 }
 
+// The title's mark on its UI: on the polygons between the two writes only,
+// gone at the swap, no matrix mode, and kept in the halfway image.
+void test_ui_mark() {
+    Engine e;
+    NdsGxStream a, b, mid;
+    const auto image = [](int32_t x) {
+        Builder s;
+        s.begin();
+        s.model(x);
+        s.triangle();
+        s.mode(melonDS::kUiMarkOn);
+        s.model(x);  // still the position matrix
+        s.triangle();
+        s.mode(melonDS::kUiMarkOff);
+        s.model(x);
+        s.triangle();
+        s.mode(melonDS::kUiMarkOn);  // left on
+        s.swap();
+        return s;
+    };
+    const auto marked = [](const Polygon& p) { return (p.Attr & melonDS::kUiAttrBit) != 0; };
+    check(e.frame(image(0), &a) && e.frame(image(kOne / 4), &b), "marked images");
+    check(e.g.RenderNumPolygons == 3, "marked image draws");
+    if (e.g.RenderNumPolygons != 3) return;
+    const auto& real = e.g.RenderPolygonRAM;
+    check(!marked(*real[0]) && marked(*real[1]) && !marked(*real[2]),
+          "only the polygons between the marks have it");
+    check(centroid_x(*real[0]) == centroid_x(*real[1]), "a mark changes no matrix mode");
+    check(nds_gx_lerp_streams(a, b, 0.5f, &mid, nullptr), "marked images blend");
+    NdsGxReplayer replayer(e.nds);
+    check(replayer.run(mid) && replayer.count() == 3, "marked halfway image draws");
+    if (replayer.count() == 3)
+        check(!marked(*replayer.polygons()[0]) && marked(*replayer.polygons()[1]) &&
+                  !marked(*replayer.polygons()[2]),
+              "the halfway image keeps the marks");
+}
+
 void test_halfway() {
     Engine e;
     NdsGxStream a, b, mid;
@@ -375,6 +412,7 @@ void test_start_needs_a_swap() {
 
 int main() {
     test_replay_matches_engine();
+    test_ui_mark();
     test_halfway();
     test_look_alikes();
     test_other_mesh();

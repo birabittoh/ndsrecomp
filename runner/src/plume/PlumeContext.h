@@ -35,6 +35,16 @@ std::unique_ptr<plume::RenderShader> nds_plume_create_shader(
 // 31, RGBA order) in SHADER_READ layout, or null when the last frame has no
 // raster the presenter may use (none drawn yet, aborted, clear bitmap).
 plume::RenderTexture* nds_plume3d_output(uint32_t* width, uint32_t* height);
+// The title's UI polygons of that frame (nds_plume3d_request_ui), which the
+// raster lacks then: the part of a view_w x view_h picture they take, at
+// (x, y), in the texture's top left w x h. In the raster's format, over
+// transparency. False when there are none.
+struct NdsPlume3dUi {
+    plume::RenderTexture* texture = nullptr;
+    uint32_t x = 0, y = 0, w = 0, h = 0;
+    uint32_t view_w = 0, view_h = 0;
+};
+bool nds_plume3d_ui(NdsPlume3dUi* out);
 // Screenshots: the next frame drawn is also drawn without its pixel-space
 // (orthographic) polygons and with only those, over a transparent clear,
 // into two outputs at the raster's size. capture_outputs hands them over

@@ -299,9 +299,26 @@ struct Targets {
 std::atomic<int> g_capture_state{0};
 // The last raster drawn: width << 32 | height.
 std::atomic<uint64_t> g_raster_size{0};
+std::atomic<bool> g_ui_wanted{false};
 
 // Which polygons a pass draws.
-enum PassFilter { kAllPolygons, kWorldPolygons, kScreenPolygons };
+enum PassFilter { kAllPolygons, kWorldPolygons, kScreenPolygons, kMarkedPolygons };
+
+// The polygons a title marked as its UI, drawn apart at the density of the
+// picture (nds_plume3d_request_ui). Only the part of it they take: the targets
+// are made for that, and grow when it does.
+constexpr uint32_t kMaxUiPolygons = 1024;
+struct UiLayer {
+    uint32_t want_width = 0, want_height = 0;
+    Targets targets;
+    Slot slots[kSlots];   // no staging: the main pass uploads the textures
+    uint32_t slot = 0;
+    bool slots_made = false;
+    bool split = false;   // this frame's marked polygons are not in the raster
+    int32_t cover_z = 0;  // but those farther than this are (prepare_ui)
+    bool failed = false;  // its memory was refused: not asked for again
+    NdsPlume3dUi area;
+};
 
 struct Renderer {
     bool ready = false;
@@ -335,6 +352,7 @@ struct Renderer {
     Targets targets;
     Slot slots[kSlots];
     uint32_t slot = 0;
+    UiLayer ui;
     uint32_t want_width = 0, want_height = 0;
     uint64_t uploaded_generation = ~0ull;
     uint32_t uploaded_pages = ~0u;
@@ -349,6 +367,7 @@ struct Renderer {
         uint32_t render_width = 0;
         GxConfig config{};
         uint32_t serial = 0;
+        uint32_t ui_width = 0, ui_height = 0;
     } drawn;
     uint64_t reused = 0;
     bool hold_repeats = kHoldRepeats;
@@ -405,6 +424,7 @@ void wait_slot(Slot& slot) {
 
 void wait_all(Renderer& r) {
     for (Slot& slot : r.slots) wait_slot(slot);
+    for (Slot& slot : r.ui.slots) wait_slot(slot);
 }
 
 bool create_shaders(Renderer& r) {
@@ -554,22 +574,28 @@ RenderPipeline* pipeline_for(Renderer& r, const DrawState& s, bool in_frame = tr
     return inserted.first->second.get();
 }
 
-bool create_slots(Renderer& r) {
-    for (Slot& slot : r.slots) {
+// `ui`: the UI layer's, for fewer polygons and with no staging.
+bool create_slots(Renderer& r, Slot (&slots)[kSlots], bool ui) {
+    const uint64_t vertex_bytes = ui ? kMaxUiPolygons * 11u * sizeof(GxVertex)
+                                     : sizeof(r.vertex_data);
+    const uint64_t index_bytes = ui ? kMaxUiPolygons * 30u * sizeof(uint32_t)
+                                    : sizeof(r.index_data);
+    for (Slot& slot : slots) {
         slot.commands = nds_plume_context()->queue->createCommandList();
         slot.fence = device().createCommandFence();
         slot.vertices = device().createBuffer(RenderBufferDesc::VertexBuffer(
-            sizeof(r.vertex_data), RenderHeapType::UPLOAD));
+            vertex_bytes, RenderHeapType::UPLOAD));
         slot.indices = device().createBuffer(RenderBufferDesc::IndexBuffer(
-            sizeof(r.index_data), RenderHeapType::UPLOAD));
+            index_bytes, RenderHeapType::UPLOAD));
         slot.config = device().createBuffer(
             RenderBufferDesc::UploadBuffer(kConfigBytes, RenderBufferFlag::CONSTANT));
-        slot.staging = device().createBuffer(
-            RenderBufferDesc::UploadBuffer(kStagingBytes));
+        if (!ui)
+            slot.staging = device().createBuffer(
+                RenderBufferDesc::UploadBuffer(kStagingBytes));
         slot.render_set = device().createDescriptorSet(render_set_desc(r.debug_textures));
         slot.final_set = device().createDescriptorSet(final_set_desc());
         if (!slot.commands || !slot.fence || !slot.vertices || !slot.indices ||
-            !slot.config || !slot.staging || !slot.render_set || !slot.final_set)
+            !slot.config || (!ui && !slot.staging) || !slot.render_set || !slot.final_set)
             return false;
         slot.render_set->setTexture(0, r.tex_mem.get(), RenderTextureLayout::SHADER_READ);
         slot.render_set->setTexture(1, r.tex_pal.get(), RenderTextureLayout::SHADER_READ);
@@ -581,13 +607,13 @@ bool create_slots(Renderer& r) {
     return true;
 }
 
-// Replaces the raster targets. Everything that may still sample the old
-// output (the presenter's frames, this renderer's own) is drained first.
-bool resize_targets(Renderer& r, uint32_t width, uint32_t height) {
+// Replaces the raster targets, or the UI layer's, which `slots` draw into.
+// Everything that may still sample the old output (the presenter's frames,
+// this renderer's own) is drained first.
+bool resize_targets(Renderer& r, Targets& t, Slot (&slots)[kSlots], uint32_t width,
+                    uint32_t height) {
     nds_plume_host_wait_idle();
     wait_all(r);
-    r.valid = false;
-    Targets& t = r.targets;
     t.release();
     t.color = device().createTexture(RenderTextureDesc::ColorTarget(width, height, kColorFormat));
     t.attr = device().createTexture(RenderTextureDesc::ColorTarget(width, height, kAttrFormat));
@@ -615,7 +641,7 @@ bool resize_targets(Renderer& r, uint32_t width, uint32_t height) {
     }
     t.width = width;
     t.height = height;
-    for (Slot& slot : r.slots) {
+    for (Slot& slot : slots) {
         RenderDescriptorSet& set = *slot.final_set;
         set.setTexture(0, t.color.get(), RenderTextureLayout::SHADER_READ);
         set.setTexture(1, t.attr.get(), RenderTextureLayout::SHADER_READ);
@@ -625,7 +651,8 @@ bool resize_targets(Renderer& r, uint32_t width, uint32_t height) {
             set.setTexture(3, t.depth.get(), RenderTextureLayout::SHADER_READ,
                            t.depth_view.get());
     }
-    std::fprintf(stderr, "[plume3d] 3D raster %ux%u\n", width, height);
+    std::fprintf(stderr, "[plume3d] %s %ux%u\n", &t == &r.targets ? "3D raster" : "UI layer",
+                 width, height);
     return true;
 }
 
@@ -685,13 +712,14 @@ uint32_t vertex_attr(const Polygon* poly, bool hole_world) {
 
 struct Scale {
     float x, y;   // raster pixels per 1/16 DS pixel
+    float left = 0.0f, top = 0.0f;  // the target's corner in the raster
 };
 
 GxVertex make_vertex(const Polygon* poly, int vid, const Vertex* vtx, uint32_t vtxattr,
                      Scale scale) {
     GxVertex v;
-    v.x = float(vtx->HiresPosition[0]) * scale.x;
-    v.y = float(vtx->HiresPosition[1]) * scale.y;
+    v.x = float(vtx->HiresPosition[0]) * scale.x - scale.left;
+    v.y = float(vtx->HiresPosition[1]) * scale.y - scale.top;
     v.z = uint32_t(poly->HiresZ[vid]);
     v.w = uint32_t(poly->FinalW[vid]);
     v.r = uint8_t(vtx->FinalColor[0] >> 1);
@@ -788,8 +816,8 @@ void build_polygons(Renderer& r, Scale scale) {
             if (poly->WBuffer) cz *= cw;
             else cz /= float(n);
             GxVertex c = make_vertex(poly, 0, poly->Vertices[0], vtxattr, scale);
-            c.x = cx / float(n) * scale.x;
-            c.y = cy / float(n) * scale.y;
+            c.x = cx / float(n) * scale.x - scale.left;
+            c.y = cy / float(n) * scale.y - scale.top;
             c.z = uint32_t(cz);
             c.w = uint32_t(cw);
             c.r = uint8_t(cr * cw);
@@ -1539,7 +1567,7 @@ bool nds_plume3d_start(const std::string& pipeline_cache_path) {
         if (!r->blank) return fail("debug texture creation");
         std::fprintf(stderr, "[plume3d] debug textures: decoded on the CPU, one per draw\n");
     }
-    if (!create_slots(*r)) return fail("frame slot creation");
+    if (!create_slots(*r, r->slots, false)) return fail("frame slot creation");
     r->ready = true;
     g_renderer = r;
     std::fprintf(stderr, "[plume3d] 3D renderer ready (any raster size)\n");
@@ -1583,6 +1611,26 @@ void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pix
     g_renderer->want_height = std::clamp(height, 48u, kMaxRasterHeight);
     g_renderer->want_edge_pixels = std::min(edge_pixels, 64u);
     g_renderer->resize_at_once |= at_once;
+}
+
+void nds_plume3d_request_ui(uint32_t width, uint32_t height) {
+    if (!g_renderer) return;
+    UiLayer& ui = g_renderer->ui;
+    const bool wanted = width > 0 && height > 0 && !ui.failed;
+    ui.want_width = wanted ? std::min(width, kMaxRasterWidth) : 0;
+    ui.want_height = wanted ? std::min(height, kMaxRasterHeight) : 0;
+    g_ui_wanted.store(wanted, std::memory_order_relaxed);
+}
+
+bool nds_plume3d_ui_wanted() {
+    return g_ui_wanted.load(std::memory_order_relaxed);
+}
+
+bool nds_plume3d_ui(NdsPlume3dUi* out) {
+    if (!g_renderer || !g_renderer->valid || !g_renderer->ui.split) return false;
+    *out = g_renderer->ui.area;
+    out->texture = g_renderer->ui.targets.output.get();
+    return out->texture != nullptr;
 }
 
 void nds_plume3d_raster_size(uint32_t* width, uint32_t* height) {
@@ -1632,15 +1680,105 @@ RenderTexture* nds_plume3d_output(uint32_t* width, uint32_t* height) {
     return g_renderer->targets.output.get();
 }
 
+int32_t farthest_z(const melonDS::Polygon* poly) {
+    int32_t z = INT32_MIN;
+    for (uint32_t j = 0; j < poly->NumVertices; ++j)
+        z = std::max<int32_t>(z, poly->HiresZ[j]);
+    return z;
+}
+
+// Whether the polygon goes to the UI layer, in a frame that has one.
+bool in_ui_layer(const UiLayer& ui, const melonDS::Polygon* poly) {
+    return (poly->Attr & melonDS::kUiAttrBit) != 0 && farthest_z(poly) <= ui.cover_z;
+}
+
+// Whether this frame has marked polygons to draw apart, and where they are:
+// fills ui.area and makes the targets.
+bool prepare_ui(Renderer& r, const melonDS::GPU3D& g3, melonDS::Polygon* const* polygons, uint32_t count) {
+    UiLayer& ui = r.ui;
+    if (ui.want_width == 0 || ui.want_height == 0) return false;
+    count = std::min<uint32_t>(count, melonDS::kMaxPolygons);
+    // A fade or a flash over the whole view has to cover the marked polygons
+    // behind it too: those stay in the raster under it.
+    const int32_t width = int32_t(g3.GetShownWidth());
+    ui.cover_z = INT32_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        const melonDS::Polygon* poly = polygons[i];
+        if (poly->Degenerate || (poly->Attr & melonDS::kUiAttrBit) != 0 ||
+            poly->PerspectiveProjection || poly->IsShadowMask || poly->NumVertices < 3 ||
+            poly->HiresZ[0] >= ui.cover_z)
+            continue;
+        int32_t left = INT32_MAX, right = INT32_MIN, top = INT32_MAX, bottom = INT32_MIN;
+        for (uint32_t j = 0; j < poly->NumVertices; ++j) {
+            const melonDS::Vertex* v = poly->Vertices[j];
+            left = std::min<int32_t>(left, v->FinalPosition[0]);
+            right = std::max<int32_t>(right, v->FinalPosition[0]);
+            top = std::min<int32_t>(top, v->FinalPosition[1]);
+            bottom = std::max<int32_t>(bottom, v->FinalPosition[1]);
+        }
+        if (left <= 0 && right >= width - 1 && top <= 0 && bottom >= 191)
+            ui.cover_z = poly->HiresZ[0];
+    }
+    int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+    uint32_t marked = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const melonDS::Polygon* poly = polygons[i];
+        if (poly->Degenerate || !in_ui_layer(ui, poly)) continue;
+        ++marked;
+        for (uint32_t j = 0; j < poly->NumVertices; ++j) {
+            const melonDS::Vertex* v = poly->Vertices[j];
+            x0 = std::min<int32_t>(x0, v->HiresPosition[0]);
+            x1 = std::max<int32_t>(x1, v->HiresPosition[0]);
+            y0 = std::min<int32_t>(y0, v->HiresPosition[1]);
+            y1 = std::max<int32_t>(y1, v->HiresPosition[1]);
+        }
+    }
+    if (marked == 0 || marked > kMaxUiPolygons) return false;
+
+    // In the picture's pixels, one more all around.
+    const auto pixel = [](int32_t at, uint32_t size, int32_t lines, int32_t more) {
+        const int64_t scaled = int64_t(at) * size / (int64_t(lines) * 16) + more;
+        return uint32_t(std::clamp<int64_t>(scaled, 0, size));
+    };
+    NdsPlume3dUi& area = ui.area;
+    area.x = pixel(x0, ui.want_width, width, -1);
+    area.y = pixel(y0, ui.want_height, 192, -1);
+    const uint32_t right = pixel(x1, ui.want_width, width, 2);
+    const uint32_t bottom = pixel(y1, ui.want_height, 192, 2);
+    if (right <= area.x || bottom <= area.y) return false;
+    area.w = right - area.x;
+    area.h = bottom - area.y;
+    area.view_w = ui.want_width;
+    area.view_h = ui.want_height;
+    if (area.w <= ui.targets.width && area.h <= ui.targets.height) return true;
+
+    // In steps of a quarter of the picture: a message grows by the letter.
+    const auto step = [](uint32_t need, uint32_t size, uint32_t have) {
+        const uint32_t quarter = std::max(size / 4u, 64u);
+        return std::max((need + quarter - 1u) / quarter * quarter, have);
+    };
+    if (!ui.slots_made) ui.slots_made = create_slots(r, ui.slots, true);
+    if (ui.slots_made &&
+        resize_targets(r, ui.targets, ui.slots,
+                       step(area.w, ui.want_width, ui.targets.width),
+                       step(area.h, ui.want_height, ui.targets.height)))
+        return true;
+    std::fprintf(stderr, "[plume3d] UI layer allocation failed; the UI stays in the 3D raster\n");
+    ui.failed = true;
+    nds_plume3d_request_ui(0, 0);
+    return false;
+}
+
 // One pass over the render list into `output` (through `final_fb`), in the
 // next slot. True when a pipeline failed.
 bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* polygons,
                uint32_t count, uint64_t texture_generation, PassFilter filter,
                RenderFramebuffer* final_fb, RenderTexture* output) {
     const melonDS::GPU3D& g3 = gpu.GPU3D;
-    Slot& slot = r.slots[r.slot];
+    const bool marked = filter == kMarkedPolygons;
+    Slot& slot = marked ? r.ui.slots[r.ui.slot] : r.slots[r.slot];
     wait_slot(slot);
-    const Targets& t = r.targets;
+    const Targets& t = marked ? r.ui.targets : r.targets;
     const bool depth_copy = r.depth_copy;
     const uint32_t render_width = g3.GetShownWidth();
 
@@ -1650,6 +1788,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
     for (uint32_t i = 0; i < count && i < melonDS::kMaxPolygons; ++i) {
         const melonDS::Polygon* poly = polygons[i];
         if (poly->Degenerate) continue;
+        if (r.ui.split && in_ui_layer(r.ui, poly) != marked) continue;
         const bool ui = is_ui_polygon(poly);
         if (filter == kWorldPolygons && ui) continue;
         // The UI pass keeps the world's opaque polygons, as holes; its
@@ -1659,9 +1798,17 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         if (r.num_opaque_polys < 0 && poly->Translucent) r.num_opaque_polys = r.num_polys;
         ++r.num_polys;
     }
-    g_raster_size.store(uint64_t(t.width) << 32 | t.height, std::memory_order_relaxed);
-    const Scale scale{float(t.width) / float(render_width) / 16.0f,
-                      float(t.height) / 192.0f / 16.0f};
+    Scale scale{float(t.width) / float(render_width) / 16.0f,
+                float(t.height) / 192.0f / 16.0f};
+    if (marked) {
+        const NdsPlume3dUi& area = r.ui.area;
+        scale = {float(area.view_w) / float(render_width) / 16.0f,
+                 float(area.view_h) / 192.0f / 16.0f, float(area.x), float(area.y)};
+    } else {
+        g_raster_size.store(uint64_t(t.width) << 32 | t.height, std::memory_order_relaxed);
+    }
+    // Over nothing, as a layer.
+    const bool over_nothing = marked || filter == kScreenPolygons;
     r.hole_world = filter == kScreenPolygons;
     build_polygons(r, scale);
     r.hole_world = false;
@@ -1676,7 +1823,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         slot.indices->unmap();
     }
     GxConfig config;
-    fill_config(config, g3, t, r.edge_pixels);
+    fill_config(config, g3, t, marked ? 1u : r.edge_pixels);
     if (void* p = slot.config->map()) {
         std::memcpy(p, &config, sizeof(config));
         slot.config->unmap();
@@ -1708,7 +1855,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
 
     RenderCommandList& commands = *slot.commands;
     commands.begin();
-    slot.stamps.begin(device(), commands);
+    if (!marked) slot.stamps.begin(device(), commands);
     if (upload || upload_pages) {
         const RenderTextureBarrier to_copy[] = {
             RenderTextureBarrier(r.tex_mem.get(), RenderTextureLayout::COPY_DEST),
@@ -1779,16 +1926,14 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         const float cg = float((a1 >> 5) & 0x1F) / 31.0f;
         const float cb = float((a1 >> 10) & 0x1F) / 31.0f;
         // The UI pass clears to nothing, so only its polygons show.
-        const float ca = filter == kScreenPolygons ? 0.0f
-                                                    : float((a1 >> 16) & 0x1F) / 31.0f;
+        const float ca = over_nothing ? 0.0f : float((a1 >> 16) & 0x1F) / 31.0f;
         const float fog = float((a1 >> 15) & 1);
         const float polyid = float((a1 >> 24) & 0x3F) / 63.0f;
         const float depth = float(config.clear_depth) / 16777216.0f;
-        commands.clearColor(0, filter == kScreenPolygons ? RenderColor(0.0f, 0.0f, 0.0f, 0.0f)
-                                                          : RenderColor(cr, cg, cb, ca));
+        commands.clearColor(0, over_nothing ? RenderColor(0.0f, 0.0f, 0.0f, 0.0f)
+                                            : RenderColor(cr, cg, cb, ca));
         // Nor any fog over that nothing.
-        commands.clearColor(1, RenderColor(polyid, 0.0f, filter == kScreenPolygons ? 0.0f : fog,
-                                           1.0f));
+        commands.clearColor(1, RenderColor(polyid, 0.0f, over_nothing ? 0.0f : fog, 1.0f));
         if (depth_copy) commands.clearColor(2, RenderColor(depth, 0.0f, 0.0f, 0.0f));
         commands.clearDepthStencil(true, true, depth, 0xFF);
     }
@@ -1807,7 +1952,9 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
             uint32_t(r.num_indices * sizeof(uint32_t)), RenderFormat::R32_UINT);
         commands.setIndexBuffer(&index_view);
         Scene scene(r, &commands, r.polygons[0].poly->WBuffer, nullptr, slot.render_set.get());
-        render_scene(r, scene, g3.RenderDispCnt, g3.RenderClearAttr1);
+        // The layer's clear plane is transparent, whatever the game's.
+        render_scene(r, scene, g3.RenderDispCnt,
+                     marked ? g3.RenderClearAttr1 & ~0x001F0000u : g3.RenderClearAttr1);
         failed = scene.failed();
     }
 
@@ -1820,7 +1967,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         RenderTextureBarrier(output, RenderTextureLayout::COLOR_WRITE),
     };
     commands.barriers(RenderBarrierStage::GRAPHICS, to_final, uint32_t(std::size(to_final)));
-    slot.stamps.mark(commands);
+    if (!marked) slot.stamps.mark(commands);
     commands.setFramebuffer(final_fb);
     commands.setViewports(RenderViewport(0.0f, 0.0f, float(t.width), float(t.height)));
     commands.setScissors(RenderRect(0, 0, int32_t(t.width), int32_t(t.height)));
@@ -1830,15 +1977,18 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
     commands.drawInstanced(3, 1, 0, 0);
     commands.barriers(RenderBarrierStage::GRAPHICS,
                       RenderTextureBarrier(output, RenderTextureLayout::SHADER_READ));
-    slot.stamps.mark(commands);
-    slot.stamps.end(commands);
+    if (!marked) {
+        slot.stamps.mark(commands);
+        slot.stamps.end(commands);
+    }
     commands.end();
 
     const RenderCommandList* submit = slot.commands.get();
     nds_plume_context()->queue->executeCommandLists(&submit, 1, nullptr, 0, nullptr, 0,
                                                     slot.fence.get());
     slot.submitted = true;
-    r.slot = (r.slot + 1u) % kSlots;
+    uint32_t& next = marked ? r.ui.slot : r.slot;
+    next = (next + 1u) % kSlots;
     return failed;
 }
 
@@ -1869,7 +2019,8 @@ bool same_frame(const Renderer& r, const Renderer::Drawn& now, const melonDS::GP
            g_capture_state.load() != 1 && now.list == g3.RenderPolygonRAM.data() &&
            was.list == now.list && was.count == now.count && was.textures == now.textures &&
            was.pages == now.pages && was.page_generation == now.page_generation &&
-           was.render_width == now.render_width &&
+           was.render_width == now.render_width && was.ui_width == now.ui_width &&
+           was.ui_height == now.ui_height &&
            std::memcmp(&was.config, &now.config, sizeof(now.config)) == 0;
 }
 
@@ -1929,7 +2080,8 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
     }
     r.resize_at_once = false;
     if (resized) {
-        if (!resize_targets(r, r.want_width, r.want_height)) {
+        r.valid = false;
+        if (!resize_targets(r, r.targets, r.slots, r.want_width, r.want_height)) {
             std::fprintf(stderr, "[plume3d] %ux%u raster allocation failed\n",
                          r.want_width, r.want_height);
             r.want_width = r.want_height = 0;
@@ -1939,7 +2091,7 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
 
     Renderer::Drawn now{polygons, count, texture_generation, g3.TexPageData.get(),
                         g3.TexPageGeneration, g3.GetShownWidth(), {},
-                        g3.RenderListSerial};
+                        g3.RenderListSerial, r.ui.want_width, r.ui.want_height};
     fill_config(now.config, g3, r.targets, r.edge_pixels);
     if (!resized && same_frame(r, now, g3)) {
         ++r.reused;
@@ -1957,8 +2109,14 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
     r.held = false;
     r.drawn = now;
 
+    r.ui.split = prepare_ui(r, g3, polygons, count);
     bool failed = draw_pass(r, gpu, polygons, count, texture_generation, kAllPolygons,
                             r.targets.final.get(), r.targets.output.get());
+    const int num_polys = r.num_polys;
+    if (r.ui.split)
+        failed |= draw_pass(r, gpu, polygons, count, texture_generation, kMarkedPolygons,
+                            r.ui.targets.final.get(), r.ui.targets.output.get());
+    r.num_polys = num_polys;
     // A screenshot: the same frame twice more, the world and the UI apart.
     if (g_capture_state.load() == 1 && ensure_capture_outputs(r)) {
         // What went where, for checking the split against the shot.

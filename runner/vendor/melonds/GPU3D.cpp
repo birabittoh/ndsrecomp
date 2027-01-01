@@ -243,6 +243,7 @@ void GPU3D::Reset() noexcept
     NumTestCommands = 0;
 
     MatrixMode = 0;
+    UiMark = false;
 
     MatrixLoadIdentity(ProjMatrix);
     MatrixLoadIdentity(PosMatrix);
@@ -468,6 +469,7 @@ void GPU3D::DoSavestate(Savestate* file) noexcept
     file->Var64(&Timestamp);
 
     file->Var32(&MatrixMode);
+    if (!file->Saving) UiMark = false;
 
     file->VarArray(ProjMatrix, 16*4);
     file->VarArray(PosMatrix, 16*4);
@@ -1538,7 +1540,7 @@ void GPU3D::SubmitPolygon() noexcept
     Polygon* poly = &CurPolygonRAM[NumPolygons++];
     poly->NumVertices = 0;
 
-    poly->Attr = CurPolygonAttr;
+    poly->Attr = (CurPolygonAttr & ~kUiAttrBit) | (UiMark ? kUiAttrBit : 0);
     // A translucent screen tint without fog would clear the fog flag of the
     // whole screen while it is drawn (the flag ANDs over the pixel's
     // polygons), so a fading flash shows the scene unfogged until it stops
@@ -2243,7 +2245,8 @@ void GPU3D::ExecuteEntry(CmdFIFOEntry entry) noexcept
         {
         case 0x10: // matrix mode
             VertexPipelineCmdDelayed4();
-            MatrixMode = entry.Param & 0x3;
+            if (IsUiMark(entry.Param)) UiMark = (entry.Param & 1) != 0;
+            else MatrixMode = entry.Param & 0x3;
             break;
 
         case 0x11: // push matrix
@@ -2553,6 +2556,7 @@ void GPU3D::ExecuteEntry(CmdFIFOEntry entry) noexcept
         case 0x50: // flush
             VertexPipelineCmdDelayed4();
             FlushRequest = 1;
+            UiMark = false;
             FlushAttributes = entry.Param & 0x3;
             CycleCount = 325;
             // probably safe to just reset all pipelines

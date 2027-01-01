@@ -94,7 +94,8 @@ struct Commands {
     std::vector<uint32_t> words;
     uint32_t parameter(uint32_t op) {
         switch (op) {
-        case 0x10: return rng() & 3u;
+        // A mode, or the title's mark on its UI.
+        case 0x10: return rng() % 4u ? rng() & 3u : melonDS::kUiMarkOff | (rng() & 1u);
         case 0x12: return rng() & 0x3Fu;
         // 31 is an error (and past the stack's end), once in a while.
         case 0x13: case 0x14: return rng() % 31u;

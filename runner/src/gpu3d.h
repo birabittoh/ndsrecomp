@@ -68,6 +68,14 @@ uint8_t nds_gpu3d_internal_scale();
 // How many raster pixels a DS pixel of the view takes, across and down: not
 // whole numbers where the raster is the size of the window's picture (Plume).
 void nds_gpu3d_raster_scale(double* x, double* y);
+// A title's own UI among its 3D (text boxes, buttons): the polygons between
+// two writes to MTX_MODE (0x04000440), kNdsGpu3dUiBegin and kNdsGpu3dUiEnd.
+// While nds_gpu3d_ui_layer() the presenter draws them over the picture at the
+// window's resolution, whatever the 3D's; otherwise they are 3D like the rest.
+// Neither write changes the matrix mode.
+constexpr uint32_t kNdsGpu3dUiBegin = 0x55494D01u;
+constexpr uint32_t kNdsGpu3dUiEnd = 0x55494D00u;
+bool nds_gpu3d_ui_layer();
 void nds_gpu3d_set_display_readback_latency(bool enabled);
 bool nds_gpu3d_display_readback_latency();
 // Presentation handle for the high-resolution RGBA8 surface, whose channels

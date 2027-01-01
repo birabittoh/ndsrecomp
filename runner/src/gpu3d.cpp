@@ -1003,6 +1003,16 @@ void nds_gpu3d_raster_scale(double* x, double* y) {
 #endif
 }
 
+static_assert(kNdsGpu3dUiBegin == melonDS::kUiMarkOn && kNdsGpu3dUiEnd == melonDS::kUiMarkOff);
+
+bool nds_gpu3d_ui_layer() {
+#if defined(NDS_USE_PLUME) && !defined(NDS_GPU3D_GL_BRIDGE)
+    return nds_gpu3d_internal_scale() > 1u && nds_plume3d_ui_wanted();
+#else
+    return false;
+#endif
+}
+
 void nds_gpu3d_set_display_readback_latency(bool enabled) {
 #if defined(NDS_GPU3D_GL_BRIDGE)
     g_display_readback_latency = enabled;

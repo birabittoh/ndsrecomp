@@ -95,6 +95,8 @@ function(nds_add_plume_renderer target)
         "ndsFullscreenVert|fullscreen.vert.hlsl|VSMain|vertex"
         "ndsBlitFrag|blit.frag.hlsl|PSMain|pixel"
         "ndsComposeFrag|compose.hlsl|PSMain|pixel"
+        "ndsComposeUi|compose.hlsl|PSUi|pixel"
+        "ndsComposeRaster|compose.hlsl|PSRaster|pixel"
         "ndsGxVertZ|gx.hlsl|VSMainZ|vertex"
         "ndsGxVertW|gx.hlsl|VSMainW|vertex"
         "ndsGxOpaqueZ|gx.hlsl|PSOpaqueZ|pixel"

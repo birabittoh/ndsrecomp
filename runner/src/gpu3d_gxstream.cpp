@@ -246,7 +246,7 @@ void matrix_modes(const NdsGxStream& s, std::vector<uint8_t>* modes) {
     uint8_t mode = uint8_t(s.start.matrix_mode & 3);
     for (size_t i = 0; i < s.size(); ++i) {
         (*modes)[i] = mode;
-        if (s.ops[i] == 0x10 && s.count(i) > 0)
+        if (s.ops[i] == 0x10 && s.count(i) > 0 && !melonDS::IsUiMark(s.params[s.first[i]]))
             mode = uint8_t(s.params[s.first[i]] & 3);
     }
 }
@@ -400,6 +400,7 @@ void nds_gx_capture_state(const GPU3D& g, NdsGxGeometryState* s) {
 void nds_gx_apply_state(const NdsGxGeometryState& s, GPU3D* out) {
     GPU3D& g = *out;
     g.MatrixMode = s.matrix_mode;
+    g.UiMark = false;  // an image starts unmarked
     std::memcpy(g.ProjMatrix, s.proj, sizeof(s.proj));
     std::memcpy(g.PosMatrix, s.pos, sizeof(s.pos));
     std::memcpy(g.VecMatrix, s.vec, sizeof(s.vec));

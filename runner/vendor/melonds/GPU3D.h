@@ -62,6 +62,17 @@ constexpr bool NearestOfAttr(u32 attr)
     const u32 alpha = (attr >> 16) & 0x1F;
     return (attr & kNearestAttrBit) && alpha > 0 && alpha < 31 && (attr & 0x30) != 0x30;
 }
+
+// A title's mark on the polygons of its UI (text boxes, buttons it draws with
+// the 3D engine), for a presenter that draws them at the window's resolution
+// instead of the 3D's. MTX_MODE with one of these values, which no game
+// writes, changes no matrix mode: it starts or ends the marking. The swap ends
+// it too. Marked polygons carry kUiAttrBit in Polygon::Attr (a bit the DS
+// ignores).
+constexpr u32 kUiMarkOff = 0x55494D00;
+constexpr u32 kUiMarkOn = kUiMarkOff | 1u;
+constexpr bool IsUiMark(u32 mtx_mode) { return (mtx_mode & ~1u) == kUiMarkOff; }
+constexpr u32 kUiAttrBit = 1u << 10;
 class GPU;
 
 struct Vertex
@@ -362,6 +373,7 @@ public:
 
 
     u32 MatrixMode = 0;
+    bool UiMark = false;  // between kUiMarkOn and kUiMarkOff; host-only
 
     s32 ProjMatrix[16] {};
     s32 PosMatrix[16] {};

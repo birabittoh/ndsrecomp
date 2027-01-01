@@ -32,6 +32,14 @@ bool nds_plume3d_ready();
 void nds_plume3d_request_size(uint32_t width, uint32_t height, uint32_t edge_pixels,
                               bool at_once = false);
 
+// The size of the picture the 3D is shown in, whatever the raster's: the
+// polygons a title marked as its UI (melonDS::kUiAttrBit) are drawn apart, at
+// that density (nds_plume3d_ui in PlumeContext.h). 0 x 0 keeps them in the
+// raster.
+void nds_plume3d_request_ui(uint32_t width, uint32_t height);
+// Whether the last request wants them apart. Any thread.
+bool nds_plume3d_ui_wanted();
+
 // Draws a render list (the one GPU3D latched at VBlank, or smooth_3d's
 // halfway list) after the faithful renderer's RenderFrame, which made the
 // flat texture views coherent. texture_generation changes whenever

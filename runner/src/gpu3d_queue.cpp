@@ -137,7 +137,9 @@ void NdsGxQueue::follow(uint32_t command, const uint32_t* params) {
     // The helpers only read it.
     int32_t* const m = reinterpret_cast<int32_t*>(const_cast<uint32_t*>(params));
     switch (command) {
-    case 0x10: matrix_mode_ = value & 3u; break;
+    case 0x10:
+        if (!melonDS::IsUiMark(value)) matrix_mode_ = value & 3u;
+        break;
     case 0x11:
         if (matrix_mode_ == 0u) {
             if (proj_level_ > 0u) status_ |= kStackError;

@@ -60,6 +60,8 @@ struct Constants {
     uint surfaceHeight;   // asking the textures is a texture operation each
     uint rasterWidth;
     uint rasterHeight;
+    float uiX, uiY, uiW, uiH;   // PSUi: where its picture is in the view, 0..1;
+                                // PSRaster: uiW, uiH = the output's size
 } constants;
 
 // The products as floats, exact for numbers this small: integer multiplication
@@ -278,4 +280,97 @@ float4 PSMain(VSOutput input) : SV_TARGET {
     // The UI is drawn premultiplied (the host turns it back to straight).
     alpha = min(alpha, 1.0);
     return float4(float3(c) / 63.0 * alpha * scale, alpha);
+}
+
+// The title's UI polygons (nds_plume3d_ui), tex3d here, over the finished
+// picture at the window's own resolution: the 3D layer where they are, with
+// the brightness and the 2D in front of it that the 3D gets. Premultiplied.
+float4 PSUi(VSOutput input) : SV_TARGET {
+    const int2 size = int2(int(constants.rasterWidth), int(constants.rasterHeight));
+    const int2 p = clamp(int2(input.uv * float2(size)), int2(0, 0), size - 1);
+    const float4 hi = tex3d.Load(int3(p, 0));
+    const float4 nothing = float4(0.0, 0.0, 0.0, 0.0);
+    if (hi.a < 0.5 / 31.0) return nothing;
+
+    const float2 nativeSize = float2(constants.surfaceWidth, constants.surfaceHeight);
+    const float2 view = max(float2(constants.outputViewWidth, constants.outputHeight), nativeSize);
+    const float2 uv = float2(constants.uiX, constants.uiY) +
+                      input.uv * float2(constants.uiW, constants.uiH);
+    const float2 band = uv * view - (view - nativeSize) * 0.5;
+    const bool inBand = all(band >= float2(0.0, 0.0)) && all(band < nativeSize);
+    const uint4 layers = inBand
+        ? texLayers.Load(int3(int2(band), 0))
+        : uint4(constants.backdrop, constants.backdropMeta,
+                constants.backdrop, constants.backdropMeta);
+    if ((layers.y & 64u) != 0u) return nothing;   // no 3D here
+    const Layer top = UnpackLayer(layers.xy);
+    const Layer below = UnpackLayer(layers.zw);
+    Layer ui;
+    ui.color = uint3(round(hi.rgb * 63.0));
+    ui.target = 1u;
+    ui.effects = top.effects;
+    ui.alpha = 0u;
+    ui.alpha5 = 31u;   // its coverage is the blend with the picture
+    ui.priority = constants.priority3d;
+    ui.order = constants.order3d;
+    uint3 c;
+    if (Ahead(top, ui)) {
+        // Behind a 2D layer: it shows only through one blended with it.
+        const uint bldcnt = constants.bldcnt;
+        const bool blended = (bldcnt & (ui.target << 8)) != 0u &&
+            (top.alpha != 0u || (top.effects && (bldcnt & top.target) != 0u &&
+                                 ((bldcnt >> 6) & 3u) == 1u));
+        if (!blended || Ahead(below, ui)) return nothing;
+        c = ComposeLayers(top, ui);
+    } else {
+        c = ComposeLayers(ui, top);
+    }
+    const uint bm = constants.masterBright >> 14;
+    const uint bf = min(constants.masterBright & 31u, 16u);
+    if (bm == 1u) c = Brighten(c, bf, 0u);
+    else if (bm == 2u) c = Darken(c, bf, 15u);
+    return float4(float3(c) / 63.0 * hi.a, hi.a);
+}
+
+// The 3D raster (tex3d) at another size, for a composite at the window's
+// resolution: a denser one is box resolved (every texel whose centre falls in
+// the output pixel), a sparser one filtered. Colours are weighted by their
+// alpha, so nothing bleeds in from where there is no 3D.
+float4 PSRaster(VSOutput input) : SV_TARGET {
+    const int2 size = int2(int(constants.rasterWidth), int(constants.rasterHeight));
+    const float2 target = float2(constants.uiW, constants.uiH);
+    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
+    float covered = 0.0;
+    if (any(float2(size) > target)) {
+        const float2 ratio = float2(size) / target;
+        const float2 p = floor(input.uv * target);
+        const int2 lo = min(int2(ceil(p * ratio - 0.5)), size - 1);
+        int2 hi = max(int2(ceil((p + 1.0) * ratio - 0.5)), lo + 1);
+        hi = min(min(hi, lo + 16), size);
+        for (int y = lo.y; y < hi.y; ++y)
+            for (int x = lo.x; x < hi.x; ++x) {
+                const float4 t = tex3d.Load(int3(x, y, 0));
+                sum += float4(t.rgb * t.a, t.a);
+                covered += t.a > 0.0 ? 1.0 : 0.0;
+            }
+        const float weight = 1.0 / float((hi.x - lo.x) * (hi.y - lo.y));
+        sum *= weight;
+        covered *= weight;
+    } else {
+        const float2 at = input.uv * float2(size) - 0.5;
+        const int2 base = int2(floor(at));
+        const float2 f = at - floor(at);
+        for (int i = 0; i < 4; ++i) {
+            const int2 o = int2(i & 1, i >> 1);
+            const float weight = (o.x != 0 ? f.x : 1.0 - f.x) * (o.y != 0 ? f.y : 1.0 - f.y);
+            const float4 t = tex3d.Load(int3(clamp(base + o, int2(0, 0), size - 1), 0));
+            sum += float4(t.rgb * t.a, t.a) * weight;
+            covered += t.a > 0.0 ? weight : 0.0;
+        }
+    }
+    // Alpha only blends with a layer that is a second target. Without one the
+    // 3D is opaque wherever it has any: its edge is where it covers half.
+    if (sum.a <= 0.0 || ((constants.bldcnt & 0x3F00u) == 0u && covered < 0.5))
+        return float4(0.0, 0.0, 0.0, 0.0);
+    return float4(sum.rgb / sum.a, sum.a);
 }
