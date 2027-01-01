@@ -43,7 +43,7 @@ static bool settings_file_test() {
              {"display", "internal_resolution", "", true},
              {"display", "resolution_scale", "150"},
              {"audio", "mute", "true"},
-             {"controls", "gamepad_layout", nds_toml_string("labels")}},
+             {"controls", "swap_a_b", "true"}},
             &error))
         return false;
     std::ifstream in(path);
@@ -65,7 +65,7 @@ static bool settings_file_test() {
         options.paths.rom == "C:\\roms\\my \"game\".nds" &&
         options.scaling == NdsScalingFilter::Bilinear &&
         options.resolution_scale == 150 && options.audio_muted &&
-        options.audio_volume == 100 && !options.gamepad_positional;
+        options.audio_volume == 100 && options.swap_a_b;
 
     // The menu's "Original", layered over a title default.
     ok = ok && nds_update_settings_file(
@@ -587,30 +587,22 @@ int main() {
     {
         std::ofstream file(path);
         file << "[controls]\n"
-                "gamepad_layout = \"positional\"\n";
+                "swap_a_b = true\n";
     }
     options = {};
     if (!require(nds_load_frontend_config(path.string(), &options, &error)) ||
-        !require(options.gamepad_positional) ||
-        !require(!options.custom_gamepad_bindings))
+        !require(options.swap_a_b && !options.custom_gamepad_bindings))
         return 48;
     {
         std::ofstream file(path);
         file << "[controls]\n"
-                "gamepad_layout = \"labels\"\n";
+                "swap_a_b = false\n";
     }
     options = {};
+    options.swap_a_b = true;
     if (!require(nds_load_frontend_config(path.string(), &options, &error)) ||
-        !require(!options.gamepad_positional))
+        !require(!options.swap_a_b))
         return 50;
-    {
-        std::ofstream file(path);
-        file << "[controls]\n"
-                "gamepad_layout = \"diagonal\"\n";
-    }
-    options = {};
-    if (!require(!nds_load_frontend_config(path.string(), &options, &error)))
-        return 51;
     // Queued edits: the last value of each key, all of them after a flush, and
     // without one once they are old enough. A flush with nothing to do returns.
     {

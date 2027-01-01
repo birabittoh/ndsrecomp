@@ -410,11 +410,9 @@ bool write_default_settings(const fs::path& path,
         << static_cast<unsigned>(options.audio_fast_forward_volume)
         << "   # percent of volume while fast-forwarding, 0 mutes\n"
         << "\n[controls]\n"
-        << "# positional: the pad's right button is DS A, as on a DS.\n"
-        << "# labels: pad A is DS A.\n"
-        << "gamepad_layout = "
-        << nds_toml_string(options.gamepad_positional ? "positional"
-                                                      : "labels")
+        << "# false: the pad's right button is DS A and the bottom one DS B.\n"
+        << "# true: the other way round.\n"
+        << "swap_a_b = " << (options.swap_a_b ? "true" : "false")
         << "\n";
     out.flush();
     return static_cast<bool>(out);

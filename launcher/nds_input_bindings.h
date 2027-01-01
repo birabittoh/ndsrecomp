@@ -20,6 +20,9 @@ inline constexpr NdsButtonBindings kNdsDefaultPad = {
 // is DS B, north is DS X and west is DS Y, matching the DS's diamond.
 inline constexpr NdsButtonBindings kNdsPositionalPad = {
     12, 13, 14, 15, 2, 1, 4, 3, 10, 11, 7, 5};
+// The same with A and B swapped: south is DS A, east is DS B. X and Y stay.
+inline constexpr NdsButtonBindings kNdsSwappedAbPad = {
+    12, 13, 14, 15, 1, 2, 4, 3, 10, 11, 7, 5};
 inline constexpr std::array<uint16_t, 12> kNdsButtonMasks = {
     1u << 6, 1u << 7, 1u << 5, 1u << 4, 1u << 0, 1u << 1,
     1u << 10, 1u << 11, 1u << 9, 1u << 8, 1u << 3, 1u << 2};

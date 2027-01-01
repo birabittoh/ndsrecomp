@@ -1001,31 +1001,13 @@ SDL_JoystickID sdl_controller_id(SDL_GameController* controller) {
 #endif
 }
 
-uint16_t controller_bit(SDL_GameControllerButton button) {
-    switch (button) {
-        case SDL_CONTROLLER_BUTTON_A:             return 1u << 0;
-        case SDL_CONTROLLER_BUTTON_B:             return 1u << 1;
-        case SDL_CONTROLLER_BUTTON_BACK:          return 1u << 2;
-        case SDL_CONTROLLER_BUTTON_START:         return 1u << 3;
-        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:    return 1u << 4;
-        case SDL_CONTROLLER_BUTTON_DPAD_LEFT:     return 1u << 5;
-        case SDL_CONTROLLER_BUTTON_DPAD_UP:       return 1u << 6;
-        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:     return 1u << 7;
-        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return 1u << 8;
-        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return 1u << 9;
-        case SDL_CONTROLLER_BUTTON_X:         return 1u << 10;
-        case SDL_CONTROLLER_BUTTON_Y:             return 1u << 11;
-        default:                                  return 0;
-    }
-}
-
 uint16_t gamepad_button_mask(const NdsFrontendOptions& options,
                              SDL_GameControllerButton button) {
     if (options.custom_gamepad_bindings)
         return nds_binding_mask(options.gamepad_bindings, button + 1);
-    if (options.gamepad_positional)
-        return nds_binding_mask(kNdsPositionalPad, button + 1);
-    return controller_bit(button);
+    return nds_binding_mask(
+        options.swap_a_b ? kNdsSwappedAbPad : kNdsPositionalPad,
+        button + 1);
 }
 
 SDL_GameController* open_first_controller() {
@@ -1406,7 +1388,7 @@ uint64_t framebuffer_rgb_fnv(int screen) {
     return hash;
 }
 
-constexpr const char* kRuntimeGamepadLayoutKey = "input.gamepad_layout";
+constexpr const char* kRuntimeSwapABKey = "input.swap_a_b";
 constexpr const char* kRuntimeScalingKey = "display.scaling";
 constexpr const char* kRuntimeResolutionScaleKey = "display.resolution_scale";
 // Menu steps for resolution_scale; 0 is "off" (the fixed multiplier). TOML
@@ -1573,8 +1555,8 @@ int runtime_menu_get_value(RuntimeMenuState* state, const NdsMenuItem* item,
         *value_out = nds_title_setting_value(title);
         return 1;
     }
-    if (std::strcmp(item->key, kRuntimeGamepadLayoutKey) == 0) {
-        *value_out = state->options->gamepad_positional ? 1 : 0;
+    if (std::strcmp(item->key, kRuntimeSwapABKey) == 0) {
+        *value_out = state->options->swap_a_b ? 1 : 0;
         return 1;
     }
     if (const int button = runtime_menu_key_button(item); button >= 0) {
@@ -1650,11 +1632,11 @@ int runtime_menu_set_value(RuntimeMenuState* state, const NdsMenuItem* item,
                      nds_title_setting_at(title)->key, value);
         return 1;
     }
-    if (std::strcmp(item->key, kRuntimeGamepadLayoutKey) == 0) {
+    if (std::strcmp(item->key, kRuntimeSwapABKey) == 0) {
         if (value < 0 || value > 1) return 0;
-        state->options->gamepad_positional = value != 0;
-        std::fprintf(stderr, "[sdl] gamepad layout -> %s\n",
-                     value ? "positional" : "labels");
+        state->options->swap_a_b = value != 0;
+        std::fprintf(stderr, "[sdl] swap A and B -> %s\n",
+                     value ? "on" : "off");
         return 1;
     }
     if (std::strcmp(item->key, kRuntimeResolutionScaleKey) == 0) {
@@ -1764,7 +1746,7 @@ int runtime_menu_is_enabled(const RuntimeMenuState* state,
     if (nds_companion_menu_owns(item))
         return nds_companion_menu_is_enabled(item);
 #endif
-    if (std::strcmp(item->key, kRuntimeGamepadLayoutKey) == 0)
+    if (std::strcmp(item->key, kRuntimeSwapABKey) == 0)
         return state->options->custom_gamepad_bindings ? 0 : 1;
     if (const int row = runtime_menu_key_button(item); row >= 0)
         return runtime_menu_keyboard_available(*state->options, row) ? 1 : 0;
@@ -1799,8 +1781,7 @@ void runtime_menu_save(const RuntimeMenuState* state) {
             options.runtime_settings_path,
             {{"mouse_sensitivity",
               std::to_string(options.relative_mouse_sensitivity)},
-             {"gamepad_layout",
-              options.gamepad_positional ? "positional" : "labels"},
+             {"swap_a_b", options.swap_a_b ? "1" : "0"},
              {"scaling", nds_scaling_filter_name(options.scaling)},
              {"resolution_scale",
               std::to_string(options.resolution_scale)},
@@ -1827,8 +1808,7 @@ void runtime_menu_save(const RuntimeMenuState* state) {
         {"audio", "volume", std::to_string(options.audio_volume)},
         {"audio", "mute", options.audio_muted ? "true" : "false"},
         {"discord", "activity", options.discord_activity ? "true" : "false"},
-        {"controls", "gamepad_layout",
-         quoted(options.gamepad_positional ? "positional" : "labels")},
+        {"controls", "swap_a_b", options.swap_a_b ? "true" : "false"},
     };
     if (!options.custom_keyboard_bindings)
         updates.push_back(
@@ -5358,8 +5338,6 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         "Integer (pixel-perfect)", "Bilinear", "Nearest neighbor"};
     static const char* const resolution_scale_choices[] = {
         "Original", "25%", "50%", "75%", "100%", "150%", "200%"};
-    static const char* const gamepad_layout_choices[] = {
-        "By label", "By position"};
     static const NdsMenuItem runtime_menu_items[] = {
         {kRuntimeFullscreenKey, "Display", "Fullscreen",
          "Fill the whole screen. Alt+Enter also toggles it.",
@@ -5395,11 +5373,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         {kRuntimeMuteKey, "Audio", "Mute",
          "Silence all audio output.",
          NdsMenuItemType::Bool, 0, 1, 1, nullptr, 0, nullptr},
-        {kRuntimeGamepadLayoutKey, "Input", "Gamepad layout",
-         "By label, the pad's A button is A. By position, the pad's right "
-         "button is A.",
-         NdsMenuItemType::Choice, 0, 1, 1, gamepad_layout_choices, 2,
-         nullptr},
+        {kRuntimeSwapABKey, "Input", "Swap A and B",
+         "Off, the pad's right button is A and the bottom one is B. On, the "
+         "other way round.",
+         NdsMenuItemType::Bool, 0, 1, 1, nullptr, 0, nullptr},
     };
     // The keyboard's DS buttons and fast-forward (kRuntimeKeyPrefix).
     static const char* const key_description =

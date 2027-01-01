@@ -342,12 +342,10 @@ restores it once that wait falls again. `[display] performance_governor`
 (`auto`, the default, `off`, `stage1` or `stage2`) sets its mode;
 `NDS_PERFORMANCE_GOVERNOR` and `--performance-governor` override it.
 
-`[controls] gamepad_layout` picks how the pad's face buttons reach the DS:
-`labels` (the default) matches names, so a pad's A is DS A; `positional`
-matches the diamond instead, so the bottom button is DS B and the right one
-DS A, which is what Xbox-style pads need to feel like a DS. An explicit
-`--gamepad-bindings` wins over it and disables the Input > Gamepad layout
-runtime setting, which otherwise switches it live.
+The pad's face buttons go by position, matching the DS's diamond: the bottom
+button is DS B and the right one DS A. `[controls] swap_a_b = true` swaps those
+two; X and Y stay. An explicit `--gamepad-bindings` wins over it and disables
+the Input > Swap A and B runtime setting, which otherwise switches it live.
 
 `second_screen_size` (10..100, default 30) shows the other LCD in the `single`
 layout, to the right of the main screen and bottom-aligned, as a percent of its

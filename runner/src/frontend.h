@@ -320,9 +320,10 @@ struct NdsFrontendOptions {
     int fast_forward_key = 43;
     NdsButtonBindings gamepad_bindings = kNdsDefaultPad;
     bool custom_gamepad_bindings = false;
-    // Face buttons by position (kNdsPositionalPad) rather than by label.
+    // Face buttons go by position (kNdsPositionalPad); this swaps A and B
+    // (kNdsSwappedAbPad).
     // Live-adjustable from the runtime menu; custom bindings take priority.
-    bool gamepad_positional = false;
+    bool swap_a_b = false;
     NdsStartupMode startup_mode = NdsStartupMode::Preserve;
     NdsBootMode boot_mode = NdsBootMode::Lle;
     // Opt-in synthesized firmware image (no firmware dump). Forces direct
@@ -584,7 +585,6 @@ inline constexpr uint8_t kNdsMinSecondScreenSize = 10;
 inline constexpr uint8_t kNdsMaxSecondScreenSize = 100;
 // kNdsMinSecondScreenSize..kNdsMaxSecondScreenSize (percent).
 bool nds_parse_second_screen_size(const std::string& value, uint8_t* out);
-bool nds_parse_gamepad_layout(const std::string& value, bool* positional);
 bool nds_parse_texture_upscale(const std::string& value, uint8_t* out);
 bool nds_parse_frame_interpolation(const std::string& value,
                                    NdsFrameInterpolation* out);
