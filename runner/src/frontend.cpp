@@ -8057,17 +8057,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // ── Gamepad dual-stick poll (once per shown frame) ───────────────
         mph_pad_frame_x = 0;
         mph_pad_frame_y = 0;
-        // The raw left stick for title hooks, while it drives the D-pad.
-        if (!controller) {
-            nds_title_set_left_stick(0, 0, false);
-        } else {
-            nds_title_set_left_stick(
-                SDL_GameControllerGetAxis(controller,
-                                          SDL_CONTROLLER_AXIS_LEFTX),
-                SDL_GameControllerGetAxis(controller,
-                                          SDL_CONTROLLER_AXIS_LEFTY),
-                true);
-        }
+        if (!controller) nds_title_set_left_stick(0, 0, false);
         if (controller) {
             // Left stick -> D-pad, with hysteresis so a stick resting near
             // a threshold never flickers a direction.
@@ -8089,6 +8079,28 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             stick_dir(lx, 1u << 5, false);   // Left
             stick_dir(ly, 1u << 6, false);   // Up (SDL Y axis points down)
             stick_dir(ly, 1u << 7, true);    // Down
+            // The raw left stick for title hooks, only while it is what holds
+            // the D-pad: a drifting stick must not steer a D-pad press.
+            constexpr uint16_t kDpadBits = 0xFu << 4;
+            uint16_t stick_rows = 0;  // bound to the left stick's own axes
+            if (options.custom_gamepad_bindings) {
+                for (size_t row = 0; row < options.gamepad_bindings.size(); ++row) {
+                    const int binding = options.gamepad_bindings[row];
+                    if (binding >= 100 && binding <= 103)
+                        stick_rows |= kNdsButtonMasks[row];
+                }
+            }
+            const uint16_t other_pressed =
+                keyboard_pressed | (controller_pressed & ~stick_rows) |
+                mouse_pressed |
+                mph_prime_pressed | touch_button_pressed |
+                touch_button_latched_pressed | touch_button_second_pressed;
+            nds_title_set_left_stick(
+                SDL_GameControllerGetAxis(controller,
+                                          SDL_CONTROLLER_AXIS_LEFTX),
+                SDL_GameControllerGetAxis(controller,
+                                          SDL_CONTROLLER_AXIS_LEFTY),
+                (stick_pressed & kDpadBits) && !(other_pressed & kDpadBits));
 
             // Right stick left/right -> a title's camera turn keys, its
             // press -> both (nds_title_camera_stick), while the title asks;
