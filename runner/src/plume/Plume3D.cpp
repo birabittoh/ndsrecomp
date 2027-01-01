@@ -174,18 +174,20 @@ struct GxConfig {
     uint32_t alpha_ref;
     uint32_t toon[16];         // packed, two to a word
     uint32_t edge[8];
-    uint32_t fog_density[12];  // packed, four to a word
+    uint32_t fog_density[16];  // an entry and the next, two pairs to a word
     uint32_t fog_color;
     uint32_t fog_offset;
     uint32_t fog_shift;
     uint32_t edge_distance;
     uint32_t clear_poly_id;
     uint32_t clear_depth;
-    uint32_t pad[2];
+    uint32_t fog_last;
+    uint32_t pad;
+    float fog_to[4];           // fog_color as RGB6 and alpha5
     // Per texture page: texture byte range (lo, size), palette entry range.
     uint32_t tex_pages[melonDS::kTexPages][4];
 };
-static_assert(sizeof(GxConfig) == 192 + 16 * melonDS::kTexPages);
+static_assert(sizeof(GxConfig) == 224 + 16 * melonDS::kTexPages);
 // D3D12 constant buffer views come in 256 byte units.
 constexpr uint64_t kConfigBytes = 1024;
 static_assert(sizeof(GxConfig) <= kConfigBytes);
@@ -1244,9 +1246,16 @@ void fill_config(GxConfig& c, const melonDS::GPU3D& g, const Targets& t, uint32_
     for (int i = 0; i < 32; ++i)
         c.toon[i / 2] |= uint32_t(g.RenderToonTable[i]) << (16 * (i & 1));
     for (int i = 0; i < 8; ++i) c.edge[i] = g.RenderEdgeTable[i];
-    for (int i = 0; i < 34; ++i)
-        c.fog_density[i / 4] |= (g.RenderFogDensityTable[i] & 0xFFu) << (8 * (i & 3));
+    for (int i = 0; i < 32; ++i)
+        c.fog_density[i / 2] |= ((g.RenderFogDensityTable[i] & 0xFFu) |
+                                 (g.RenderFogDensityTable[i + 1] & 0xFFu) << 8) << (16 * (i & 1));
+    c.fog_last = g.RenderFogDensityTable[32] & 0xFFu;
     c.fog_color = g.RenderFogColor;
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t v = (g.RenderFogColor >> (5 * i)) & 0x1Fu;
+        c.fog_to[i] = float(v ? v * 2u + 1u : 0u);
+    }
+    c.fog_to[3] = float((g.RenderFogColor >> 16) & 0x1Fu);
     c.fog_offset = g.RenderFogOffset;
     c.fog_shift = g.RenderFogShift;
     // The outline width, as the neighbour distance it tests: what the host

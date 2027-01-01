@@ -156,7 +156,12 @@ struct ComposeConstants {
     // The title's UI in the view, 0..1 (PSUi); the output's size in w, h
     // (PSRaster).
     float ui_x, ui_y, ui_w, ui_h;
+    // PSMain (compose_frame_constants).
+    float band_scale[2], band_offset[2], raster_size[2];
+    int32_t shift_3d;
+    uint32_t place_3d, quick, brightens;
 };
+static_assert(sizeof(ComposeConstants) <= 128);  // what every Vulkan device takes
 
 // The HD surfaces (NdsGpu2dHdFrame), both in one RGBA32UI texture: top
 // pair in xy, below pair in zw. Plume maps no RG32UI format on Vulkan.
@@ -202,6 +207,10 @@ struct FrameSlot {
     std::unique_ptr<RenderBuffer> hd_staging;
     std::unique_ptr<RenderTexture> hd_layers;
     int hd_width = 0;
+    // What hd_layers holds, and what hd_staging has for it (NdsGpu2dHdFrame
+    // serial); staged = the copy is still to be recorded.
+    uint64_t hd_serial = 0, hd_staged_serial = 0;
+    bool hd_staged = false;
     std::unique_ptr<RenderDescriptorSet> compose_set;
     std::unique_ptr<RenderDescriptorSet> ui_set;  // the title's 3D UI, same layout
     std::unique_ptr<RenderDescriptorSet> raster_set;  // for `raster`, same layout
@@ -1053,10 +1062,17 @@ void record_blit(FrameSlot& slot, Image image, const NdsPresentRect& rect,
                 fb_width, fb_height, clip);
 }
 
-// Interleaves the two HD layer surfaces into this slot's staging texture.
+// Interleaves the two HD layer surfaces into this slot's staging texture,
+// unless its texture has them already: the 2D changes far less often than the
+// 3D, and the copy is 1 MB for the CPU and again for the GPU.
 bool stage_hd(FrameSlot& slot, const NdsGpu2dHdFrame& hd) {
     const int width = hd.width;
+    slot.hd_staged = false;
+    if (slot.hd_layers && slot.hd_width == width && hd.serial != 0 &&
+        slot.hd_serial == hd.serial)
+        return true;
     if (slot.hd_width != width || !slot.hd_layers) {
+        slot.hd_serial = 0;
         slot.hd_layers = g_backend.device->createTexture(
             RenderTextureDesc::Texture2D(uint32_t(width), kHeight, 1, kHdFormat));
         if (!slot.hd_layers) {
@@ -1081,10 +1097,15 @@ bool stage_hd(FrameSlot& slot, const NdsGpu2dHdFrame& hd) {
         }
     }
     slot.hd_staging->unmap();
+    slot.hd_staged = true;
+    slot.hd_staged_serial = hd.serial;
     return true;
 }
 
 void record_hd_upload(FrameSlot& slot) {
+    if (!slot.hd_staged) return;
+    slot.hd_staged = false;
+    slot.hd_serial = slot.hd_staged_serial;
     RenderCommandList& commands = *slot.commands;
     RenderTexture* texture = slot.hd_layers.get();
     commands.barriers(RenderBarrierStage::COPY,
@@ -1142,6 +1163,28 @@ ComposeConstants compose_constants(const NdsGpu2dHdFrame& hd, int width) {
     return constants;
 }
 
+// What PSMain would otherwise work out for every pixel. The sizes are set.
+void compose_frame_constants(ComposeConstants& c) {
+    const float surface[2] = {float(c.surface_width), float(c.surface_height)};
+    const float view[2] = {float(std::max(c.output_view_width, c.surface_width)),
+                           float(std::max(c.output_height, c.surface_height))};
+    for (int i = 0; i < 2; ++i) {
+        c.band_scale[i] = view[i];
+        c.band_offset[i] = (view[i] - surface[i]) * 0.5f;
+    }
+    c.raster_size[0] = float(c.raster_width);
+    c.raster_size[1] = float(c.raster_height);
+    // The 3D layer's scroll: 9 bits, signed.
+    const float ratio = c.raster_size[0] / float(std::max(c.output_width, 1u));
+    const int xpos = int(c.render_xpos);
+    const int shift = (xpos & 0x100) ? std::min(int(c.output_width), 512 - xpos) : -xpos;
+    c.shift_3d = int32_t(std::nearbyint(float(shift) * ratio));
+    c.place_3d = (c.priority_3d << 8) | c.order_3d;
+    const uint32_t bright = c.master_bright >> 14;
+    c.quick = c.capture == 0u && bright != 1u && bright != 2u;
+    c.brightens = (c.bldcnt & 0x81u) == 0x81u ? 128u : 0u;
+}
+
 // The 3D an HD composite takes: the raster, or its resampled copy.
 struct Raster3d {
     RenderTexture* texture;
@@ -1169,6 +1212,7 @@ void record_compose(FrameSlot& slot, const Raster3d& raster, const NdsGpu2dHdFra
     constants.surface_height = kHeight;
     constants.raster_width = raster.w;
     constants.raster_height = raster.h;
+    compose_frame_constants(constants);
     commands.setGraphicsPushConstants(0, &constants, 0, sizeof(constants));
     commands.drawInstanced(3, 1, 0, 0);
 }

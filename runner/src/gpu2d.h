@@ -183,6 +183,8 @@ struct NdsGpu2dHdFrame {
     uint16_t view_width;
     uint32_t backdrop;
     uint32_t backdrop_meta;
+    // The surfaces' content: the same number, the same pixels. 0 = unknown.
+    uint64_t serial;
 };
 // Enabled only while internal resolution > 1. Emission costs an extra pair of
 // stores per pixel in the adaptive loop, so it stays off at 1x.

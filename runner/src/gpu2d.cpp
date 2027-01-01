@@ -3764,6 +3764,7 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
             static_cast<uint16_t>(output_width), g_frame_3d_view_width[g_front]);
         g_hd_frame.backdrop = backdrop.color;
         g_hd_frame.backdrop_meta = hd_meta(backdrop, 0x3Fu);
+        g_hd_frame.serial = g_composite_serial[screen & 1];
         g_hd_frame_valid = true;
         ++g_hd_frames;
     }

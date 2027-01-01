@@ -84,9 +84,24 @@ bool NdsGxQueue::begin() {
     return true;
 }
 
+namespace {
+// The commands follow() does something for. Most words are vertices, colours
+// and texture coordinates, which change nothing kept here.
+constexpr bool followed(uint32_t command) {
+    return (command >= 0x10u && command <= 0x1Cu) || command == 0x29u ||
+           command == 0x40u || command == 0x60u ||
+           (command >= 0x70u && command <= 0x72u);
+}
+}  // namespace
+
 // GPU3D::ExecuteEntry's collecting of parameters.
-void NdsGxQueue::entry(uint32_t command, uint32_t value) {
+inline void NdsGxQueue::entry(uint32_t command, uint32_t value) {
     const uint32_t wanted = melonDS::GPU3D::CommandParamCounts()[command];
+    if (!followed(command)) {
+        // Only the count: a command can be cut in two by the end of a block.
+        if (wanted > 1u && ++param_count_ >= wanted) param_count_ = 0u;
+        return;
+    }
     if (wanted <= 1u) {
         follow(command, &value);
         return;

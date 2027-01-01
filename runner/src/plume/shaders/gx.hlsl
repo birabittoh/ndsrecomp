@@ -25,14 +25,17 @@ struct GxConfig {
     uint alphaRef;       // RenderAlphaRef, 0..31
     uint4 toon[4];       // 32 BGR555 toon/highlight colours, two to a word
     uint4 edge[2];       // 8 BGR555 edge colours
-    uint4 fogDensity[3]; // the 34 entry density table, 0..127, four to a word
+    uint4 fogDensity[4]; // entries 0..31 of the density table, 0..127, each
+                         // with the next one in the byte above: two to a word
     uint fogColor;       // RenderFogColor (BGR555 | alpha << 16)
     uint fogOffset;      // RenderFogOffset, already * 0x200
     uint fogShift;
     uint edgeDistance;   // outline width in raster pixels, at least 1
     uint clearPolyId;    // the clear plane's, for the screen border
     uint clearDepth;     // 24 bit
-    uint2 pad;
+    uint fogLast;        // entry 32
+    uint pad;
+    float4 fogTo;        // fogColor as the final pass mixes it: RGB6, alpha5
     // Texture pages (Plume3D.cpp kPageTexRows): per page, the texture byte
     // range (x lo, y size) and palette entry range (z lo, w size) it holds.
     uint4 texPages[32];
@@ -51,11 +54,13 @@ uint PickTable(uint4 a, uint4 b, uint4 c, uint4 d, uint i) {
     return (i & 1u) != 0u ? pair.y : pair.x;
 }
 
-uint FogDensity(uint index) {
-    const uint4 last = uint4(config.fogDensity[2].x, 0u, 0u, 0u);
-    const uint word = PickTable(config.fogDensity[0], config.fogDensity[1], last, last,
-                                index >> 2);
-    return (word >> ((index & 3u) * 8u)) & 255u;
+// Entry `index` in x, the next one in y.
+float2 FogDensities(uint index) {
+    if (index >= 32u) return float2(float(config.fogLast), 0.0);   // y has no part
+    const uint word = PickTable(config.fogDensity[0], config.fogDensity[1],
+                                config.fogDensity[2], config.fogDensity[3], index >> 1);
+    const uint pair = (index & 1u) != 0u ? word >> 16 : word;
+    return float2(float(pair & 255u), float((pair >> 8) & 255u));
 }
 
 uint EdgeColor(uint index) {
@@ -476,9 +481,12 @@ uint3 Rgb6(uint c) {
 
 float4 PSFinal(FullscreenOutput input) : SV_Target {
     const int2 p = int2(input.position.xy);
-    const uint4 bytes = uint4(round(saturate(colorBuffer.Load(int3(p, 0))) * 255.0));
-    uint3 rgb = bytes.rgb >> 2u;
-    uint alpha = bytes.a >> 3u;
+    // Whole numbers all along, kept as floats: each conversion to an integer
+    // and back costs the Switch as much as several multiplications. This is
+    // the byte >> 2, and >> 3 for alpha; the fraction only settles rounding.
+    const float4 color = colorBuffer.Load(int3(p, 0));
+    float3 rgb = floor(color.rgb * 63.75 + 0.125);
+    float alpha = floor(color.a * 31.875 + 0.0625);
     // Fetched only where they are looked at: most pixels need neither.
     const bool edges = (config.dispCnt & (1u << 5)) != 0u;
     const bool fog = (config.dispCnt & (1u << 7)) != 0u;
@@ -498,9 +506,9 @@ float4 PSFinal(FullscreenOutput input) : SV_Target {
             EdgeAgainst(p + int2(d, 0), polyid, depth) ||
             EdgeAgainst(p + int2(0, -d), polyid, depth) ||
             EdgeAgainst(p + int2(0, d), polyid, depth)) {
-            const uint3 line_color = Rgb6(EdgeColor(polyid >> 3));
+            const float3 line_color = float3(Rgb6(EdgeColor(polyid >> 3)));
             // Antialiasing breaks the edge pixel's coverage to half.
-            rgb = (config.dispCnt & (1u << 4)) != 0u ? (rgb + line_color + 1u) >> 1 : line_color;
+            rgb = (config.dispCnt & (1u << 4)) != 0u ? floor((rgb + line_color + 1.0) * 0.5) : line_color;
         }
     }
 
@@ -512,17 +520,17 @@ float4 PSFinal(FullscreenOutput input) : SV_Target {
             if (id >= 32u) id = 32u;
             else frac = z & 0x1FFFFu;
         }
-        // Whole numbers below 2^24, so exact as floats, which multiply faster.
-        uint density = uint((float(FogDensity(id)) * float(0x20000u - frac) +
-                             float(FogDensity(id + 1u)) * float(frac)) / 131072.0);
-        if (density >= 127u) density = 128u;
-        const uint4 from = uint4(rgb, alpha);
-        const uint4 to = uint4(Rgb6(config.fogColor), (config.fogColor >> 16) & 0x1Fu);
-        const uint4 mixed = uint4((float4(to) * float(density) +
-                                   float4(from) * float(128u - density)) / 128.0);
+        // All below 2^24, so exact.
+        const float part = float(frac);
+        const float2 densities = FogDensities(id);
+        float density = floor((densities.x * (131072.0 - part) +
+                               densities.y * part) / 131072.0);
+        if (density >= 127.0) density = 128.0;
+        const float4 mixed = floor((config.fogTo * density +
+                                    float4(rgb, alpha) * (128.0 - density)) / 128.0);
         if ((config.dispCnt & (1u << 6)) == 0u) rgb = mixed.rgb;
         alpha = mixed.a;
     }
 
-    return float4(float3(rgb) / 63.0, float(alpha) / 31.0);
+    return float4(rgb / 63.0, alpha / 31.0);
 }

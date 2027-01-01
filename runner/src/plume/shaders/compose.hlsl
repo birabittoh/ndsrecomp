@@ -62,6 +62,14 @@ struct Constants {
     uint rasterHeight;
     float uiX, uiY, uiW, uiH;   // PSUi: where its picture is in the view, 0..1;
                                 // PSRaster: uiW, uiH = the output's size
+    // PSMain, the same for the whole picture (compose_frame_constants):
+    float2 bandScale;     // uv to the 2D surfaces' pixels
+    float2 bandOffset;
+    float2 rasterSize;    // rasterWidth, rasterHeight
+    int shift3d;          // renderXPos in raster pixels
+    uint place3d;         // priority3d << 8 | order3d
+    uint quick;           // neither a capture nor a brightness effect
+    uint brightens;       // the flag of a pixel BLDCNT brightens or darkens
 } constants;
 
 // The products as floats, exact for numbers this small: integer multiplication
@@ -140,34 +148,14 @@ uint3 ComposeLayers(Layer top, Layer below) {
 }
 
 float4 PSMain(VSOutput input) : SV_TARGET {
-    const uint nativeW = constants.surfaceWidth, nativeH = constants.surfaceHeight;
-    const uint hiW = constants.rasterWidth, hiH = constants.rasterHeight;
-    const float2 nativeSize = float2(nativeW, nativeH);
-    const float2 hiSize = float2(hiW, hiH);
-    const float viewH = float(max(constants.outputHeight, nativeH));
-    const float viewW = float(max(constants.outputViewWidth, nativeW));
-    const float bandY = input.uv.y * viewH - (viewH - float(nativeH)) * 0.5;
-    const float bandX = input.uv.x * viewW - (viewW - float(nativeW)) * 0.5;
-    const bool inBand = bandY >= 0.0 && bandY < float(nativeH) &&
-                        bandX >= 0.0 && bandX < float(nativeW);
-    const int2 dst = int2(clamp(float2(bandX, bandY), 0.0, nativeSize - 1.0));
-    const int2 dstHi = int2(clamp(input.uv * hiSize, 0.0, hiSize - 1.0));
-
-    // Raster pixels per native pixel, horizontally.
-    const float ratio = hiSize.x / float(max(constants.outputWidth, 1u));
-    int sx = dstHi.x;
-    bool off = false;
-    const uint xpos = constants.renderXPos;
-    if (xpos != 0u) {
-        if ((xpos & 0x100u) != 0u) {
-            const int shift = int(round(float(min(int(constants.outputWidth), 512 - int(xpos))) * ratio));
-            off = dstHi.x < shift;
-            sx = dstHi.x - shift;
-        } else {
-            sx = dstHi.x + int(round(float(xpos) * ratio));
-            off = sx >= int(hiW);
-        }
-    }
+    // This runs for every pixel of the window: what is the same for all of
+    // them comes worked out (the Switch converts and divides slowly).
+    const int2 dst = int2(floor(input.uv * constants.bandScale - constants.bandOffset));
+    const bool inBand = uint(dst.x) < constants.surfaceWidth &&
+                        uint(dst.y) < constants.surfaceHeight;
+    const int2 dstHi = int2(input.uv * constants.rasterSize);
+    const int sx = dstHi.x - constants.shift3d;
+    const bool off = uint(sx) >= constants.rasterWidth;
 
     const uint4 layers = inBand
         ? texLayers.Load(int3(dst, 0))
@@ -182,16 +170,10 @@ float4 PSMain(VSOutput input) : SV_TARGET {
     // Most pixels: opaque 3D in front of both 2D layers with no brightness
     // effect. It hides them whatever the blending (Blend5 at full alpha), and
     // its RGB6 texel is already the byte the long way ends with.
-    [branch] if (show3d && constants.capture == 0u &&
-                 bm != 1u && bm != 2u && hi.a > 30.5 / 31.0) {
-        const uint priority = (topTexel.y >> 16) & 255u;
-        const uint order = (topTexel.y >> 24) & 255u;
-        const bool ahead = constants.priority3d < priority ||
-                           (constants.priority3d == priority && constants.order3d < order);
-        const bool brightness = (topTexel.y & 128u) != 0u && (constants.bldcnt & 1u) != 0u &&
-                                (constants.bldcnt & 0x80u) != 0u;
-        if (ahead && !brightness) return float4(hi.rgb, 1.0);
-    }
+    const uint topPlace = ((topTexel.y >> 8) & 0xFF00u) | (topTexel.y >> 24);
+    [branch] if (hi.a > 30.5 / 31.0 && constants.quick != 0u &&
+                 constants.place3d < topPlace && (topTexel.y & constants.brightens) == 0u)
+        return float4(hi.rgb, 1.0);
     Layer top = UnpackLayer(topTexel);
     Layer below = UnpackLayer(layers.zw);
     const bool effects = top.effects;

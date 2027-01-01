@@ -1174,6 +1174,17 @@ if(NDS_CORE_IPO)
     endforeach()
     target_link_options(nds_runner PRIVATE -flto=2)
 endif()
+option(NDS_CXX_LTO
+    "GCC: link-time optimization of the runner's own C++ (the C can have another compiler)"
+    OFF)
+if(NDS_CXX_LTO)
+    if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR NDS_CORE_IPO)
+        message(FATAL_ERROR "NDS_CXX_LTO needs g++, and NDS_CORE_IPO off")
+    endif()
+    target_compile_options(nds_runner PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-flto=auto>")
+    target_link_options(nds_runner PRIVATE -flto=4 -O3)
+endif()
 if(NOT NDS_PGO_MODE STREQUAL "OFF")
     if(MSVC)
         message(FATAL_ERROR "NDS_PGO_MODE currently supports GCC/MinGW only")
