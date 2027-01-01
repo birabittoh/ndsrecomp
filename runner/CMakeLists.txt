@@ -1136,7 +1136,11 @@ endif()
 if(NDS_RUNNER_THINLTO)
     target_compile_options(nds_runner PRIVATE
         "$<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>")
-    target_link_options(nds_runner PRIVATE -flto=thin -Wl,--thinlto-jobs=8)
+    target_link_options(nds_runner PRIVATE -flto=thin)
+    # Windows links with lld already, and Apple's linker does it too.
+    if(UNIX AND NOT APPLE)
+        target_link_options(nds_runner PRIVATE -fuse-ld=lld -Wl,--thinlto-jobs=8)
+    endif()
 endif()
 if(NDS_CLANG_PROFILE_LIST)
     foreach(_target IN ITEMS nds_runner nds_banks)
