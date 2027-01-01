@@ -25,6 +25,14 @@ inline bool nds_gpu_times_on() {
 class NdsGpuStamps {
 public:
     static constexpr uint32_t kMax = 4;
+    // The Switch driver we link (mesa-switch 0ff52079) reports a period of 1 ns,
+    // but the Tegra X1 timer runs at 19.2 MHz against a 31.25 MHz reference.
+    // mesa-switch 7b1eb231 corrects it: back to 1 once the driver has that.
+#if defined(__SWITCH__)
+    static constexpr double kScale = 31.25 / 19.2;
+#else
+    static constexpr double kScale = 1.0;
+#endif
 
     void begin(plume::RenderDevice& device, plume::RenderCommandList& commands) {
         count_ = 0;
@@ -51,7 +59,7 @@ public:
         pool_->queryResults();
         const uint64_t* ns = pool_->getResults();
         for (uint32_t i = 0; i < passes; ++i)
-            ms[i] = ns[i + 1] > ns[i] ? double(ns[i + 1] - ns[i]) / 1e6 : 0.0;
+            ms[i] = ns[i + 1] > ns[i] ? double(ns[i + 1] - ns[i]) * kScale / 1e6 : 0.0;
         return passes;
     }
 

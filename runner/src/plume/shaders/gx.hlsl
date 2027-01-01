@@ -277,6 +277,18 @@ float4 DecodedLookup(float2 st, uint3 attr) {
     return texDecoded.Load(int3(WrapST(int4(int2(st), tw, th), texparam >> 16), 0));
 }
 
+// The colour of a polygon of the most common kind (Plume3D.cpp kPlain): a 16
+// colour texture, not in a texture page, modulated.
+float4 PlainColor(VSOutput input) {
+    const int texparam = int(input.attr.y);
+    gWidthShift = 3u + uint((texparam >> 20) & 0x7);
+    const int4 full = int4(int2(input.texcoord), int(8) << ((texparam >> 20) & 0x7),
+                           int(8) << ((texparam >> 23) & 0x7));
+    const float alpha0 = (texparam & (1 << 29)) != 0 ? 0.0 : 1.0;
+    return input.color * FetchI4(int2((texparam & 0xFFFF) << 3, int(input.attr.z)), full,
+                                 texparam >> 16, alpha0);
+}
+
 float4 FinalColor(VSOutput input, bool decoded) {
     float4 vcol = input.color;
     const int polyattr = int(input.attr.x);
@@ -334,12 +346,17 @@ bool OnOutline(float3 edge) {
     return any(edge <= 0.0) || any(edge * edge < grad2 * (width * width));
 }
 
-PSOutput Opaque(VSOutput input, float depth, bool decoded) {
+// `solid`: no pixel of the polygon can be a hole. Without the discard the GPU
+// tests depth before shading, and skips what is already covered.
+PSOutput Opaque(VSOutput input, float depth, bool decoded, bool plain = false,
+                bool solid = false) {
     // Only edge marking reads it.
     bool outline = false;
     if ((config.dispCnt & (1u << 5)) != 0u) outline = OnOutline(input.edge);
-    const float4 col = FinalColor(input, decoded);
-    if (col.a < 30.5 / 31.0 || AlphaTested(col.a)) discard;
+    float4 col;
+    if (plain) col = PlainColor(input);
+    else col = FinalColor(input, decoded);
+    if (!solid && (col.a < 30.5 / 31.0 || AlphaTested(col.a))) discard;
     PSOutput output;
     output.color = col;
     output.attr = float4(float((input.attr.x >> 24) & 0x3Fu) / 63.0, outline ? 1.0 : 0.0,
@@ -356,8 +373,10 @@ PSOutput Opaque(VSOutput input, float depth, bool decoded) {
     return output;
 }
 
-PSOutput Translucent(VSOutput input, float depth, bool decoded) {
-    const float4 col = FinalColor(input, decoded);
+PSOutput Translucent(VSOutput input, float depth, bool decoded, bool plain = false) {
+    float4 col;
+    if (plain) col = PlainColor(input);
+    else col = FinalColor(input, decoded);
     if (col.a < 0.5 / 31.0 || col.a >= 30.5 / 31.0 || AlphaTested(col.a)) discard;
     PSOutput output;
     output.color = col;
@@ -391,6 +410,19 @@ PSOutput PSShadowZ(VSOutput input) { return ShadowMask(input, input.position.z);
 PSOutputW PSOpaqueW(VSOutput input) { return WithDepth(Opaque(input, input.z, false), input.z); }
 PSOutputW PSTransW(VSOutput input) { return WithDepth(Translucent(input, input.z, false), input.z); }
 PSOutputW PSShadowW(VSOutput input) { return WithDepth(ShadowMask(input, input.z), input.z); }
+
+PSOutput PSOpaqueZPlain(VSOutput input) {
+    return Opaque(input, input.position.z, false, true);
+}
+PSOutput PSOpaqueZSolid(VSOutput input) {
+    return Opaque(input, input.position.z, false, false, true);
+}
+PSOutput PSOpaqueZPlainSolid(VSOutput input) {
+    return Opaque(input, input.position.z, false, true, true);
+}
+PSOutput PSTransZPlain(VSOutput input) {
+    return Translucent(input, input.position.z, false, true);
+}
 
 PSOutput PSOpaqueZDecoded(VSOutput input) { return Opaque(input, input.position.z, true); }
 PSOutput PSTransZDecoded(VSOutput input) { return Translucent(input, input.position.z, true); }

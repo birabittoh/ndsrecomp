@@ -2901,7 +2901,11 @@ int main(int argc, char** argv) {
         // rejected); queries, rings, and touch/keys injection are live.
         debug_set_reset_fn(boot);
         nds_frontend_set_reset(boot);
+#if !defined(__SWITCH__)
+        // (On the console nobody can reach it, and its accept() fails at once
+        // while there is no network, so the thread would spin.)
         debug_pump_start(port);
+#endif
         std::fprintf(stderr, "[run] interactive SDL mode from reset\n");
         const int rc = nds_run_interactive_frontend(frontend_options);
         debug_pump_stop();

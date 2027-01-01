@@ -522,6 +522,7 @@ void stop_threads() {
 #endif
     nds_wifi3d_detach();
     nds_gpu3d_set_geometry_thread(false);
+    nds_gpu3d_set_interpolation_thread(false);
     nds_gpu3d_set_threaded(false);
     nds_gpu2d_shutdown_workers();
     nds_spu_set_threaded(false);

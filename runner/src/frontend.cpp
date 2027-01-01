@@ -4060,7 +4060,10 @@ bool apply_performance_governor_stage(
 // presents the prior completed slot, then joins before consuming/reusing either
 // slot or touching live simulation. No CPU images grow with internal scale.
 struct OwnedPresentationFrame {
-    std::vector<uint32_t> pixels[2], native_top, hd_top, hd_below, objects, raster;
+    std::vector<uint32_t> pixels[2], native_top, objects, raster;
+    std::shared_ptr<NdsGpu2dHdSurfaces> hd_surfaces;
+    // Of the copies in pixels and fixed_base/fixed_layer; 0 = not known.
+    uint64_t pixel_serial[2]{}, fixed_serial{};
     std::vector<uint32_t> fixed_base, fixed_layer;
     std::vector<int16_t> pcm;
     NdsComputePresentationFrame gl{};
@@ -4090,20 +4093,27 @@ struct OwnedPresentationFrame {
         widths[0]=widths[1]=256;
         nds_gpu2d_invalidate_hd_frame();
         direct=nds_gpu2d_direct_present_frame_active();
+        uint64_t serial[2]{};
         const auto start=SDL_GetPerformanceCounter();
         const bool native_hd=gl_top && nds_gpu3d_internal_scale()>1u &&
                              nds_gpu3d_output_width()==256u;
         const bool fixed_layers=nds_gpu2d_fixed_layers_requested();
         if (((options.adaptive_screens & NDS_ADAPTIVE_TOP) ||
              ((native_hd || fixed_layers) && screen == 0)) && !direct)
-            top=nds_gpu2d_adaptive_framebuffer(0,&widths[0]);
+            top=nds_gpu2d_adaptive_framebuffer(0,&widths[0]), serial[0]=nds_gpu2d_adaptive_serial(0);
         else if (direct) widths[0]=nds_gpu3d_output_width();
         if ((options.adaptive_screens & NDS_ADAPTIVE_BOTTOM) ||
             ((native_hd || fixed_layers) && screen == 1))
-            bottom=nds_gpu2d_adaptive_framebuffer(1,&widths[1]);
+            bottom=nds_gpu2d_adaptive_framebuffer(1,&widths[1]), serial[1]=nds_gpu2d_adaptive_serial(1);
         adaptive_ticks=SDL_GetPerformanceCounter()-start;
-        pixels[0].assign(top,top+(direct ? 256u : widths[0])*192u);
-        pixels[1].assign(bottom,bottom+widths[1]*192u);
+        // An image this slot has already is not copied again.
+        const auto keep=[&](int s,const uint32_t* image,size_t count) {
+            if (!serial[s] || serial[s]!=pixel_serial[s] || pixels[s].size()!=count)
+                pixels[s].assign(image,image+count);
+            pixel_serial[s]=serial[s];
+        };
+        keep(0,top,(direct ? 256u : widths[0])*192u);
+        keep(1,bottom,widths[1]*192u);
         for (int s=0; s<2; ++s) {
             view_heights[s]=nds_gpu2d_presented_view_height(s);
             view_widths[s]=nds_gpu2d_presented_view_width(s,widths[s]);
@@ -4111,9 +4121,19 @@ struct OwnedPresentationFrame {
         has_fixed=!direct && nds_gpu2d_fixed_layers_frame(&fixed);
         if (has_fixed) {
             const size_t base_count=size_t(widths[screen & 1])*192u;
-            fixed_base.assign(fixed.base,fixed.base+base_count);
-            fixed_layer.assign(fixed.layer,fixed.layer+256u*192u);
-            fixed.base=fixed_base.data(); fixed.layer=fixed_layer.data();
+            const bool same=fixed.serial && fixed.serial==fixed_serial;
+            // Usually the very image copied into pixels above.
+            if (fixed.base==(screen&1 ? bottom : top)) {
+                fixed.base=pixels[screen&1].data();
+                if (!same) fixed_base.clear();
+            } else {
+                if (!same || fixed_base.size()!=base_count)
+                    fixed_base.assign(fixed.base,fixed.base+base_count);
+                fixed.base=fixed_base.data();
+            }
+            if (!same) fixed_layer.assign(fixed.layer,fixed.layer+256u*192u);
+            fixed.layer=fixed_layer.data();
+            fixed_serial=fixed.serial;
         }
         gl.has_direct=nds_gpu2d_direct_frame(&gl.direct);
         if (gl.has_direct) {
@@ -4125,7 +4145,7 @@ struct OwnedPresentationFrame {
                 gl.direct.raster_params=raster.data();
             }
         }
-        gl.has_hd=nds_gpu2d_hd_frame_take(&gl.hd,&hd_top,&hd_below);
+        gl.has_hd=nds_gpu2d_hd_frame_take(&gl.hd,&hd_surfaces);
         gl.native_texture=nds_gpu3d_compute_output_texture();
         gl.hires_texture=nds_gpu3d_compute_output_texture_hires();
         gl.scale=nds_gpu3d_internal_scale();
@@ -6701,6 +6721,10 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // And for the 3D engine's commands (NDS_GEOMETRY_THREAD=0).
         const char* gx_thread=std::getenv("NDS_GEOMETRY_THREAD");
         if (!gx_thread || std::strcmp(gx_thread,"0")!=0) nds_gpu3d_set_geometry_thread(true);
+        // And for 3D smoothing's images (NDS_INTERP_THREAD=0).
+        const char* interp_thread=std::getenv("NDS_INTERP_THREAD");
+        if (!interp_thread || std::strcmp(interp_thread,"0")!=0)
+            nds_gpu3d_set_interpolation_thread(true);
     } else if (handoff_forced) {
         std::fprintf(stderr,"[sdl] CPU/render handoff unavailable for selected title/renderer/features; serial fallback\n");
     }
@@ -8604,6 +8628,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 continue;
             }
             presented=&owned_frames[completed_slot];
+            // The 3D of the frame about to be shown, with the next one already
+            // being emulated: a halfway image may not be ready yet.
+            cpu_handoff->RunPosted();
             if (!presented->valid) {
                 compute_failed=!presented->powered_off; running=false; break;
             }
@@ -9065,7 +9092,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
         if (cpu_handoff) {
             if (producer_pending) {
-                try { cpu_handoff->Join(); }
+                try { cpu_handoff->Join(true); }
                 catch (const std::exception& e) {
                     std::fprintf(stderr,"[sdl] CPU producer failed: %s\n",e.what());
                     compute_failed=true; running=false; break;

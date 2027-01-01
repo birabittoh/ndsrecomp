@@ -196,6 +196,9 @@ bool nds_gpu3d_instant_geometry();
 // With instant geometry, runs the engine's commands on a thread of their own
 // (gpu3d_queue.h). Emulation stopped.
 void nds_gpu3d_set_geometry_thread(bool enabled);
+// Makes 3D smoothing's halfway images on a thread of their own
+// (gpu3d_interp.h).
+void nds_gpu3d_set_interpolation_thread(bool enabled);
 // Emulation thread, before another one looks at the engine: runs what is left.
 void nds_gpu3d_finish_geometry();
 // GXFIFO words straight from host memory, for instant geometry only. Returns

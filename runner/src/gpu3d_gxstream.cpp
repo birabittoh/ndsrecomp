@@ -4,7 +4,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <unordered_map>
 
 #include "NDS.h"
 
@@ -35,7 +34,7 @@ bool is_soft(uint8_t op) {
 
 // Whether parameter `i` of a matrix command is a translation, which has no
 // natural scale, rather than a rotation, scale or projection entry.
-bool is_translation(uint8_t op, uint32_t i) {
+constexpr bool is_translation(uint8_t op, uint32_t i) {
     switch (op) {
         case 0x16: case 0x18: return i >= 12 && i <= 14;
         case 0x17: case 0x19: return i >= 9;
@@ -55,6 +54,11 @@ bool plausible(int32_t a, int32_t b, bool translation) {
 }
 
 int32_t blend(int32_t a, int32_t b, float t) {
+    if (t == 0.5f) {
+        // Exactly what the line below gives, halves rounded away from zero.
+        const int64_t d = int64_t(b) - int64_t(a);
+        return static_cast<int32_t>(int64_t(a) + (d + (d > 0 ? 1 : d < 0 ? -1 : 0)) / 2);
+    }
     return static_cast<int32_t>(
         int64_t(a) + std::llround(double(int64_t(b) - int64_t(a)) * double(t)));
 }
@@ -77,12 +81,7 @@ Layout layout_of(uint8_t op) {
     return l;
 }
 
-// A 3x3 block as rotation times a scale per row (local axis), which is what
-// a model's bones, a camera and a scaled model are made of.
-struct Pose {
-    double q[4] = {};  // unit quaternion w, x, y, z
-    double scale[3] = {};
-};
+using Pose = NdsGxPose;
 
 bool decompose(const int32_t* m, const Layout& l, Pose* out) {
     double u[3][3];
@@ -189,43 +188,121 @@ void write_pose(const Pose& a, const Pose& b, double t, const Layout& l, int32_t
     }
 }
 
+// How a matrix command's `kCount` parameters are judged: a 3x3 block, if it
+// has one, and the entries beside it. Known to the compiler, so that the loops
+// below come out straight: a blend compares thousands of look-alikes.
+template <uint8_t kOp> struct Command {
+    static constexpr uint32_t kCount = kOp == 0x16 || kOp == 0x18   ? 16
+                                       : kOp == 0x17 || kOp == 0x19 ? 12
+                                       : kOp == 0x1A                ? 9
+                                                                    : 3;
+    static constexpr bool kBlock = kOp <= 0x1A;
+    static constexpr uint32_t kStride = kCount == 16 ? 4 : 3;
+    static constexpr bool in_block(uint32_t e) {
+        return kBlock && e / kStride < 3 && e % kStride < 3;
+    }
+};
+
+// Whether two 3x3 blocks are so close that the answer is known without their
+// poses: one thing that hardly turned, blended linearly. The rows differ by
+// under 3% of the shortest one's length (1.7 degrees at most, where a turn
+// starts at 3.6), and no entry by more than plausible() always takes.
+template <uint32_t kStride>
+bool hardly_moved(const int32_t* a, const int32_t* b) {
+    // Two's complement differences: one that wraps is refused with the large.
+    uint32_t large = 0;
+    int32_t moved = 0;
+    double shortest = 1e300;
+    for (uint32_t r = 0; r < 3; ++r) {
+        const int32_t* ra = a + r * kStride;
+        const int32_t* rb = b + r * kStride;
+        for (uint32_t c = 0; c < 3; ++c)
+            large |= uint32_t(rb[c]) - uint32_t(ra[c]) + 0x800u;
+    }
+    // Every difference in [-0x800, 0x800).
+    if (large >= 0x1000u) return false;
+    for (uint32_t r = 0; r < 3; ++r) {
+        const int32_t* ra = a + r * kStride;
+        const int32_t* rb = b + r * kStride;
+        double la = 0, lb = 0;
+        for (uint32_t c = 0; c < 3; ++c) {
+            const int32_t d = rb[c] - ra[c];
+            moved += d * d;
+            la += double(ra[c]) * double(ra[c]);
+            lb += double(rb[c]) * double(rb[c]);
+        }
+        shortest = std::min(shortest, std::min(la, lb));
+    }
+    return double(moved) <= 0.0009 * shortest;
+}
+
+const Pose& pose_of(const int32_t* m, const Layout& l, Pose* pose) {
+    if (pose->state == Pose::Unknown)
+        pose->state = decompose(m, l, pose) ? Pose::Posed : Pose::Not;
+    return *pose;
+}
+
 // The parameters of one matrix command `t` of the way from a to b, or false
 // when the two are not one thing moving. `out` may be null (check only) and
-// may alias b.
+// may alias b. `pose_a`, `pose_b`: their poses, worked out when first needed.
 //
 // The 3x3 part of a load or multiply is blended as rotation (slerp) and
 // scale, so a fast-turning bone neither shrinks halfway nor is refused;
 // anything else (projections, sheared matrices, the rest of the entries) is
 // blended linearly and judged per entry.
-bool blend_command(uint8_t op, const int32_t* a, const int32_t* b, uint32_t n, float t,
-                   int32_t* out) {
-    const Layout l = layout_of(op);
-    Pose pa, pb;
-    bool posed = l.stride && n >= uint32_t(l.rows[2] + 3) && decompose(a, l, &pa) &&
-                 decompose(b, l, &pb);
-    if (posed && !plausible_poses(pa, pb)) return false;
+template <uint8_t kOp>
+bool blend_as(const int32_t* a, const int32_t* b, float t, int32_t* out, Pose* pose_a,
+              Pose* pose_b) {
+    using C = Command<kOp>;
+    // The cheap entries first: most look-alikes differ in where they are.
+    bool refused = false;
+    for (uint32_t e = 0; e < C::kCount; ++e)
+        if (!C::in_block(e)) refused |= !plausible(a[e], b[e], is_translation(kOp, e));
+    if (refused) return false;
     // Under about 3.6 degrees, linear blending shrinks nothing visible and,
     // unlike rebuilding the rotation, keeps a still matrix exactly as it is.
     bool turning = false;
-    if (posed) {
-        double dot = 0;
-        for (int i = 0; i < 4; ++i) dot += pa.q[i] * pb.q[i];
-        turning = std::fabs(dot) <= 0.9995;
+    const Layout l = layout_of(kOp);
+    if constexpr (C::kBlock) {
+        if (!hardly_moved<C::kStride>(a, b)) {
+            const Pose& pa = pose_of(a, l, pose_a);
+            const Pose& pb = pose_of(b, l, pose_b);
+            if (pa.state == Pose::Posed && pb.state == Pose::Posed) {
+                if (!plausible_poses(pa, pb)) return false;
+                double dot = 0;
+                for (int i = 0; i < 4; ++i) dot += pa.q[i] * pb.q[i];
+                turning = std::fabs(dot) <= 0.9995;
+            } else {
+                for (uint32_t e = 0; e < C::kCount; ++e)
+                    if (C::in_block(e)) refused |= !plausible(a[e], b[e], false);
+                if (refused) return false;
+            }
+        }
     }
-    auto in_pose = [&](uint32_t e) {
-        if (!posed) return false;
-        for (int r = 0; r < 3; ++r)
-            if (e >= uint32_t(l.rows[r]) && e < uint32_t(l.rows[r] + 3)) return true;
-        return false;
-    };
-    for (uint32_t e = 0; e < n; ++e)
-        if (!in_pose(e) && !plausible(a[e], b[e], is_translation(op, e))) return false;
     if (!out) return true;
     int32_t rotated[16];
-    if (turning) write_pose(pa, pb, t, l, rotated);
-    for (uint32_t e = 0; e < n; ++e)
-        out[e] = turning && in_pose(e) ? rotated[e] : blend(a[e], b[e], t);
+    if (turning) write_pose(*pose_a, *pose_b, t, l, rotated);
+    for (uint32_t e = 0; e < C::kCount; ++e)
+        out[e] = turning && C::in_block(e) ? rotated[e] : blend(a[e], b[e], t);
     return true;
+}
+
+// For is_blended(op); `n` parameters, all of them unless the stream is broken.
+bool blend_command(uint8_t op, const int32_t* a, const int32_t* b, uint32_t n, float t,
+                   int32_t* out, Pose* pose_a, Pose* pose_b) {
+    const auto as = [&]<uint8_t kOp>() {
+        return n == Command<kOp>::kCount && blend_as<kOp>(a, b, t, out, pose_a, pose_b);
+    };
+    switch (op) {
+        case 0x16: return as.template operator()<0x16>();
+        case 0x17: return as.template operator()<0x17>();
+        case 0x18: return as.template operator()<0x18>();
+        case 0x19: return as.template operator()<0x19>();
+        case 0x1A: return as.template operator()<0x1A>();
+        case 0x1B: return as.template operator()<0x1B>();
+        case 0x1C: return as.template operator()<0x1C>();
+        default: return false;
+    }
 }
 
 uint64_t mix(uint64_t hash, uint32_t value) {
@@ -234,11 +311,7 @@ uint64_t mix(uint64_t hash, uint32_t value) {
     return hash ^ (hash >> 31);
 }
 
-struct Unit {
-    uint32_t begin = 0, end = 0;  // command range
-    uint64_t signature = 0;
-    bool moving = false;          // has a blended command outside texture mode
-};
+using Unit = NdsGxUnit;
 
 // The matrix mode each command runs in.
 void matrix_modes(const NdsGxStream& s, std::vector<uint8_t>* modes) {
@@ -252,8 +325,9 @@ void matrix_modes(const NdsGxStream& s, std::vector<uint8_t>* modes) {
 }
 
 void split_units(const NdsGxStream& s, const std::vector<uint8_t>& modes,
-                 std::vector<Unit>* units) {
+                 std::vector<Unit>* units, std::vector<uint32_t>* matrices) {
     units->clear();
+    matrices->clear();
     for (size_t i = 0; i < s.size(); ++i) {
         const uint8_t op = s.ops[i];
         // The swap stands alone, so the last model's unit looks the same
@@ -263,6 +337,7 @@ void split_units(const NdsGxStream& s, const std::vector<uint8_t>& modes,
             if (!units->empty()) units->back().end = uint32_t(i);
             Unit unit;
             unit.begin = uint32_t(i);
+            unit.first_matrix = uint32_t(matrices->size());
             unit.signature = 1469598103934665603ull;
             units->push_back(unit);
         }
@@ -272,6 +347,8 @@ void split_units(const NdsGxStream& s, const std::vector<uint8_t>& modes,
         const uint32_t n = s.count(i);
         if (is_blended(op)) {
             if (modes[i] != 3) unit.moving = true;
+            matrices->push_back(uint32_t(i));
+            ++unit.matrices;
         } else if (op == 0x29) {
             // Polygon alpha fades; the rest says what is drawn.
             unit.signature = mix(unit.signature, p[0] & ~0x001F0000u);
@@ -282,22 +359,40 @@ void split_units(const NdsGxStream& s, const std::vector<uint8_t>& modes,
     if (!units->empty()) units->back().end = uint32_t(s.size());
 }
 
+NdsGxStreamIndex& index_of(const NdsGxStream& s) {
+    NdsGxStreamIndex& index = s.index;
+    if (index.valid) return index;
+    matrix_modes(s, &index.modes);
+    split_units(s, index.modes, &index.units, &index.matrices);
+    index.poses.assign(index.matrices.size(), Pose{});
+    index.moving.clear();
+    for (uint32_t i = 0; i < index.units.size(); ++i)
+        if (index.units[i].moving) index.moving.emplace_back(index.units[i].signature, i);
+    std::sort(index.moving.begin(), index.moving.end());
+    index.valid = true;
+    return index;
+}
+
 // The summed movement of the blended entries of two units with the same
 // signature, or -1 when they are not the same thing (or the signature hash
 // collided).
-int64_t unit_cost(const NdsGxStream& a, const Unit& ua, const std::vector<uint8_t>& modes_a,
-                  const NdsGxStream& b, const Unit& ub) {
-    if (ua.end - ua.begin != ub.end - ub.begin) return -1;
+int64_t unit_cost(const NdsGxStream& a, const Unit& ua, const NdsGxStream& b, const Unit& ub) {
+    // The same commands, and so as many parameters to each.
+    if (ua.end - ua.begin != ub.end - ub.begin ||
+        std::memcmp(&a.ops[ua.begin], &b.ops[ub.begin], ub.end - ub.begin) != 0)
+        return -1;
     int64_t cost = 0;
-    for (uint32_t k = 0; k < ub.end - ub.begin; ++k) {
-        const uint32_t i = ua.begin + k, j = ub.begin + k;
-        const uint8_t op = b.ops[j];
-        if (a.ops[i] != op || a.count(i) != b.count(j)) return -1;
-        if (!is_blended(op) || modes_a[i] == 3) continue;
+    for (uint32_t k = 0; k < ub.matrices; ++k) {
+        const uint32_t ma = ua.first_matrix + k, mb = ub.first_matrix + k;
+        const uint32_t i = a.index.matrices[ma], j = b.index.matrices[mb];
+        if (a.index.modes[i] == 3) continue;
         const auto* pa = reinterpret_cast<const int32_t*>(&a.params[a.first[i]]);
         const auto* pb = reinterpret_cast<const int32_t*>(&b.params[b.first[j]]);
-        if (!blend_command(op, pa, pb, b.count(j), 0.5f, nullptr)) return -1;
-        for (uint32_t e = 0; e < b.count(j); ++e)
+        const uint32_t n = b.count(j);
+        if (a.count(i) != n || !blend_command(b.ops[j], pa, pb, n, 0.5f, nullptr,
+                                              &a.index.poses[ma], &b.index.poses[mb]))
+            return -1;
+        for (uint32_t e = 0; e < n; ++e)
             cost += std::llabs(int64_t(pb[e]) - int64_t(pa[e]));
     }
     return cost;
@@ -306,8 +401,11 @@ int64_t unit_cost(const NdsGxStream& a, const Unit& ua, const std::vector<uint8_
 // A 4x4 matrix halfway, or b's own when the two are not one thing moving.
 void blend_matrix(const int32_t* a, const int32_t* b, float t, int32_t* out) {
     int32_t mid[16];
+    Pose pose_a, pose_b;
     // A 4x4 load (0x16) has the layout of a stored matrix.
-    if (blend_command(0x16, a, b, 16, t, mid)) std::copy_n(mid, 16, out);
+    if (std::memcmp(a, b, sizeof mid) != 0 &&
+        blend_command(0x16, a, b, 16, t, mid, &pose_a, &pose_b))
+        std::copy_n(mid, 16, out);
     else std::copy_n(b, 16, out);
 }
 
@@ -464,20 +562,37 @@ void NdsGxRecorder::detach(GPU3D& gpu3d) {
 
 void NdsGxRecorder::observe(void* self, uint32_t command, const uint32_t* params,
                             uint32_t count) {
-    NdsGxStream& s = static_cast<NdsGxRecorder*>(self)->recording_;
+    NdsGxRecorder& r = *static_cast<NdsGxRecorder*>(self);
+    NdsGxStream& s = *r.recording_;
     // Far past any real image; a game that never swaps must not grow this.
-    if (s.ops.size() >= (1u << 20)) return;
+    // And once complete it may be in use by another thread.
+    if (s.complete || s.ops.size() >= (1u << 20)) return;
     s.push(uint8_t(command), params, count);
-    if (command == 0x50) s.complete = true;
+    if (command != 0x50) return;
+    s.complete = true;
+    if (r.valid_ && r.completed_) r.completed_(r.completed_context_);
+}
+
+void NdsGxRecorder::restart(const GPU3D& gpu3d) {
+    recording_->clear();
+    nds_gx_capture_state(gpu3d, &recording_->start);
+    valid_ = true;
 }
 
 bool NdsGxRecorder::after_vblank(const GPU3D& gpu3d, bool flushed, NdsGxStream* out) {
     if (!attached_ || !flushed) return false;
-    const bool finished = valid_ && recording_.complete;
+    const bool finished = valid_ && recording_->complete;
+    if (finished) std::swap(*recording_, *out);
+    restart(gpu3d);
+    return finished;
+}
+
+bool NdsGxRecorder::after_vblank(const GPU3D& gpu3d, bool flushed,
+                                 std::unique_ptr<NdsGxStream>* out) {
+    if (!attached_ || !flushed) return false;
+    const bool finished = valid_ && recording_->complete;
     if (finished) std::swap(recording_, *out);
-    recording_.clear();
-    nds_gx_capture_state(gpu3d, &recording_.start);
-    valid_ = true;
+    restart(gpu3d);
     return finished;
 }
 
@@ -489,19 +604,12 @@ bool nds_gx_lerp_streams(const NdsGxStream& a, const NdsGxStream& b, float t,
     st = NdsGxLerpStats{};
     if (!a.complete || !b.complete || b.size() == 0) return false;
 
-    static thread_local std::vector<uint8_t> modes_a, modes_b;
-    static thread_local std::vector<Unit> units_a, units_b;
-    matrix_modes(a, &modes_a);
-    matrix_modes(b, &modes_b);
-    split_units(a, modes_a, &units_a);
-    split_units(b, modes_b, &units_b);
+    NdsGxStreamIndex& index_a = index_of(a);
+    NdsGxStreamIndex& index_b = index_of(b);
+    const std::vector<Unit>& units_a = index_a.units;
+    const std::vector<Unit>& units_b = index_b.units;
     st.units = units_b.size();
     st.commands = b.size();
-
-    std::unordered_map<uint64_t, std::vector<uint32_t>> by_signature;
-    by_signature.reserve(units_a.size());
-    for (uint32_t i = 0; i < units_a.size(); ++i)
-        if (units_a[i].moving) by_signature[units_a[i].signature].push_back(i);
 
     struct Candidate {
         int64_t cost;
@@ -519,12 +627,15 @@ bool nds_gx_lerp_streams(const NdsGxStream& a, const NdsGxStream& b, float t,
     for (uint32_t j = 0; j < units_b.size(); ++j) {
         if (!units_b[j].moving) continue;
         ++st.moving_units;
-        const auto found = by_signature.find(units_b[j].signature);
+        const uint64_t signature = units_b[j].signature;
+        auto found = std::lower_bound(index_a.moving.begin(), index_a.moving.end(),
+                                      std::make_pair(signature, 0u));
         if (report) (*report)[j].status = NdsGxUnitStatus::NoSignature;
-        if (found == by_signature.end()) continue;
+        if (found == index_a.moving.end() || found->first != signature) continue;
         bool any = false;
-        for (const uint32_t i : found->second) {
-            const int64_t cost = unit_cost(a, units_a[i], modes_a, b, units_b[j]);
+        for (; found != index_a.moving.end() && found->first == signature; ++found) {
+            const uint32_t i = found->second;
+            const int64_t cost = unit_cost(a, units_a[i], b, units_b[j]);
             if (cost >= 0) candidates.push_back({cost, j, i});
             any |= cost >= 0;
         }
@@ -553,22 +664,25 @@ bool nds_gx_lerp_streams(const NdsGxStream& a, const NdsGxStream& b, float t,
     // Below half, the two images are different scenes (a cut, a menu).
     if (st.moving_units > 0 && st.blended_units * 2 < st.moving_units) return false;
 
+    out->index.valid = false;
     out->ops = b.ops;
     out->first = b.first;
     out->params = b.params;
     out->complete = true;
     blend_state(a.start, b.start, t, &out->start);
-    for (uint32_t j = 0; j < units_b.size(); ++j) {
-        if (b_to_a[j] < 0) continue;
-        const Unit& ua = units_a[size_t(b_to_a[j])];
-        const Unit& ub = units_b[j];
-        for (uint32_t k = 0; k < ub.end - ub.begin; ++k) {
-            const uint32_t i = ua.begin + k, jj = ub.begin + k;
-            if (!is_blended(b.ops[jj]) || modes_b[jj] == 3) continue;
+    for (uint32_t u = 0; u < units_b.size(); ++u) {
+        if (b_to_a[u] < 0) continue;
+        const Unit& ua = units_a[size_t(b_to_a[u])];
+        const Unit& ub = units_b[u];
+        for (uint32_t k = 0; k < ub.matrices; ++k) {
+            const uint32_t ma = ua.first_matrix + k, mb = ub.first_matrix + k;
+            const uint32_t i = index_a.matrices[ma], j = index_b.matrices[mb];
+            if (index_b.modes[j] == 3) continue;
             const auto* pa = reinterpret_cast<const int32_t*>(&a.params[a.first[i]]);
-            auto* po = reinterpret_cast<int32_t*>(&out->params[b.first[jj]]);
+            auto* po = reinterpret_cast<int32_t*>(&out->params[b.first[j]]);
             // Checked by unit_cost; b's own values stay if it still refuses.
-            blend_command(b.ops[jj], pa, po, b.count(jj), t, po);
+            blend_command(b.ops[j], pa, po, b.count(j), t, po, &index_a.poses[ma],
+                          &index_b.poses[mb]);
         }
     }
     return true;
@@ -685,6 +799,7 @@ bool nds_gx_trace_read(FILE* file, NdsGxTraceImage* out) {
         !get(file, &commands) || !get(file, &params))
         return false;
     NdsGxStream& s = out->stream;
+    s.clear();
     s.ops.resize(commands);
     s.first.resize(commands);
     s.params.resize(params);

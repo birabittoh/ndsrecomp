@@ -58,5 +58,8 @@ void nds_switch_screen_size(int* width, int* height);
 void nds_switch_start_profiler();
 void nds_switch_stop_profiler();
 void nds_switch_place_emulation_thread();
+// Puts the calling thread before the other pthreads, for short work that the
+// drawing waits for.
+void nds_switch_raise_thread();
 // Threads made and not closed yet, the profiler and the main one left out.
 int nds_switch_live_threads();

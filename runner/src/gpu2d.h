@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 // ---- Threaded scanline rendering -----------------------------------------
@@ -96,6 +97,9 @@ bool nds_gpu2d_presented_both_blank();
 // Host-only adaptive presentation surface. Returns the native framebuffer
 // with width=256 when no enhanced surface is active for this physical LCD.
 const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width);
+// Of the image the last call for `screen` returned: two calls with the same
+// serial returned the same pixels. 0 when not known.
+uint64_t nds_gpu2d_adaptive_serial(int screen);
 // Title capability for repairing uncovered pixels at a cylindrical skybox
 // seam after the host widens the horizontal field of view.
 void nds_gpu2d_set_adaptive_skybox_fill(bool enabled);
@@ -193,10 +197,13 @@ bool nds_gpu2d_hd_frame(NdsGpu2dHdFrame* out);
 // Same snapshot without the consumption counter bump, for observers (the
 // presented-frame digest ring) that must not look like a presenter.
 bool nds_gpu2d_hd_frame_peek(NdsGpu2dHdFrame* out);
-// The same, and the caller keeps the surfaces: they trade places with `top`
-// and `below`, which the next frame is composed into. Once a frame.
-bool nds_gpu2d_hd_frame_take(NdsGpu2dHdFrame* out, std::vector<uint32_t>* top,
-                             std::vector<uint32_t>* below);
+// The same, and the caller shares the surfaces: nothing is composed into them
+// until it lets go. An unchanged frame hands out the same ones again.
+struct NdsGpu2dHdSurfaces {
+    std::vector<uint32_t> top, below;
+};
+bool nds_gpu2d_hd_frame_take(NdsGpu2dHdFrame* out,
+                             std::shared_ptr<NdsGpu2dHdSurfaces>* surfaces);
 // Main presenter consumed an already owned snapshot. Does not inspect/drain
 // live compositor state; callers serialize profile queries at a CPU join.
 void nds_gpu2d_note_owned_hd_presented();
@@ -249,6 +256,7 @@ struct NdsGpu2dFixedLayersFrame {
     float scale;
     uint16_t anchor_x;      // native pixels
     uint16_t anchor_y;
+    uint64_t serial;        // the same while both images are
 };
 // Valid only after nds_gpu2d_adaptive_framebuffer() has run for this
 // frame; cleared by nds_gpu2d_invalidate_hd_frame(). When valid, the HD

@@ -80,6 +80,11 @@ void geometry_sync() {
     g_gx_queue.sync();
     g_nds.GPU.GPU3D.Timestamp = g_gx_queue_run >> g_nds.ARM9ClockShift;
 }
+// A Plume draw of the last frame may still be running on the main thread
+// (plume_vcount215). Whatever changes what it reads, the render list, the
+// registers latched with it, the flat texture views and the texture pages,
+// calls this first.
+void finish_draw() { nds_cpu_render_wait_posted(); }
 // What the engine tells the NDS after commands that left its FIFO empty.
 void geometry_irq() {
     const uint32_t mode = g_gx_queue.irq_mode();
@@ -574,6 +579,13 @@ void plume_vcount215() {
         return;
     }
     soft->DeferFrame(g_nds.GPU);
+    // The CPU composite has no use for the raster itself, only for whether
+    // there will be one, so the producer need not wait for the draw.
+    if (nds_cpu_render_on_worker() && nds_plume3d_draw_expected(g3)) {
+        g_cpu_frame_deferred = true;
+        nds_cpu_render_post([] { plume_render_frame(); });
+        return;
+    }
     plume_render_frame();
     if (nds_plume3d_drawn()) {
         g_cpu_frame_deferred = true;
@@ -608,6 +620,11 @@ void plume_drop_deferred_frame() {
                      (unsigned long long)((is.syncs - was.syncs) / 1800u));
         was = is;
     }
+    const NdsGxInterpTiming halfway = nds_gx_interp_take_timing();
+    if (halfway.images)
+        std::fprintf(stderr, "[gpu3d] halfway images: %u in 1800 frames, %.1f ms each, started "
+                             "%.1f ms before VBlank, drawing waited %.1f ms\n",
+                     halfway.images, halfway.work_ms, halfway.lead_ms, halfway.wait_ms);
     const NdsGpu3dProfile& now = g_gpu3d_profile;
     if (now.cpu3d_skipped != last.cpu3d_skipped ||
         now.cpu3d_on_demand != last.cpu3d_on_demand)
@@ -1241,6 +1258,7 @@ bool nds_gpu3d_run_trace_get(uint64_t count, NdsGxRunTraceEntry* out) {
 bool gpu3d_savestate_export(NdsGpu3dSaveState* out, std::string* error) {
     if (!out) return false;
     geometry_sync();
+    finish_draw();
     // GPU3D::DoSavestate waits for the software render thread before walking
     // its pointer-rich geometry graph. The compute path has no CPU worker but
     // can have an asynchronous readback; finish it before taking the device
@@ -1317,6 +1335,7 @@ bool gpu3d_savestate_import(const NdsGpu3dSaveState& in,
                             std::string* error) {
     if (!gpu3d_savestate_validate(in, error)) return false;
     geometry_sync();
+    finish_draw();
     nds_gx_interp_reset();
 #if defined(NDS_USE_NATIVE_GL)
     g_capture_reference.Reset();
@@ -1393,6 +1412,7 @@ void nds_gpu3d_set_arm9_clock_shift(unsigned shift) {
 
 void nds_gpu3d_reset() {
     geometry_sync();
+    finish_draw();
 #if defined(NDS_USE_NATIVE_GL)
     g_capture_reference.Reset();
 #endif
@@ -1483,6 +1503,7 @@ void nds_gpu3d_set_geometry_thread(bool enabled) {
     if (enabled) std::fprintf(stderr, "[gpu3d] geometry on its own thread\n");
 }
 void nds_gpu3d_finish_geometry() { geometry_sync(); }
+void nds_gpu3d_set_interpolation_thread(bool enabled) { nds_gx_interp_set_threaded(enabled); }
 
 void nds_gpu3d_write(uint32_t addr, uint32_t value, uint32_t width) {
     if (addr == 0x04000440u && width == 4u && value == 0u)
@@ -1640,6 +1661,7 @@ void nds_gpu3d_set_power(uint16_t powcnt1) {
         nds_cpu_render_main([=] { nds_gpu3d_set_power(powcnt1); }); return;
     }
 #endif
+    if (!(powcnt1 & (1u << 2))) finish_draw();  // empties the render list
     g_nds.GPU.GPU3D.SetEnabled((powcnt1 & (1u << 3)) != 0,
                                (powcnt1 & (1u << 2)) != 0);
 }
@@ -1859,6 +1881,7 @@ static FILE* gx_command_trace_file() {
 
 void nds_gpu3d_vblank() {
     geometry_sync();
+    finish_draw();
     gx_command_trace_file();
     const Gx3dFrame frame = count_3d_frame();
     auto& g3 = g_nds.GPU.GPU3D;
@@ -1894,6 +1917,7 @@ void nds_gpu3d_vblank() {
 
 void nds_gpu3d_vcount215() {
     geometry_sync();
+    finish_draw();
     // Plume: only plume_render_frame needs the main thread.
 #if !defined(NDS_USE_PLUME)
     if (nds_cpu_render_on_worker()) {
@@ -1965,6 +1989,7 @@ void nds_gpu3d_draw_deferred_frame(bool for_capture) {
 #if defined(NDS_USE_PLUME)
     auto* soft = deferred_soft_renderer();
     if (!soft) return;
+    finish_draw();
     g_cpu_frame_deferred = false;
     soft->RenderDeferredFrame(g_nds.GPU);
     ++g_gpu3d_profile.cpu3d_on_demand;
@@ -2190,6 +2215,7 @@ uint16_t nds_gpu3d_render_xpos() {
 
 void nds_gpu3d_start_frame() {
     geometry_sync();
+    if (g_nds.GPU.GPU3D.AbortFrame) finish_draw();
     // A no-op frame-start must not rendezvous before any CPU work can overlap
     // Swap. Only the actual renderer/readback operations require the GL owner.
     if (nds_cpu_render_on_worker() &&
@@ -2236,6 +2262,7 @@ void nds_gpu3d_start_frame() {
 bool nds_gpu3d_texture_page_capture(uint32_t page, uint32_t tex_lo, uint32_t tex_size,
                                     uint32_t pal_lo, uint32_t pal_size) {
     geometry_sync();
+    finish_draw();
     auto& g3 = g_nds.GPU.GPU3D;
     if (!tex_size && !pal_size) {
         if (page == 0 || page >= melonDS::kTexPages) return false;
@@ -2254,6 +2281,7 @@ bool nds_gpu3d_texture_page_set(uint32_t page, uint32_t tex_lo, const uint8_t* t
                                 uint32_t tex_size, uint32_t pal_lo, const uint8_t* pal,
                                 uint32_t pal_size) {
     geometry_sync();
+    finish_draw();
     static uint8_t texture[512 * 1024];
     static uint8_t palette[128 * 1024];
     if (tex_lo > sizeof texture || tex_size > sizeof texture - tex_lo ||

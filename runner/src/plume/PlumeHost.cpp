@@ -681,7 +681,17 @@ bool create_swap_chain(const RenderWindow& render_window) {
     // itself from the audio queue, so Vulkan prefers MAILBOX: the flip lands
     // on a vblank (no tearing) but a present never blocks for a whole
     // refresh. Without MAILBOX it falls back to FIFO.
+#if defined(__SWITCH__)
+    // The driver has no MAILBOX, only FIFO and IMMEDIATE (swap interval 0).
+    // 60 fps in Fast mode was reached with IMMEDIATE; FIFO was not compared
+    // at the same load. NDS_SWITCH_VSYNC=1 goes back to FIFO.
+    const char* const vsync = std::getenv("NDS_SWITCH_VSYNC");
+    const bool fifo = vsync && vsync[0] == '1';
+    std::fprintf(stderr, "[plume] presenting with swap interval %d\n", fifo);
+    g_backend.swap_chain->setVsyncEnabled(fifo);
+#else
     g_backend.swap_chain->setVsyncEnabled(true);
+#endif
     return true;
 }
 

@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <string>
 
-namespace melonDS { class GPU; struct Polygon; }
+namespace melonDS { class GPU; class GPU3D; struct Polygon; }
 
 // Host lifetime: after the device exists, and before it goes away.
 // `pipeline_cache_path`: a file the driver's pipeline cache is loaded from
@@ -57,3 +57,6 @@ void nds_plume3d_raster_size(uint32_t* width, uint32_t* height);
 uint64_t nds_plume3d_frames_drawn();
 // Whether the last nds_plume3d_render left a raster the presenter can use.
 bool nds_plume3d_drawn();
+// Whether nds_plume3d_render, called now, would leave a raster to present, as
+// far as can be told without drawing. Not while a draw runs.
+bool nds_plume3d_draw_expected(const melonDS::GPU3D& g3);

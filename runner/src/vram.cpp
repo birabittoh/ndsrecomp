@@ -1,5 +1,6 @@
 #include "vram.h"
 
+#include <tuple>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -47,6 +48,7 @@ std::array<uint16_t, 8> g_texpal{};
 std::array<uint16_t, 2> g_arm7{};
 std::array<NdsVramRendererView, 2> g_renderer_view{};
 uint64_t g_texture_generation = 1;
+std::array<uint64_t, 2> g_renderer_generation{1, 1};
 
 const uint8_t* direct_chunk(uint16_t mask, uint32_t virtual_base) {
     if (!mask || (mask & (mask - 1u))) return nullptr;
@@ -364,6 +366,7 @@ bool vram_savestate_import(const NdsVramSaveState& in,
         apply_map(bank, g_cnt[bank], true);
     }
     g_texture_generation = in.texture_generation;
+    for (uint64_t& generation : g_renderer_generation) ++generation;
     refresh_renderer_views();
     return true;
 }
@@ -376,6 +379,10 @@ uint8_t* nds_vram_bank_data(unsigned bank) {
     return bank < 9 ? g_vram.data() + kBankOffset[bank] : nullptr;
 }
 
+uint64_t nds_vram_renderer_generation(int engine) {
+    return g_renderer_generation[engine & 1];
+}
+
 void nds_vram_note_capture_write() { ++g_texture_generation; }
 
 void nds_vram_reset() {
@@ -385,6 +392,7 @@ void nds_vram_reset() {
     g_abg_ext.fill(0); g_aobj_ext = 0; g_bbg_ext.fill(0); g_bobj_ext = 0;
     g_texture.fill(0); g_texpal.fill(0); g_arm7.fill(0);
     ++g_texture_generation;
+    for (uint64_t& generation : g_renderer_generation) ++generation;
     refresh_renderer_views();
 }
 
@@ -394,9 +402,17 @@ void nds_vram_map(unsigned bank, uint8_t value) {
     if (next == g_cnt[bank]) return;
     // A remap rebuilds the flattened renderer views a worker dereferences.
     nds_gpu2d_memory_fence(NDS_GPU2D_FENCE_VRAMCNT);
+    const auto a = std::tuple(g_abg, g_aobj, g_abg_ext, g_aobj_ext);
+    const auto b = std::tuple(g_bbg, g_bobj, g_bbg_ext, g_bobj_ext);
     apply_map(bank, g_cnt[bank], false);
     g_cnt[bank] = next;
     apply_map(bank, next, true);
+    // A bank written as a texture or through LCDC was unmapped from its
+    // engine first, and mapping it back is a change too.
+    if (a != std::tie(g_abg, g_aobj, g_abg_ext, g_aobj_ext))
+        ++g_renderer_generation[0];
+    if (b != std::tie(g_bbg, g_bobj, g_bbg_ext, g_bobj_ext))
+        ++g_renderer_generation[1];
     ++g_texture_generation;
     refresh_renderer_views();
 }
@@ -506,11 +522,38 @@ uint32_t nds_video_read(int cpu, uint32_t addr, uint32_t width) {
     }
     return 0;
 }
+namespace {
+// Whether the ARM9 would read `value` back at `addr`. Staged captures are not
+// waited for.
+bool renderer_reads(uint32_t addr, uint32_t value, uint32_t width) {
+    const uint32_t mask = width >= 4u ? ~0u : (1u << (width * 8u)) - 1u;
+    switch (addr & 0xFF000000u) {
+        case 0x05000000u: return load(&g_palette[addr & 0x7FFu], width) == (value & mask);
+        case 0x06000000u: return arm9_vram_read(addr, width) == (value & mask);
+        case 0x07000000u: return load(&g_oam[addr & 0x7FFu], width) == (value & mask);
+        default: return false;
+    }
+}
+// The engine whose lines an ARM9 write can change.
+void note_renderer_write(uint32_t addr) {
+    if ((addr & 0xFF000000u) != 0x06000000u)
+        ++g_renderer_generation[(addr >> 10) & 1u];
+    else if (!(addr & 0x00800000u))  // not LCDC
+        ++g_renderer_generation[(addr >> 21) & 1u];
+}
+}  // namespace
+
 void nds_video_write(int cpu, uint32_t addr, uint32_t value, uint32_t width) {
     addr &= ~(width - 1u);
+    // A write of the bytes already there changes no picture: games copy their
+    // whole OAM and palette every frame.
+    const bool same = cpu != 7 && renderer_reads(addr, value, width);
+    if (!same && cpu != 7 && width != 1) note_renderer_write(addr);
     // Threaded scanline jobs read VRAM/palette/OAM live, so a guest write
     // to those regions must not overtake a line that was latched before it.
-    if (nds_gpu2d_jobs_outstanding.load(std::memory_order_relaxed) != 0u) {
+    // A staged capture may still be due to land under this write.
+    if ((!same || nds_gpu2d_staged_captures.load(std::memory_order_relaxed)) &&
+        nds_gpu2d_jobs_outstanding.load(std::memory_order_relaxed) != 0u) {
         const uint32_t region = addr & 0xFF000000u;
         nds_gpu2d_drain(region == 0x05000000u ? NDS_GPU2D_FENCE_PALETTE
                         : region == 0x07000000u ? NDS_GPU2D_FENCE_OAM

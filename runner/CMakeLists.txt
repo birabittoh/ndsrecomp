@@ -1998,6 +1998,15 @@ ndsrecomp_link_tomlpp(frontend_config_test)
   ndsrecomp_test_stack(gpu3d_queue_test)
   add_test(NAME gpu3d_queue_test COMMAND gpu3d_queue_test)
 
+  add_executable(gpu3d_interp_test tests/gpu3d_interp_test.cpp
+      src/gpu3d_interp.cpp src/gpu3d_gxstream.cpp
+      vendor/melonds/GPU3D.cpp vendor/melonds/GPU3D_Soft.cpp vendor/melonds/Savestate.cpp)
+  target_include_directories(gpu3d_interp_test PRIVATE src vendor/melonds
+      ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t ${NDS_ARM_RECOMP_INCLUDE_DIRS})
+  target_link_libraries(gpu3d_interp_test PRIVATE Threads::Threads)
+  ndsrecomp_test_stack(gpu3d_interp_test)
+  add_test(NAME gpu3d_interp_test COMMAND gpu3d_interp_test)
+
   # Offline smooth_3d diagnosis of an NDS_GX_CMD_TRACE (not a test).
   add_executable(gx_interp_diag tests/gx_interp_diag.cpp
       src/gpu3d_gxstream.cpp
@@ -2416,6 +2425,14 @@ ndsrecomp_link_tomlpp(frontend_config_test)
       ${NDS_ARM_RECOMP_INCLUDE_DIRS})
   ndsrecomp_test_stack(gpu2d_window_test)
   add_test(NAME gpu2d_window_test COMMAND gpu2d_window_test)
+
+  add_executable(vram_generation_test
+      tests/vram_generation_test.cpp src/vram.cpp)
+  target_include_directories(vram_generation_test PRIVATE
+      src
+      ${CMAKE_CURRENT_SOURCE_DIR}/../recompiler/armv4t
+      ${NDS_ARM_RECOMP_INCLUDE_DIRS})
+  add_test(NAME vram_generation_test COMMAND vram_generation_test)
 
   if(NDS_BUILD_NATIVE_GL_TESTS AND NDS_GL_HOST AND NDS_SDL_BACKEND STREQUAL "SDL3")
     add_executable(gpu2d_direct_gl_test tests/gpu2d_direct_gl_test.cpp

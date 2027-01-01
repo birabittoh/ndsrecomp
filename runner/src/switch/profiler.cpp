@@ -263,6 +263,11 @@ void nds_switch_place_emulation_thread() {
                  mode ? mode : "free");
 }
 
+void nds_switch_raise_thread() {
+    const Result rc = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3A);
+    if (R_FAILED(rc)) std::fprintf(stderr, "[switch] thread priority unchanged: %x\n", rc);
+}
+
 void nds_switch_start_profiler() {
     const char* value = std::getenv("NDS_SWITCH_PROFILE");
     const long rate = value ? std::strtol(value, nullptr, 10) : 0;

@@ -44,6 +44,11 @@ struct NdsVramRendererView {
     const uint8_t* obj[16];
 };
 const NdsVramRendererView* nds_vram_renderer_view(int engine);
+// Moves whenever something a 2D engine's BG/OBJ decode reads changed value:
+// its palette, its OAM, the VRAM mapped to it (extended palettes included) or
+// that mapping. Writes that leave the same bytes do not count. LCDC banks are
+// not covered (display mode 2, capture). Scheduler thread only.
+uint64_t nds_vram_renderer_generation(int engine);
 
 // 3D renderer flattened texture views: refresh the OR-combined texture-slot
 // space (4 x 128 KiB) / texture-palette-slot space (8 x 16 KiB) into the

@@ -47,6 +47,8 @@ struct Unit {
     // frame; the enable bit auto-clears at VBlank only if it latched
     // (melonDS Unit::CaptureLatch).
     bool capture_latch = false;
+
+    bool operator==(const Unit&) const = default;
 };
 
 NdsGpu2dUnitSaveState export_unit(const Unit& unit) {
@@ -156,8 +158,10 @@ int g_hd_screen = 0;
 // were blank, as the scanlines that drew that buffer latched them.
 std::array<uint8_t, 2> g_route_main_screen{};
 std::array<uint8_t, 2> g_route_both_blank{};
-std::vector<uint32_t> g_hd_top_pixels;
-std::vector<uint32_t> g_hd_below_pixels;
+// Whoever shows a frame holds on to its surfaces, so composing takes a pair
+// nobody holds, and an unchanged frame hands out the same pair again.
+std::shared_ptr<NdsGpu2dHdSurfaces> g_hd_surfaces;
+std::array<std::shared_ptr<NdsGpu2dHdSurfaces>, 4> g_hd_surface_pool;
 NdsGpu2dHdFrame g_hd_frame{};
 
 // Fixed-size layers (see nds_gpu2d_set_fixed_size_layers in gpu2d.h).
@@ -1463,7 +1467,7 @@ void render_engine_line(LineJob& job, int engine, LineScratch& sc) {
         if (profiling()) ++sc.text_lines[engine][0];
         for (int x = 0; x < 256; ++x)
             dst[x] = obj[x].valid ? to_rgb32(obj[x].color)
-                                  : lut[backdrop15];
+                                  : lut[backdrop15 & 0x7FFFu];
         return;
     }
     auto ahead = [](const Pixel& a, const Pixel& b) {
@@ -1965,6 +1969,77 @@ void merge_scratch(LineScratch& sc) {
 LineJob g_latch_job{};
 LineScratch g_inline_scratch{};
 
+// ---- Unchanged lines -------------------------------------------------------
+// What a line in g_fb was drawn from. A DS game redraws the same 2D for many
+// frames (a 30 fps game at least every second one), and the same registers
+// over the same memory give the same pixels. Scheduler thread only.
+struct LineKey {
+    Unit unit{};
+    uint64_t generation = 0;  // nds_vram_renderer_generation; 0 = unknown
+    uint8_t engine = 0;
+    bool blank = false;
+};
+std::array<std::array<std::array<LineKey, 192>, 2>, 2> g_line_key{};
+uint64_t g_lines_kept = 0, g_lines_seen = 0;
+uint64_t g_composites_kept = 0, g_composites_seen = 0;
+
+// NDS_GPU2D_REUSE=0 draws everything every time, as does NDS_PROFILE_GPU.
+bool g_reuse_enabled = [] {
+    const char* const value = std::getenv("NDS_GPU2D_REUSE");
+    return !profiling() && !(value && value[0] == '0');
+}();
+bool reuse_enabled() { return g_reuse_enabled; }
+
+void forget_lines(int buffer, int screen) {
+    for (LineKey& key : g_line_key[buffer][screen]) key.generation = 0;
+}
+void forget_lines() {
+    for (int b = 0; b < 2; ++b)
+        for (int s = 0; s < 2; ++s) forget_lines(b, s);
+}
+
+// Takes the engines out of a latched job whose line is known already: in the
+// back buffer from two frames ago, or in the front one, which is complete.
+// Every guest write drains the pool before the generation it moves is used
+// by a later line, so a queued line always sees the memory of its key.
+void keep_unchanged_lines(LineJob& job) {
+    if (!reuse_enabled()) return;
+    for (int e = 0; e < 2; ++e) {
+        const uint32_t screen = job.screen[e];
+        LineKey& back = g_line_key[job.buffer][screen][job.y];
+        if (!job.engine_active[e]) {
+            // The direct presenter's frame leaves this row as it was.
+            continue;
+        }
+        ++g_lines_seen;
+        const uint32_t mode = (job.unit[e].dispcnt >> 16) & (e ? 1u : 3u);
+        if (mode > 1u || (e == 0 && (job.cap || job.line3d))) {
+            back.generation = 0;
+            continue;
+        }
+        const uint64_t generation = nds_vram_renderer_generation(e);
+        const bool blank = line_forceblank(job, e);
+        const auto same = [&](const LineKey& key) {
+            return key.generation == generation && key.engine == e &&
+                   key.blank == blank && key.unit == job.unit[e];
+        };
+        const LineKey& front = g_line_key[job.buffer ^ 1u][screen][job.y];
+        if (!same(back)) {
+            const bool copy = same(front);
+            back.unit = job.unit[e];
+            back.generation = generation;
+            back.engine = static_cast<uint8_t>(e);
+            back.blank = blank;
+            if (!copy) continue;
+            const size_t row = static_cast<size_t>(job.y) * 256u;
+            std::copy_n(g_fb[job.buffer ^ 1u][screen].data() + row, 256,
+                        g_fb[job.buffer][screen].data() + row);
+        }
+        job.engine_active[e] = false;
+        ++g_lines_kept;
+    }
+}
+
 
 // ---- Worker pool ---------------------------------------------------------
 // Topology mirrors the in-tree GPU3D soft-renderer contract: an atomic
@@ -2194,6 +2269,7 @@ PoolShutdownGuard g_pool_shutdown_guard{};
 void submit_line(int y) {
     if (!g_pool) {
         latch_line(y, g_latch_job);
+        keep_unchanged_lines(g_latch_job);
         render_line_job(g_latch_job, g_inline_scratch);
         // Single-threaded: the capture write lands immediately, exactly where
         // DoCapture used to run.
@@ -2211,6 +2287,20 @@ void submit_line(int y) {
     }
     LineJob& job = pool->jobs[head % kJobSlots];
     latch_line(y, job);
+    keep_unchanged_lines(job);
+    if (!job.engine_active[0] && !job.engine_active[1] && !job.direct_pixels) {
+        // Nothing to draw. The last line still sends the workers after the
+        // ones held back below.
+        if (y >= 191 && pool->claim.load(std::memory_order_acquire) < head) {
+            bool wake = false;
+            {
+                std::lock_guard<std::mutex> lock(pool->m);
+                wake = pool->sleepers > 0;
+            }
+            if (wake) pool->work_cv.notify_one();
+        }
+        return;
+    }
     if (line_reads_staged_bank(job)) {
         drain_pool(NDS_GPU2D_FENCE_CAPTURE);
         // The drain does not move head, so the reserved slot is still ours.
@@ -2247,6 +2337,9 @@ void submit_line(int y) {
     if (wake) pool->work_cv.notify_one();
 }
 
+// Likewise: the adaptive images no longer are what was composed.
+void forget_composites();
+
 // Defined with the adaptive-compositor band pool further down (it needs
 // AdaptiveCtx). Declared here so the reset/profile/shutdown entry points above
 // the compositor can reach it.
@@ -2261,6 +2354,8 @@ void band_pool_reset_stats();
 
 void nds_gpu2d_reset(){
     drain_pool(NDS_GPU2D_FENCE_FRAME);
+    forget_lines();
+    forget_composites();
     g_unit={};
     g_front = 0;
     g_route_main_screen = {};
@@ -2323,6 +2418,7 @@ void nds_gpu2d_reset(){
 }
 void nds_gpu2d_stop(){
     drain_pool(NDS_GPU2D_FENCE_FRAME);
+    forget_lines();
     for (auto& buffers : g_fb)
         for (auto& frame : buffers)
             frame.fill(0u);
@@ -2417,6 +2513,8 @@ bool gpu2d_savestate_import(const NdsGpu2dSaveState& in,
                             std::string* error) {
     if (!gpu2d_savestate_validate(in, error)) return false;
     drain_pool(NDS_GPU2D_FENCE_FRAME);
+    forget_lines();
+    forget_composites();
     g_unit[0] = import_unit(in.unit[0]);
     g_unit[1] = import_unit(in.unit[1]);
     size_t pos = 0;
@@ -2572,6 +2670,15 @@ void nds_gpu2d_start_frame(){
                 "scroll %u, title %u, BG kind %u (none: %u)\n",
                 r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[0]);
             std::fill_n(g_cpu_3d_reason_frames, 10, 0u);
+            std::fprintf(stderr,
+                "[gpu2d] unchanged and kept: %llu of %llu lines, %llu of %llu "
+                "composites\n",
+                static_cast<unsigned long long>(g_lines_kept),
+                static_cast<unsigned long long>(g_lines_seen),
+                static_cast<unsigned long long>(g_composites_kept),
+                static_cast<unsigned long long>(g_composites_seen));
+            g_lines_kept = g_lines_seen = 0;
+            g_composites_kept = g_composites_seen = 0;
         }
         const uint64_t serial =
             g_hd_present_serial.load(std::memory_order_relaxed);
@@ -2645,6 +2752,7 @@ void nds_gpu2d_finish_frame(){
             g_hold_valid[s] = true;
         }
         g_fb[next][s] = g_hold_image[s];
+        forget_lines(next, s);
         g_hold_frames[s].compare_exchange_strong(left, left - 1u,
                                                  std::memory_order_acq_rel);
     }
@@ -2791,6 +2899,8 @@ struct AdaptiveCtx {
     const uint8_t* oam = nullptr;
     const NdsVramRendererView* vram = nullptr;
     uint32_t* dst = nullptr;
+    uint32_t* hd_top = nullptr;
+    uint32_t* hd_below = nullptr;
     int output_width = 0;
     int extra = 0;
     Pixel backdrop{};
@@ -3039,8 +3149,8 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
                 : output_width;
             if (emit_hd) {
                 const size_t o = static_cast<size_t>(y) * output_width * 2u;
-                uint32_t* const hd_top = g_hd_top_pixels.data() + o;
-                uint32_t* const hd_below = g_hd_below_pixels.data() + o;
+                uint32_t* const hd_top = c.hd_top + o;
+                uint32_t* const hd_below = c.hd_below + o;
                 for (uint32_t* const hd : {hd_top, hd_below})
                     for (int i = x; i < end; ++i) {
                         hd[2 * i] = backdrop.color;
@@ -3137,10 +3247,10 @@ void composite_adaptive_line(const AdaptiveCtx& c, int y,
         if (emit_hd) {
             const size_t o = (static_cast<size_t>(y) * output_width + x)
                              * 2u;
-            g_hd_top_pixels[o] = top.color;
-            g_hd_top_pixels[o + 1] = hd_meta(top, window_mask);
-            g_hd_below_pixels[o] = below.color;
-            g_hd_below_pixels[o + 1] = hd_meta(below, window_mask);
+            c.hd_top[o] = top.color;
+            c.hd_top[o + 1] = hd_meta(top, window_mask);
+            c.hd_below[o] = below.color;
+            c.hd_below[o + 1] = hd_meta(below, window_mask);
         }
         // The native-width caller returns its separate canonical framebuffer
         // even if enhanced presentation rejects this frame. Do not complete an
@@ -3344,10 +3454,55 @@ void composite_adaptive_frame(const AdaptiveCtx& ctx) {
     pool->ctx.store(nullptr, std::memory_order_release);
 }
 
+// What the composite in g_adaptive_frame[screen], g_fixed_layer_pixels and
+// g_hd_surfaces was made from, like LineKey.
+struct CompositeKey {
+    Unit unit{};
+    uint64_t generation = 0;  // 0 = unknown
+    int output_width = 0;
+    int hud_center_width = 0;
+    bool emit_hd = false, metadata_only = false;
+    bool hud_anchor = false, native_2d = false;
+    uint8_t fixed_mask = 0;
+    uint16_t obj_keep[4]{};
+
+    bool operator==(const CompositeKey&) const = default;
+};
+CompositeKey g_composite_key[2]{};
+// Moves with each composite; what g_adaptive_serial reports of the last call.
+uint64_t g_composite_serial[2]{};
+uint64_t g_adaptive_serial[2]{};
+uint64_t g_next_composite_serial = 0;
+
+void forget_composites() {
+    for (CompositeKey& key : g_composite_key) key.generation = 0;
+}
+
+// A pair of surfaces nobody is showing, for the next frame.
+void take_hd_surfaces(size_t needed) {
+    g_hd_surfaces.reset();
+    for (auto& pair : g_hd_surface_pool) {
+        if (!pair) pair = std::make_shared<NdsGpu2dHdSurfaces>();
+        if (pair.use_count() != 1) continue;
+        // The last holder's reads come before the writes that follow.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        g_hd_surfaces = pair;
+        break;
+    }
+    if (!g_hd_surfaces) g_hd_surfaces = std::make_shared<NdsGpu2dHdSurfaces>();
+    g_hd_surfaces->top.resize(needed);
+    g_hd_surfaces->below.resize(needed);
+}
+
 }  // namespace
+
+uint64_t nds_gpu2d_adaptive_serial(int screen) {
+    return g_adaptive_serial[screen & 1];
+}
 
 const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     drain_pool(NDS_GPU2D_FENCE_PRESENT);
+    g_adaptive_serial[screen & 1] = 0;
     const uint32_t* native = nds_gpu2d_framebuffer(screen);
     // The routing the native buffer was drawn with, not the live POWCNT1: a
     // VBlank write must not re-attribute an already drawn frame.
@@ -3377,18 +3532,18 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
 
     AdaptiveFrame& adaptive = g_adaptive_frame[screen & 1];
     if (width) *width = static_cast<uint16_t>(output_width);
-    // At native width every fallback copies or returns the complete native
-    // framebuffer, while HD needs only the separate survivor-layer surfaces.
-    if (output_width != 256)
-        std::fill_n(adaptive.data(),
-                    static_cast<size_t>(output_width) * 192u,
-                    0xFF000000u);
     const int extra = (output_width - 256) / 2;
     // Native-width composite centred in the adaptive window. Every reason is
     // counted so a pillarboxed title can be diagnosed from the live counters
     // (frontend_stats / profile) instead of by guessing.
     auto center_native = [&](NdsGpu2dAdaptiveFallback reason) {
         ++g_adaptive_fallback_frames[reason];
+        g_composite_key[screen & 1].generation = 0;
+        // At native width the copy below covers everything.
+        if (output_width != 256)
+            std::fill_n(adaptive.data(),
+                        static_cast<size_t>(output_width) * 192u,
+                        0xFF000000u);
         if (engine == 0 && g_frame_3d_skipped[g_front]) {
             // Expected on the odd transition frame only; a run of these
             // means hd_presents_3d_line() misses a stand-down reason.
@@ -3507,12 +3662,6 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     // still owns the top window only and rejects that case as SCREEN_ROUTE.
     const bool emit_hd =
         g_hd_emit_enabled && !g_adaptive_skybox_fill && screen == g_hd_screen;
-    if (emit_hd) {
-        const size_t needed =
-            static_cast<size_t>(output_width) * 192u * 2u;
-        g_hd_top_pixels.resize(needed);
-        g_hd_below_pixels.resize(needed);
-    }
     // Fixed-size layers: only the masked BGs that are on (and the OBJs when
     // asked for). Any alpha blend with the rest of the stack splits exactly
     // (fixed_layer_pixel).
@@ -3556,18 +3705,51 @@ const uint32_t* nds_gpu2d_adaptive_framebuffer(int screen, uint16_t* width) {
     ctx.fixed_mask = fixed_mask;
     for (int i = 0; i < 4; ++i) ctx.obj_keep[i] = g_fixed_obj_keep[i];
     ctx.layer = fixed_mask ? g_fixed_layer_pixels.data() : nullptr;
-    composite_adaptive_frame(ctx);
+    // Without a CPU 3D line in it the composite is a function of the key. The
+    // affine and capture state in `unit` is not read here; it only ever makes
+    // the key differ needlessly.
+    CompositeKey key{};
+    key.unit = u;
+    key.generation = nds_vram_renderer_generation(0);
+    key.output_width = output_width;
+    key.hud_center_width = g_adaptive_hud_center_width;
+    key.emit_hd = emit_hd;
+    key.metadata_only = ctx.metadata_only;
+    key.hud_anchor = g_adaptive_hud_anchor;
+    key.native_2d = g_adaptive_native_2d;
+    key.fixed_mask = fixed_mask;
+    std::copy_n(ctx.obj_keep, 4, key.obj_keep);
+    CompositeKey& last = g_composite_key[screen & 1];
+    const bool reusable = reuse_enabled() && (ctx.no_3d || ctx.metadata_only);
+    ++g_composites_seen;
+    if (reusable && key == last && (!emit_hd || g_hd_surfaces)) {
+        ++g_composites_kept;
+    } else {
+        if (emit_hd) {
+            take_hd_surfaces(static_cast<size_t>(output_width) * 192u * 2u);
+            ctx.hd_top = g_hd_surfaces->top.data();
+            ctx.hd_below = g_hd_surfaces->below.data();
+        }
+        // The other screen's composite shares the layer and the surfaces.
+        forget_composites();
+        composite_adaptive_frame(ctx);
+        if (reusable) last = key;
+        g_composite_serial[screen & 1] = ++g_next_composite_serial;
+    }
+    if (output_width != 256)
+        g_adaptive_serial[screen & 1] = g_composite_serial[screen & 1];
     if (fixed_mask) {
         g_fixed_frame.base = adaptive.data();
         g_fixed_frame.layer = g_fixed_layer_pixels.data();
+        g_fixed_frame.serial = g_composite_serial[screen & 1];
         g_fixed_frame.scale = g_fixed_scale;
         g_fixed_frame.anchor_x = g_fixed_anchor_x;
         g_fixed_frame.anchor_y = g_fixed_anchor_y;
         g_fixed_frame_valid = true;
     }
     if (emit_hd) {
-        g_hd_frame.top_pixels = g_hd_top_pixels.data();
-        g_hd_frame.below_pixels = g_hd_below_pixels.data();
+        g_hd_frame.top_pixels = g_hd_surfaces->top.data();
+        g_hd_frame.below_pixels = g_hd_surfaces->below.data();
         g_hd_frame.width = static_cast<uint16_t>(output_width);
         g_hd_frame.priority_3d = prio3d;
         g_hd_frame.order_3d = 1u;  // the 3D layer occupies BG0's slot
@@ -3645,16 +3827,10 @@ bool nds_gpu2d_hd_frame_peek(NdsGpu2dHdFrame* out) {
     return true;
 }
 
-bool nds_gpu2d_hd_frame_take(NdsGpu2dHdFrame* out, std::vector<uint32_t>* top,
-                             std::vector<uint32_t>* below) {
+bool nds_gpu2d_hd_frame_take(NdsGpu2dHdFrame* out,
+                             std::shared_ptr<NdsGpu2dHdSurfaces>* surfaces) {
     if (!nds_gpu2d_hd_frame_peek(out)) return false;
-    top->swap(g_hd_top_pixels);
-    below->swap(g_hd_below_pixels);
-    out->top_pixels = top->data();
-    out->below_pixels = below->data();
-    // What came back is an older frame, or nothing: the next one is composed
-    // over every pixel of it.
-    g_hd_frame_valid = false;
+    *surfaces = g_hd_surfaces;
     return true;
 }
 

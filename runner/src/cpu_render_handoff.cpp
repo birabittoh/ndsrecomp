@@ -14,6 +14,7 @@
 
 namespace {
 thread_local NdsCpuRenderHandoff* owner = nullptr;
+thread_local NdsCpuRenderHandoff* main_owner = nullptr;
 uint64_t cycles() {
 #if defined(_WIN32)
     ULONG64 value = 0;
@@ -29,10 +30,19 @@ void nds_cpu_render_main(std::function<void()> request) {
     if (owner) owner->Main(std::move(request));
     else request();
 }
+void nds_cpu_render_post(std::function<void()> request) {
+    if (owner) owner->Post(std::move(request));
+    else request();
+}
+void nds_cpu_render_wait_posted() {
+    if (owner) owner->WaitPosted();
+    else if (main_owner) main_owner->RunPosted();
+}
 
 NdsCpuRenderHandoff::NdsCpuRenderHandoff(Clock source, std::function<void()> before)
     : clock(source), before_request(std::move(before)), main_id(std::this_thread::get_id()) {
     if (!clock) throw std::invalid_argument("CPU handoff needs its frontend clock");
+    main_owner = this;
     // All synchronization members must exist before the new thread can run.
     producer=std::thread([this] { Produce(); });
 }
@@ -40,9 +50,10 @@ NdsCpuRenderHandoff::~NdsCpuRenderHandoff() {
     // Drain even after a presentation failure: a producer might be waiting for
     // the main owner, so joining the OS thread before pumping would deadlock.
     try { Join(); } catch (...) {}
-    { std::lock_guard lock(mutex); stopping = true; }
+    { std::lock_guard lock(mutex); stopping = true; request = nullptr; posted = false; }
     changed.notify_all();
     producer.join();
+    if (main_owner == this) main_owner = nullptr;
 }
 void NdsCpuRenderHandoff::Start(std::function<void()> next) {
     if (!next) throw std::invalid_argument("empty CPU frame");
@@ -54,23 +65,16 @@ void NdsCpuRenderHandoff::Start(std::function<void()> next) {
     active = true; done = false;
     changed.notify_all();
 }
-void NdsCpuRenderHandoff::Join() {
+void NdsCpuRenderHandoff::Join(bool leave_posted) {
     if (std::this_thread::get_id() != main_id)
         throw std::logic_error("CPU frame join is not on the main owner");
     std::unique_lock lock(mutex);
-    while (active && !done) {
-        changed.wait(lock, [&] { return bool(request) || done; });
-        if (request) {
-            auto action = std::move(request);
-            request = nullptr;
-            lock.unlock();
-            std::exception_ptr error;
-            try { if (before_request) before_request(); action(); }
-            catch (...) { error = std::current_exception(); }
-            lock.lock();
-            request_error = error; request_done = true;
-            changed.notify_all();
-        }
+    // A posted request may still wait when the frame is done. One that is to
+    // be left is not started before either: it may take longer than the frame.
+    const auto due = [&] { return leave_posted ? Urgent() : bool(request); };
+    while (active && (!done || due())) {
+        changed.wait(lock, [&] { return due() || done; });
+        if (due()) Service(lock);
     }
     if (!active) return;
     active = false;
@@ -78,14 +82,30 @@ void NdsCpuRenderHandoff::Join() {
     lock.unlock();
     if (error) std::rethrow_exception(error);
 }
+void NdsCpuRenderHandoff::RunPosted() {
+    if (std::this_thread::get_id() != main_id)
+        throw std::logic_error("posted request is not on the main owner");
+    std::unique_lock lock(mutex);
+    if (!request || !posted) return;
+    Service(lock);
+    if (active || !frame_error) return;
+    auto error = frame_error;
+    frame_error = nullptr;
+    lock.unlock();
+    std::rethrow_exception(error);
+}
 void NdsCpuRenderHandoff::ServiceFor(uint32_t ms) {
     if (std::this_thread::get_id() != main_id)
         throw std::logic_error("CPU frame service is not on the main owner");
     std::unique_lock lock(mutex);
     if (!changed.wait_for(lock, std::chrono::milliseconds(ms),
-                          [&] { return bool(request) || stopping; }) ||
-        !request)
+                          [&] { return Urgent() || stopping; }) ||
+        !Urgent())
         return;
+    Service(lock);
+}
+// Lock held, with a request.
+void NdsCpuRenderHandoff::Service(std::unique_lock<std::mutex>& lock) {
     auto action = std::move(request);
     request = nullptr;
     lock.unlock();
@@ -93,8 +113,35 @@ void NdsCpuRenderHandoff::ServiceFor(uint32_t ms) {
     try { if (before_request) before_request(); action(); }
     catch (...) { error = std::current_exception(); }
     lock.lock();
-    request_error = error; request_done = true;
+    if (posted) {
+        posted = wanted = false;
+        if (error && !frame_error) frame_error = error;  // Join's to throw
+    } else {
+        request_error = error; request_done = true;
+    }
     changed.notify_all();
+}
+// Lock held, on the producer.
+void NdsCpuRenderHandoff::AwaitPosted(std::unique_lock<std::mutex>& lock) {
+    if (!posted) return;
+    wanted = true;
+    changed.notify_all();
+    changed.wait(lock, [&] { return !posted; });
+}
+void NdsCpuRenderHandoff::Post(std::function<void()> action) {
+    std::unique_lock lock(mutex);
+    if (!active || (request && !posted)) throw std::logic_error("invalid native borrow");
+    AwaitPosted(lock);
+    request = std::move(action); posted = true;
+    ++timing.main_requests;
+    changed.notify_all();
+}
+void NdsCpuRenderHandoff::WaitPosted() {
+    const auto begin = clock();
+    std::unique_lock lock(mutex);
+    if (!posted) return;
+    AwaitPosted(lock);
+    timing.wait_ticks += clock() - begin;
 }
 bool NdsCpuRenderHandoff::FrameDone() {
     std::lock_guard lock(mutex);
@@ -103,6 +150,7 @@ bool NdsCpuRenderHandoff::FrameDone() {
 void NdsCpuRenderHandoff::Main(std::function<void()> action) {
     const auto begin = clock();
     std::unique_lock lock(mutex);
+    AwaitPosted(lock);
     if (!active || request) throw std::logic_error("invalid native borrow");
     if (!timing.first_request) {
         timing.first_request = begin;
@@ -135,7 +183,8 @@ void NdsCpuRenderHandoff::Produce() {
         try { action(); } catch (...) { error = std::current_exception(); }
         timing.cycles_end = cycles(); timing.end = clock();
         lock.lock();
-        frame_error = error; done = true;
+        if (error) frame_error = error;
+        done = true;
         changed.notify_all();
         // Start cannot publish another action until Join consumes this slot.
     }

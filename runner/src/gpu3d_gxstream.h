@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "../vendor/melonds/GPU3D.h"
@@ -69,14 +70,46 @@ struct NdsGxGeometryState {
 void nds_gx_capture_state(const melonDS::GPU3D& gpu3d, NdsGxGeometryState* out);
 void nds_gx_apply_state(const NdsGxGeometryState& state, melonDS::GPU3D* gpu3d);
 
+// A 3x3 block of a matrix as rotation times a scale per row (local axis),
+// which is what a model's bones, a camera and a scaled model are made of.
+struct NdsGxPose {
+    double q[4] = {};  // unit quaternion w, x, y, z
+    double scale[3] = {};
+    enum : uint8_t { Unknown, Posed, Not } state = Unknown;
+};
+
+// A run of matrix commands and what is drawn with it.
+struct NdsGxUnit {
+    uint32_t begin = 0, end = 0;  // command range
+    uint32_t first_matrix = 0, matrices = 0;  // in NdsGxStreamIndex::matrices
+    uint64_t signature = 0;
+    bool moving = false;          // has a blended command outside texture mode
+};
+
+// What blending works out about one stream alone. An image is blended twice,
+// as the newer and then as the older one.
+struct NdsGxStreamIndex {
+    bool valid = false;
+    std::vector<uint8_t> modes;  // the matrix mode each command runs in
+    std::vector<NdsGxUnit> units;
+    // The commands whose parameters are matrix entries, and their poses.
+    std::vector<uint32_t> matrices;
+    std::vector<NdsGxPose> poses;
+    std::vector<std::pair<uint64_t, uint32_t>> moving;  // by signature, unit
+};
+
 struct NdsGxStream {
     NdsGxGeometryState start;
     std::vector<uint8_t> ops;
     std::vector<uint32_t> first;   // index of each command's first parameter
     std::vector<uint32_t> params;
     bool complete = false;          // ends with the SWAP_BUFFERS
+    // For the one thread that blends. Whoever changes the commands by hand
+    // after a blend clears `valid`.
+    mutable NdsGxStreamIndex index;
 
     void clear() {
+        index.valid = false;
         ops.clear();
         first.clear();
         params.clear();
@@ -89,6 +122,7 @@ struct NdsGxStream {
                first[i];
     }
     void push(uint8_t op, const uint32_t* values, uint32_t n) {
+        index.valid = false;
         ops.push_back(op);
         first.push_back(static_cast<uint32_t>(params.size()));
         params.insert(params.end(), values, values + n);
@@ -101,17 +135,33 @@ public:
     void attach(melonDS::GPU3D& gpu3d);
     void detach(melonDS::GPU3D& gpu3d);
     bool attached() const { return attached_; }
+    bool valid() const { return valid_; }
     // Right after GPU3D::VBlank. `flushed`: that VBlank consumed a
     // SWAP_BUFFERS. Then the finished stream is swapped into `out` and true
     // returned, unless its start was never seen (attach, savestate load).
     bool after_vblank(const melonDS::GPU3D& gpu3d, bool flushed, NdsGxStream* out);
     // The stream being recorded did not start at a known state.
     void invalidate() { valid_ = false; }
+    // Called on the thread that runs the SWAP_BUFFERS, once it is recorded.
+    // Until after_vblank the stream stays as it is: the engine runs nothing
+    // after a swap.
+    void on_complete(void (*call)(void*), void* context) {
+        completed_ = call;
+        completed_context_ = context;
+    }
+    const NdsGxStream& recording() const { return *recording_; }
+    // The same, without moving the commands: `out` takes the recorded stream
+    // and gives its own for the next one.
+    bool after_vblank(const melonDS::GPU3D& gpu3d, bool flushed,
+                      std::unique_ptr<NdsGxStream>* out);
 
 private:
     static void observe(void* self, uint32_t command, const uint32_t* params,
                         uint32_t count);
-    NdsGxStream recording_;
+    void restart(const melonDS::GPU3D& gpu3d);
+    std::unique_ptr<NdsGxStream> recording_ = std::make_unique<NdsGxStream>();
+    void (*completed_)(void*) = nullptr;
+    void* completed_context_ = nullptr;
     bool valid_ = false;
     bool attached_ = false;
 };
@@ -156,7 +206,8 @@ public:
     explicit NdsGxReplayer(melonDS::NDS& nds);
     ~NdsGxReplayer();
     // Runs `stream` from its start state and builds the render list the way
-    // GPU3D::VBlank does. The list stays valid until the second next run.
+    // GPU3D::VBlank does. The polygons stay valid until the second next run,
+    // the array polygons() returns until the next.
     bool run(const NdsGxStream& stream);
     melonDS::Polygon* const* polygons() const;
     uint32_t count() const;

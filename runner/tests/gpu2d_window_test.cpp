@@ -874,6 +874,14 @@ uint16_t nds_powercontrol9() { return 0x8002u; }
 const uint8_t* nds_vram_renderer_palette(int) { return g_palette.data(); }
 const uint8_t* nds_vram_renderer_oam(int) { return g_oam.data(); }
 const NdsVramRendererView* nds_vram_renderer_view(int) { return &g_view; }
+// The tests poke the memories directly, so by default everything may have
+// changed since the last look; the reuse test keeps count itself.
+bool g_generation_counted = false;
+uint64_t g_generation[2] = {1, 1};
+uint64_t nds_vram_renderer_generation(int engine) {
+    static uint64_t unknown = uint64_t{1} << 40;
+    return g_generation_counted ? g_generation[engine & 1] : ++unknown;
+}
 uint32_t nds_vram_read_bg(int, uint32_t, uint32_t) { return 0; }
 uint32_t nds_vram_read_obj(int, uint32_t, uint32_t) { return 0; }
 uint32_t nds_vram_read_bg_extpal(int, uint32_t, uint32_t) { return 0; }
@@ -906,7 +914,7 @@ bool nds_title_patches_mph_adaptive_centered_native() { return false; }
 void nds_gpu3d_set_render_xpos(uint16_t) {}
 
 bool test_direct_window_scanline_latch() {
-    std::array<uint8_t,0x4000> obj_vram{};
+    static std::array<uint8_t,0x4000> obj_vram{};  // g_view keeps it
     reset_obj_fixture(obj_vram);
     g_unit[0].dispcnt=0x0001F108u;
     g_unit[0].win[8]=g_unit[0].win[9]=0x3F;
@@ -943,6 +951,154 @@ bool test_direct_window_scanline_latch() {
     return true;
 }
 
+// The same random play of registers, memory and 3D availability, with and
+// without keeping unchanged lines and composites: every image is the same.
+bool test_reuse_matches_redraw() {
+    static std::array<uint8_t, 0x4000 * 8> vram{};
+    const auto play = [&](bool reuse, unsigned workers, uint32_t seed) {
+        std::vector<uint64_t> images;
+        uint32_t state = seed;
+        const auto random = [&](uint32_t n) {
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            return state % n;
+        };
+        g_reuse_enabled = reuse;
+        g_generation_counted = true;
+        nds_gpu2d_set_threaded(workers != 0, workers);
+        nds_gpu2d_set_adaptive_workers(workers);
+        g_unit = {};
+        nds_gpu2d_reset();
+        for (auto& b : vram) b = static_cast<uint8_t>(random(3) ? 0 : random(256));
+        for (auto& b : g_palette) b = static_cast<uint8_t>(random(256));
+        for (auto& b : g_oam) b = static_cast<uint8_t>(random(256));
+        g_view = {};
+        for (int i = 0; i < 4; ++i) {
+            g_view.bg[i] = vram.data() + i * 0x4000;
+            g_view.obj[i] = vram.data() + (4 + i) * 0x4000;
+        }
+        for (auto& p : g_3d_line) p = random(2) ? 0x1F000000u | random(0x3F) : 0u;
+        ++g_generation[0]; ++g_generation[1];
+        g_adaptive_skybox_fill = false;
+        g_3d_deferred = true;
+        g_3d_output_width = 340;
+        nds_gpu2d_set_hd_emit(true);
+        nds_gpu2d_set_hd_screen(0);
+        nds_gpu2d_set_fixed_layers_consumer(true);
+        nds_gpu2d_set_fixed_size_layers(0, 1.0f, 0, 0);
+        nds_gpu2d_hold_screen(0, 0);
+        nds_gpu2d_hold_screen(1, 0);
+        nds_gpu2d_start_frame();
+        nds_gpu2d_finish_frame();
+        nds_gpu2d_finish_frame();
+        nds_gpu2d_write(0x04000000u, 0x00011F08u, 4);
+        nds_gpu2d_write(0x04001000u, 0x00011F00u, 4);
+        std::array<std::shared_ptr<NdsGpu2dHdSurfaces>, 2> shown;
+        const auto hash = [](const uint32_t* p, size_t n) {
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+            return h;
+        };
+        const auto change = [&] {
+            switch (random(9)) {
+                case 0: case 1: {  // a 2D register of either engine
+                    const uint32_t off = 0x08u + 2u * random(0x26);
+                    nds_gpu2d_write(0x04000000u + (random(2) << 12) + off,
+                                    random(65536) & (off < 0x10 ? 0x3F43u : 0x3F3Fu), 2);
+                    break;
+                }
+                case 2:
+                    nds_gpu2d_write(0x04000000u + (random(2) << 12),
+                                    0x00011008u | (random(16) << 8) |
+                                        (random(4) ? 0u : random(8) << 13) |
+                                        (random(8) ? 0u : 0x80u), 4);
+                    break;
+                case 3:
+                    nds_gpu2d_drain(NDS_GPU2D_FENCE_PALETTE);
+                    g_palette[random(0x400)] ^= 1u + random(255);
+                    ++g_generation[0]; ++g_generation[1];
+                    break;
+                case 4: case 5:
+                    nds_gpu2d_drain(NDS_GPU2D_FENCE_OAM);
+                    g_oam[random(0x400)] ^= 1u + random(255);
+                    ++g_generation[0]; ++g_generation[1];
+                    break;
+                case 6:
+                    nds_gpu2d_drain(NDS_GPU2D_FENCE_VRAM);
+                    vram[random(vram.size())] ^= 1u + random(255);
+                    ++g_generation[0]; ++g_generation[1];
+                    break;
+                case 7: g_3d_deferred = random(4) != 0; break;
+                case 8:
+                    nds_gpu2d_set_fixed_size_layers(
+                        static_cast<uint8_t>(random(32)), 0.5f, 128, 192);
+                    if (!random(4)) g_3d_output_width = random(2) ? 340 : 256;
+                    if (!random(4)) nds_gpu2d_hold_screen(random(2), random(3));
+                    break;
+            }
+        };
+        for (int frame = 0; frame < 160; ++frame) {
+            nds_gpu2d_note_owned_hd_presented();
+            nds_gpu2d_start_frame();
+            if (random(2)) for (uint32_t n = random(4); n; --n) change();
+            const uint32_t split = random(4) ? 999u : random(192);
+            for (uint32_t y = 0; y < 192; ++y) {
+                if (y == split) change();
+                nds_gpu2d_render_scanline(y);
+            }
+            nds_gpu2d_vblank();
+            nds_gpu2d_finish_frame();
+            for (int s = 0; s < 2; ++s) {
+                images.push_back(hash(nds_gpu2d_framebuffer(s), 256 * 192));
+                nds_gpu2d_invalidate_hd_frame();
+                uint16_t width = 0;
+                const uint32_t* image = nds_gpu2d_adaptive_framebuffer(s, &width);
+                images.push_back(hash(image, size_t(width) * 192));
+                NdsGpu2dFixedLayersFrame fixed{};
+                if (nds_gpu2d_fixed_layers_frame(&fixed)) {
+                    images.push_back(hash(fixed.layer, 256 * 192));
+                    images.push_back(hash(fixed.base, size_t(width) * 192));
+                }
+                NdsGpu2dHdFrame hd{};
+                if (s == 0 && nds_gpu2d_hd_frame_take(&hd, &shown[frame & 1])) {
+                    images.push_back(hash(hd.top_pixels, size_t(hd.width) * 384));
+                    images.push_back(hash(hd.below_pixels, size_t(hd.width) * 384));
+                }
+            }
+        }
+        return images;
+    };
+    bool ok = true;
+    uint64_t lines = 0, composites = 0;
+    for (uint32_t seed = 1; seed <= 12; ++seed) {
+        const unsigned workers = seed % 3;
+        const auto plain = play(false, workers, seed * 7919u);
+        g_lines_kept = g_composites_kept = 0;
+        const auto kept = play(true, workers, seed * 7919u);
+        if (kept != plain) {
+            ok = false;
+            size_t i = 0;
+            while (i < kept.size() && i < plain.size() && kept[i] == plain[i]) ++i;
+            std::printf("reuse: seed %u image %zu of %zu/%zu differs\n", seed, i,
+                        kept.size(), plain.size());
+        }
+        lines += g_lines_kept;
+        composites += g_composites_kept;
+    }
+    std::printf("reuse: %llu lines, %llu composites kept\n",
+                static_cast<unsigned long long>(lines),
+                static_cast<unsigned long long>(composites));
+    nds_gpu2d_set_threaded(false, 1);
+    nds_gpu2d_set_adaptive_workers(0);
+    nds_gpu2d_set_hd_emit(false);
+    nds_gpu2d_set_fixed_layers_consumer(false);
+    nds_gpu2d_set_fixed_size_layers(0, 1.0f, 0, 0);
+    g_3d_deferred = false;
+    g_3d_output_width = 256;
+    g_generation_counted = false;
+    g_unit = {};
+    return require(ok) && require(lines > 100000u) && require(composites > 100u);
+}
+
 #ifndef NDS_GPU2D_REFERENCE_ONLY
 int main() {
     if (!test_window_raw_decode()) return 1;
@@ -963,6 +1119,7 @@ int main() {
     if (!test_direct_window_scanline_latch()) return 16;
     if (!test_native_aspect_hd_keeps_native_fallback()) return 17;
     if (!test_wide_hd_skips_cpu_3d()) return 18;
+    if (!test_reuse_matches_redraw()) return 19;
     return 0;
 }
 #endif

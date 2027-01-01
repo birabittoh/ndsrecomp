@@ -22,6 +22,12 @@ class NDS;
 // blended towards the older one's, run through a private geometry engine.
 // Host-only: the guest never sees it (save only after
 // nds_gx_interp_show_real, whose pointers a savestate can serialise).
+//
+// Making it takes a slow CPU more than half a frame, so it has a thread of its
+// own (nds_gx_interp_set_threaded). Work starts at the SWAP_BUFFERS, which a
+// game holding its images for two frames sends most of a frame before the
+// VBlank that shows them, and whoever draws the image waits for what is left.
+// All calls but nds_gx_interp_presented belong to the emulation thread.
 
 struct NdsGxInterpStats {
     uint64_t images = 0;         // halfway images handed to the renderer
@@ -46,8 +52,19 @@ void nds_gx_interp_after_vblank(melonDS::GPU3D& gpu3d, melonDS::NDS& nds,
                                 bool active, NdsGxInterpTarget target,
                                 bool flushed, bool swap, bool new_image,
                                 NdsGxInterpStats* stats);
+void nds_gx_interp_set_threaded(bool enabled);
+
+// Since the last call: images made, the mean time each took, how long before
+// its VBlank the work started and how long the drawing waited for it.
+struct NdsGxInterpTiming {
+    uint32_t images = 0;
+    double work_ms = 0, lead_ms = 0, wait_ms = 0;
+};
+NdsGxInterpTiming nds_gx_interp_take_timing();
+
 // The halfway list for this frame's presentation, when target is
-// Presentation and one is showing.
+// Presentation and one is showing. From the thread that draws, until the next
+// nds_gx_interp_after_vblank.
 bool nds_gx_interp_presented(melonDS::Polygon* const** list, uint32_t* count);
 // Puts the real render list back.
 void nds_gx_interp_show_real(melonDS::GPU3D& gpu3d);

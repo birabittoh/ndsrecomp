@@ -67,6 +67,61 @@ int main() {
         try { handoff.Join(); } catch (const std::runtime_error&) { cpu_error=true; }
         require(cpu_error,"CPU error was hidden");
         handoff.Start([] {}); handoff.Join(); // no stale request/error on rearm
+        // A posted request overlaps its producer, comes before a later
+        // borrow and the join, and its error is the frame's.
+        std::atomic<bool> went_on=false, posted_ran=false;
+        handoff.Start([&] {
+            nds_cpu_render_post([&] {
+                while (!went_on.load()) std::this_thread::yield();
+                posted_ran.store(true);
+            });
+            went_on.store(true);
+            nds_cpu_render_main([&] { require(posted_ran.load(),"borrow overtook a posted request"); });
+            posted_ran.store(false);
+            nds_cpu_render_post([&] { posted_ran.store(true); });
+            nds_cpu_render_wait_posted();
+            require(posted_ran.load(),"wait returned before the posted request ran");
+            posted_ran.store(false);
+            nds_cpu_render_post([&] { posted_ran.store(true); });
+        });
+        handoff.Join();
+        require(posted_ran.load() && handoff.FrameDone(),"join left a posted request behind");
+        handoff.Start([] { nds_cpu_render_post([] { throw std::runtime_error("posted fault"); }); });
+        bool posted_error=false;
+        try { handoff.Join(); } catch (const std::runtime_error&) { posted_error=true; }
+        require(posted_error,"posted error was hidden");
+        handoff.Start([] { nds_cpu_render_wait_posted(); }); handoff.Join();
+        // A posted request left by the join does not hold up the next frame,
+        // and comes before anything that frame waits for.
+        std::atomic<unsigned> runs=0;
+        for (unsigned i=0; i<200; ++i) {
+            std::atomic<bool> next_ran=false;
+            handoff.Start([&] { nds_cpu_render_post([&] {
+                while (i%2==0 && !next_ran.load()) std::this_thread::yield();
+                ++runs;
+            }); });
+            while (!handoff.FrameDone()) handoff.ServiceFor(1);
+            handoff.Join(true);
+            require(runs==i,"a posted request that can be left was run");
+            if (i%2==0) {
+                handoff.Start([&] {
+                    next_ran.store(true);
+                    nds_cpu_render_wait_posted();
+                    require(runs==i+1,"the next frame overtook the one left");
+                });
+                if (i%4==0) handoff.RunPosted();
+                handoff.Join(true);
+            } else {
+                nds_cpu_render_wait_posted();  // main runs it itself
+            }
+            require(runs==i+1,"a posted request was lost");
+        }
+        handoff.Start([] { nds_cpu_render_post([] { throw std::runtime_error("left fault"); }); });
+        handoff.Join(true);
+        bool left_error=false;
+        try { handoff.RunPosted(); } catch (const std::runtime_error&) { left_error=true; }
+        require(left_error,"the error of a request left was hidden");
+        handoff.Start([] {}); handoff.Join();
         unsigned drained=0;
         {
             NdsCpuRenderHandoff exiting(clock_ticks);

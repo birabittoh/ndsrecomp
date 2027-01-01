@@ -41,6 +41,10 @@
 #include "shaders/ndsGxVertZ.hlsl.spirv.h"
 #include "shaders/ndsGxVertW.hlsl.spirv.h"
 #include "shaders/ndsGxOpaqueZ.hlsl.spirv.h"
+#include "shaders/ndsGxOpaqueZPlain.hlsl.spirv.h"
+#include "shaders/ndsGxOpaqueZPlainSolid.hlsl.spirv.h"
+#include "shaders/ndsGxOpaqueZSolid.hlsl.spirv.h"
+#include "shaders/ndsGxTransZPlain.hlsl.spirv.h"
 #include "shaders/ndsGxOpaqueW.hlsl.spirv.h"
 #include "shaders/ndsGxTransZ.hlsl.spirv.h"
 #include "shaders/ndsGxTransW.hlsl.spirv.h"
@@ -57,6 +61,10 @@
 #include "shaders/ndsGxVertZ.hlsl.dxil.h"
 #include "shaders/ndsGxVertW.hlsl.dxil.h"
 #include "shaders/ndsGxOpaqueZ.hlsl.dxil.h"
+#include "shaders/ndsGxOpaqueZPlain.hlsl.dxil.h"
+#include "shaders/ndsGxOpaqueZPlainSolid.hlsl.dxil.h"
+#include "shaders/ndsGxOpaqueZSolid.hlsl.dxil.h"
+#include "shaders/ndsGxTransZPlain.hlsl.dxil.h"
 #include "shaders/ndsGxOpaqueW.hlsl.dxil.h"
 #include "shaders/ndsGxTransZ.hlsl.dxil.h"
 #include "shaders/ndsGxTransW.hlsl.dxil.h"
@@ -184,6 +192,12 @@ static_assert(sizeof(GxConfig) <= kConfigBytes);
 
 enum Program : uint8_t { kOpaque, kTrans, kShadow, kNull, kProgramCount };
 
+// Shaders for what most of a scene is made of, same pixels for less work, in
+// Z-buffered frames (see setup_polygon). Bits of DrawState::variant.
+constexpr uint8_t kPlain = 1;   // gx.hlsl PlainColor
+constexpr uint8_t kSolid = 2;   // opaque without holes: depth tested early
+constexpr uint32_t kVariantKeyShift = 20;   // in RendererPolygon::render_key
+
 // Every piece of GL state RenderSceneChunk toggles. Tracked like GL state
 // (each setter changes only its own field) so the pass code below reads as
 // the GL code does, and turned into a pipeline at each draw.
@@ -204,6 +218,7 @@ struct DrawState {
     RenderStencilOp depth_fail_op = RenderStencilOp::KEEP;
     RenderStencilOp pass_op = RenderStencilOp::KEEP;
     bool depth_copy = true;   // the third colour target
+    uint8_t variant = 0;
 
     uint64_t key() const {
         uint64_t k = program;
@@ -222,6 +237,7 @@ struct DrawState {
         k = (k << 4) | uint64_t(depth_fail_op);
         k = (k << 4) | uint64_t(pass_op);
         k = (k << 1) | depth_copy;
+        k = (k << 2) | variant;
         return k;
     }
 };
@@ -327,6 +343,9 @@ struct Renderer {
     // of the shaders' polygon attribute word), so pixel-space polygons
     // behind the world, such as a backdrop, stay hidden as in the frame.
     bool hole_world = false;
+    // The kPlain / kSolid shaders; `variants`: they are in use.
+    std::unique_ptr<RenderShader> opaque_variants[4], trans_plain;
+    bool variants = false, variants_in_turns = false;
     // Bound where a draw has no decoded texture (debug textures).
     std::unique_ptr<RenderTexture> blank;
     bool blank_uploaded = false;
@@ -379,6 +398,7 @@ struct Renderer {
     NdsGpuSums times;
     std::chrono::steady_clock::time_point times_since = std::chrono::steady_clock::now();
     uint64_t timed_polygons = 0;
+    double timed_cpu_ms = 0;
     uint64_t frames = 0;
 
     RendererPolygon polygons[melonDS::kMaxPolygons];
@@ -440,6 +460,18 @@ bool create_shaders(Renderer& r) {
         r.shaders_ps[kOpaque][1] = NDS_SHADER(ndsGxOpaqueW, "PSOpaqueW");
         r.shaders_ps[kTrans][0] = NDS_SHADER(ndsGxTransZ, "PSTransZ");
         r.shaders_ps[kTrans][1] = NDS_SHADER(ndsGxTransW, "PSTransW");
+        r.opaque_variants[kPlain] = NDS_SHADER(ndsGxOpaqueZPlain, "PSOpaqueZPlain");
+        r.opaque_variants[kSolid] = NDS_SHADER(ndsGxOpaqueZSolid, "PSOpaqueZSolid");
+        r.opaque_variants[kPlain | kSolid] =
+            NDS_SHADER(ndsGxOpaqueZPlainSolid, "PSOpaqueZPlainSolid");
+        r.trans_plain = NDS_SHADER(ndsGxTransZPlain, "PSTransZPlain");
+        r.variants = r.opaque_variants[kPlain] && r.opaque_variants[kSolid] &&
+                     r.opaque_variants[kPlain | kSolid] && r.trans_plain;
+        // 0: off. ab: on and off in turns, a turn per line of NDS_GPU_TIMES.
+        if (const char* v = std::getenv("NDS_PLUME_VARIANTS")) {
+            r.variants_in_turns = r.variants && *v == 'a';
+            r.variants &= *v != '0';
+        }
     }
     r.shaders_ps[kShadow][0] = NDS_SHADER(ndsGxShadowZ, "PSShadowZ");
     r.shaders_ps[kShadow][1] = NDS_SHADER(ndsGxShadowW, "PSShadowW");
@@ -479,6 +511,11 @@ bool create_layouts(Renderer& r) {
     return r.final_pipeline != nullptr;
 }
 
+bool pipeline_ready(Renderer& r, const DrawState& s) {
+    std::lock_guard<std::mutex> lock(r.pipelines_mutex);
+    return r.pipelines.count(s.key()) != 0;
+}
+
 RenderPipeline* pipeline_for(Renderer& r, const DrawState& s, bool in_frame = true) {
     const uint64_t key = s.key();
     {
@@ -505,7 +542,9 @@ RenderPipeline* pipeline_for(Renderer& r, const DrawState& s, bool in_frame = tr
         desc.pixelShader = r.null_ps.get();
     } else {
         desc.vertexShader = r.shaders_vs[s.wbuffer].get();
-        desc.pixelShader = r.shaders_ps[s.program][s.wbuffer].get();
+        desc.pixelShader = !s.variant             ? r.shaders_ps[s.program][s.wbuffer].get()
+                           : s.program == kTrans ? r.trans_plain.get()
+                                                 : r.opaque_variants[s.variant].get();
         desc.inputSlots = &input_slot;
         desc.inputSlotsCount = 1;
         desc.inputElements = input_elements;
@@ -658,7 +697,37 @@ bool resize_targets(Renderer& r, Targets& t, Slot (&slots)[kSlots], uint32_t wid
 
 // ── Polygon setup (GLRenderer::SetupPolygon / SetupVertex / BuildPolygons) ──
 
-void setup_polygon(RendererPolygon* rp, const Polygon* polygon) {
+// The shader variants that draw a polygon exactly as the general shaders do.
+uint8_t variant_of(const Polygon& p, uint8_t allowed) {
+    if (!allowed || p.IsShadowMask || p.IsShadow) return 0;
+    const bool full_alpha = (p.Attr & 0x001F0000) == 0x001F0000;
+    const uint32_t format = (p.TexParam >> 26) & 7u;
+    const uint32_t mode = (p.Attr >> 4) & 3u;
+    uint8_t variant = 0;
+    // A translucent polygon of full alpha is drawn by both programs; its
+    // texture has its own alpha, so it is never a 16 colour one.
+    if (format == 3 && mode == 0 && !(p.Attr & melonDS::kTexPageAttrMask) &&
+        !(p.Translucent && full_alpha))
+        variant |= kPlain;
+    // No texture, a decal (the polygon's alpha), or a palette texture whose
+    // colour 0 is not transparent.
+    if (!p.Translucent && full_alpha &&
+        (format == 0 || (mode & 1u) ||
+         (format >= 2 && format <= 4 && !(p.TexParam & (1u << 29)))))
+        variant |= kSolid;
+    return variant & allowed;
+}
+
+// What the frame's registers leave of them.
+uint8_t variants_for(const Renderer& r, const melonDS::GPU3D& g) {
+    if (!r.variants) return 0;
+    uint8_t wanted = kPlain | kSolid;
+    if (!(g.RenderDispCnt & 1u)) wanted &= ~kPlain;   // textures off
+    if (g.RenderAlphaRef >= 31) wanted &= ~kSolid;    // drops even full alpha
+    return wanted;
+}
+
+void setup_polygon(RendererPolygon* rp, const Polygon* polygon, uint8_t variants) {
     rp->poly = polygon;
     rp->set = nullptr;
     rp->render_key = (polygon->Attr >> 14) & 0x1;
@@ -677,6 +746,7 @@ void setup_polygon(RendererPolygon* rp, const Polygon* polygon) {
     } else {
         rp->render_key |= 0x30000;
     }
+    rp->render_key |= uint32_t(variant_of(*polygon, variants)) << kVariantKeyShift;
 }
 
 // Whether a polygon is part of the game's UI, for a screenshot's split:
@@ -878,6 +948,7 @@ public:
     void stencil_mask(uint32_t mask) { s_.write_mask = uint8_t(mask); }
 
     int single(int i) {
+        pick_variant(r_.polygons[i].render_key);
         draw(r_.polygons[i].indices_offset, r_.polygons[i].num_indices, r_.polygons[i].set);
         return 1;
     }
@@ -885,6 +956,7 @@ public:
     // With debug textures, a batch also ends where the texture changes.
     int batch(int i) {
         const uint32_t key = r_.polygons[i].render_key;
+        pick_variant(key);
         const RenderDescriptorSet* set = r_.polygons[i].set;
         int count = 0;
         uint32_t indices = 0;
@@ -903,6 +975,7 @@ public:
         const DrawState saved = s_;
         const uint32_t saved_ref = ref_;
         s_.program = kNull;
+        s_.variant = 0;
         s_.depth_test = false;
         s_.depth_write = false;
         s_.color_write = false;
@@ -920,12 +993,22 @@ public:
     bool failed() const { return failed_; }
 
 private:
+    void pick_variant(uint32_t render_key) {
+        s_.variant = s_.wbuffer ? 0 : uint8_t(render_key >> kVariantKeyShift) & 3u;
+        if (s_.program == kTrans) s_.variant &= kPlain;
+        if (s_.program == kShadow) s_.variant = 0;
+    }
+
     void bind() {
         if (!commands_) {
             if (states_) states_->push_back(s_);
             return;
         }
-        RenderPipeline* pipeline = pipeline_for(r_, s_);
+        // A variant still to be built is not worth a stall: the general shader
+        // draws the same until the warm-up gets to it.
+        DrawState s = s_;
+        if (s.variant && !r_.warm_done.load() && !pipeline_ready(r_, s)) s.variant = 0;
+        RenderPipeline* pipeline = pipeline_for(r_, s);
         if (!pipeline) { failed_ = true; return; }
         if (pipeline != bound_) {
             commands_->setPipeline(pipeline);
@@ -1188,28 +1271,34 @@ void fill_config(GxConfig& c, const melonDS::GPU3D& g, const Targets& t, uint32_
 // clear plane's polygon ID, beyond the two IDs tried here.
 std::vector<DrawState> warm_states(Renderer& r) {
     std::vector<Polygon> polys;
-    const auto add = [&](uint32_t attr, bool translucent, bool shadow_mask, bool shadow) {
+    const auto add = [&](uint32_t attr, bool translucent, bool shadow_mask, bool shadow,
+                         uint32_t texparam = 0) {
         Polygon p{};
+        p.TexParam = texparam;
         p.Attr = attr;
         p.Translucent = translucent;
         p.IsShadowMask = shadow_mask;
         p.IsShadow = shadow;
         polys.push_back(p);
     };
+    constexpr uint32_t kPlainTexture = 3u << 26, kHoles = 1u << 29;
     for (uint32_t equal = 0; equal < 2; ++equal)
-        add((31u << 16) | (equal << 14), false, false, false);
+        for (uint32_t texparam : {0u, kPlainTexture, kPlainTexture | kHoles, (4u << 26) | kHoles})
+            add((31u << 16) | (equal << 14), false, false, false, texparam);
     add(10u << 16, true, true, false);
     for (uint32_t shadow = 0; shadow < 2; ++shadow)
         for (uint32_t alpha : {15u, 31u})
             for (uint32_t equal = 0; equal < 2; ++equal)
                 for (uint32_t fog = 0; fog < 2; ++fog)
                     for (uint32_t depth = 0; depth < 2; ++depth)
-                        add((alpha << 16) | (equal << 14) | (fog << 15) | (depth << 11),
-                            true, false, shadow != 0);
+                        for (uint32_t texparam : {0u, kPlainTexture})
+                            add((alpha << 16) | (equal << 14) | (fog << 15) | (depth << 11),
+                                true, false, shadow != 0, texparam);
     for (uint32_t fog = 0; fog < 2; ++fog)
         for (uint32_t depth = 0; depth < 2; ++depth)
-            add((15u << 16) | (fog << 15) | (depth << 11) | melonDS::kNearestAttrBit, true, false,
-                false);
+            for (uint32_t texparam : {0u, kPlainTexture})
+                add((15u << 16) | (fog << 15) | (depth << 11) | melonDS::kNearestAttrBit, true,
+                    false, false, texparam);
 
     std::vector<DrawState> states;
     for (uint32_t clear_id : {0u, 63u}) {
@@ -1218,7 +1307,7 @@ std::vector<DrawState> warm_states(Renderer& r) {
         r.num_polys = 0;
         r.num_opaque_polys = -1;
         for (const Polygon& p : polys) {
-            setup_polygon(&r.polygons[r.num_polys], &p);
+            setup_polygon(&r.polygons[r.num_polys], &p, r.variants ? kPlain | kSolid : 0);
             if (r.num_opaque_polys < 0 && p.Translucent) r.num_opaque_polys = r.num_polys;
             ++r.num_polys;
         }
@@ -1241,6 +1330,10 @@ std::vector<DrawState> warm_states(Renderer& r) {
                          [key](const DrawState& u) { return u.key() == key; }))
             unique.push_back(s);
     }
+    // The general shaders first: they can stand in for the others.
+    std::stable_sort(unique.begin(), unique.end(), [](const DrawState& a, const DrawState& b) {
+        return (a.variant != 0) < (b.variant != 0);
+    });
     return unique;
 }
 
@@ -1651,6 +1744,11 @@ bool nds_plume3d_drawn() {
     return g_renderer && g_renderer->valid && g_renderer->targets.output;
 }
 
+bool nds_plume3d_draw_expected(const melonDS::GPU3D& g3) {
+    return g_renderer && g_renderer->valid && g_renderer->want_width != 0 &&
+           g_renderer->want_height != 0 && !(g3.RenderDispCnt & (1u << 14));
+}
+
 void nds_plume3d_request_capture() {
     // A new request wants the next frame, whatever an older one left.
     g_capture_state.store(1);
@@ -1783,6 +1881,10 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
     const uint32_t render_width = g3.GetShownWidth();
 
     // Render list.
+    // (The pass with the world as holes needs the general shaders.)
+    const bool wbuffer = count > 0 && polygons[0]->WBuffer;
+    const uint8_t variants =
+        filter == kScreenPolygons || wbuffer ? 0 : variants_for(r, g3);
     r.num_polys = 0;
     r.num_opaque_polys = -1;
     for (uint32_t i = 0; i < count && i < melonDS::kMaxPolygons; ++i) {
@@ -1794,7 +1896,7 @@ bool draw_pass(Renderer& r, const melonDS::GPU& gpu, melonDS::Polygon* const* po
         // The UI pass keeps the world's opaque polygons, as holes; its
         // translucent ones would only tint what is behind them.
         if (filter == kScreenPolygons && !ui && poly->Translucent) continue;
-        setup_polygon(&r.polygons[r.num_polys], poly);
+        setup_polygon(&r.polygons[r.num_polys], poly, variants);
         if (r.num_opaque_polys < 0 && poly->Translucent) r.num_opaque_polys = r.num_polys;
         ++r.num_polys;
     }
@@ -2037,20 +2139,23 @@ void log_gpu_times(Renderer& r, const melonDS::GPU3D& g3) {
     if (!nds_gpu_times_on()) return;
     r.timed_polygons += uint64_t(r.num_polys);
     const double elapsed = ms_since(r.times_since);
-    if (elapsed < 10000.0) return;
+    if (elapsed < (r.variants_in_turns ? 3000.0 : 10000.0)) return;
     const uint32_t frames = r.times.frames;
     std::fprintf(stderr, "[gpu] 3D %ux%u, %.1f/s, %.0f polygons, edges %s, fog %s, %s: "
-                         "polygons %.2f ms, final %.2f ms; repeats kept %u (%u with other "
+                         "polygons %.2f ms, final %.2f ms, CPU %.2f ms, variants %s; repeats kept %u (%u with other "
                          "textures), drawn again %u\n",
                  r.targets.width, r.targets.height, frames * 1000.0 / elapsed,
                  frames ? double(r.timed_polygons) / frames : 0.0,
                  (g3.RenderDispCnt & (1u << 5)) ? "on" : "off",
                  (g3.RenderDispCnt & (1u << 7)) ? "on" : "off",
                  r.num_polys > 0 && r.polygons[0].poly->WBuffer ? "W" : "Z",
-                 r.times.mean(0), r.times.mean(1), r.held_count, r.held_textures, r.redrawn);
+                 r.times.mean(0), r.times.mean(1),
+                 frames ? r.timed_cpu_ms / frames : 0.0, r.variants ? "on" : "off", r.held_count, r.held_textures, r.redrawn);
     r.held_count = r.held_textures = r.redrawn = 0;
     r.times = {};
     r.timed_polygons = 0;
+    r.timed_cpu_ms = 0;
+    if (r.variants_in_turns) r.variants = !r.variants;
     r.times_since = Clock::now();
 }
 
@@ -2150,6 +2255,7 @@ void nds_plume3d_render(const melonDS::GPU& gpu, melonDS::Polygon* const* polygo
         pipelines = r.pipelines.size();
     }
     ++r.frames;
+    r.timed_cpu_ms += ms_since(frame_start);
     log_gpu_times(r, g3);
     const double frame_ms = ms_since(frame_start);
     // What a freeze looks like from here: the frame's own CPU time, and why.
