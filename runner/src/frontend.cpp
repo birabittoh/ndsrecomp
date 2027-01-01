@@ -9051,11 +9051,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         } else {
             turbo_pace_next = 0;
         }
-        // Real-time audio: while the game runs behind (the drain did not
-        // have to wait), the guest's sound driver makes up what the device
-        // is short of the steady target during the next frame (spu.h
-        // nds_spu_catchup), so music keeps its tempo. Capped at three frames
-        // of sound per frame, enough down to a quarter of full speed.
+        // Real-time audio: while the game runs behind, the guest's sound
+        // driver makes up what the device is short of the steady target
+        // during the next frame (spu.h nds_spu_catchup), so music keeps its
+        // tempo. Capped at three frames of sound per frame, enough down to a
+        // quarter of full speed.
+        // Only when the frames really take too long: the device pulls more
+        // than a frame at a time, so at full speed the queue is often below
+        // the target too, and sound added there is sound the pacing then
+        // waits for (the game ran 3% slow).
         {
             // With the CPU handoff the worker is already emulating the
             // next frame, and catch-up it mixed since this frame's sound was
@@ -9068,7 +9072,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #endif
             const uint64_t expected = queued + in_flight;
             uint32_t owed = 0;
-            if (audio && audio_started && !turbo_active &&
+            if (audio && audio_started && !turbo_active && frame_behind &&
                 !audio_queue.paced && expected < audio_steady_floor)
                 owed = static_cast<uint32_t>(std::min<uint64_t>(
                     audio_steady_floor - expected, kCatchUpMaxFrames));

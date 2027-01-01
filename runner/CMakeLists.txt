@@ -1789,6 +1789,10 @@ target_include_directories(cpu_render_handoff_test PRIVATE src)
 target_link_libraries(cpu_render_handoff_test PRIVATE Threads::Threads)
 add_test(NAME cpu_render_handoff_test COMMAND cpu_render_handoff_test)
 
+add_executable(audio_stretch_test tests/audio_stretch_test.cpp)
+target_include_directories(audio_stretch_test PRIVATE src)
+add_test(NAME audio_stretch_test COMMAND audio_stretch_test)
+
   add_executable(rom_folder_test
       tests/rom_folder_test.cpp
       src/rom_folder.cpp

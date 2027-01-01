@@ -74,7 +74,9 @@ public:
         reset_locked();
     }
 
-    // Grains played below tempo 1 so far (monotonic): the queue ran low.
+    // Grains that played less input than output so far (monotonic): below
+    // tempo 1, or moved back because the next grain was not all there yet.
+    // The queue ran low, and a game paced by the audio lost that time.
     uint64_t slowed_hops() {
         std::lock_guard<std::mutex> lock(mutex_);
         return slowed_hops_;
@@ -170,6 +172,11 @@ private:
         const uint64_t avail_end = write_;
         if (!have_prev_ && avail_end - prev_end_ < kW) return false;
 
+        // Only now: input for this grain may have arrived since the last one.
+        // Clamping there moved back, and lost time, for input that was only
+        // not there yet, and made queued() say more than there was.
+        pos_ = std::min(pos_, double(avail_end - kW));
+
         // Tempo from the smoothed level (~100 ms time constant).
         const uint64_t ipos = static_cast<uint64_t>(pos_);
         const double level = avail_end > ipos ? double(avail_end - ipos) : 0.0;
@@ -181,9 +188,13 @@ private:
         }
 
         uint64_t s = prev_end_;
+        bool repeated = false;
         if (have_prev_) {
             const uint64_t lo = std::max(trim_, ipos > kSeek ? ipos - kSeek : 0);
             const uint64_t hi = std::min(ipos + kSeek, avail_end - kW);
+            // One large device pull can get here with the smoothed level,
+            // and so the tempo, still normal.
+            repeated = prev_end_ > hi;
             if (hi < lo) {
                 s = std::max(trim_, std::min(lo, avail_end - kW));
             } else if (prev_end_ < lo || prev_end_ > hi) {
@@ -213,7 +224,7 @@ private:
                 acc_[i * 2u + c] = window_[kH + i] * sample(s + kH + i, c);
             }
         }
-        if (tempo < 1.0) ++slowed_hops_;
+        if (tempo < 1.0 || repeated) ++slowed_hops_;
         out_count_ = kH;
         prev_end_ = s + kH;
         have_prev_ = true;
@@ -221,10 +232,10 @@ private:
         // At tempo 1 the nominal position follows the played grains again,
         // so drift left by a slow stretch cannot force a later seek.
         pos_ = tempo < 1.0 ? pos_ + kH * tempo : double(prev_end_);
-        const double max_pos = double(avail_end - kW);
-        if (pos_ > max_pos) pos_ = max_pos;
         if (pos_ < double(trim_)) pos_ = double(trim_);
-        const uint64_t npos = static_cast<uint64_t>(pos_);
+        // Keep a whole grain: the next one may have to start again from here.
+        const uint64_t npos =
+            std::min(static_cast<uint64_t>(pos_), avail_end - kW);
         const uint64_t keep = std::min(prev_end_,
                                        npos > kSeek ? npos - kSeek : 0);
         trim_ = std::max(trim_, keep);
