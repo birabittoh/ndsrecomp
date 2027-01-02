@@ -7227,6 +7227,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             touch_button_place_unsaved = false;
             runtime_menu_save(&runtime_menu_state);
         }
+        if (nds_title_setting_take_save())
+            runtime_menu_save(&runtime_menu_state);
         // The fast-forward toggle goes off with its button.
         if (turbo_toggled &&
             !nds_touch_button_shown(nds_touch_button_fast_forward()))

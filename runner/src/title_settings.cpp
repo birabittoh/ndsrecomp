@@ -82,6 +82,20 @@ bool nds_title_setting_set(int id, int value) {
 }
 
 namespace {
+std::atomic<bool> g_setting_save{false};
+}  // namespace
+
+bool nds_title_setting_keep(int id, int value) {
+    if (!nds_title_setting_set(id, value)) return false;
+    g_setting_save.store(true, std::memory_order_release);
+    return true;
+}
+
+bool nds_title_setting_take_save() {
+    return g_setting_save.exchange(false, std::memory_order_acquire);
+}
+
+namespace {
 struct ZoomBinding {
     int value_id = -1;
     int mode_id = -1;

@@ -122,6 +122,10 @@ int nds_touch_button_place_setting(int id);
 constexpr int kNdsTouchButtonPlaceMax = 1 << 24;
 void nds_touch_button_set_place(int id, int value);
 int nds_touch_button_place(int id);
+// The same value for a button a title draws itself: from its centre (native DS
+// pixels, x 0 the first of the 256 native columns), and back; false for 0.
+int nds_touch_button_pack_place(double x, double y);
+bool nds_touch_button_unpack_place(int value, double* x, double* y);
 // How many DS pixels a sprite's pixel takes (1 without one), kept within
 // 0.25 to 1. Called on the frontend thread.
 void nds_touch_buttons_set_sprite_scale(double (*scale)());

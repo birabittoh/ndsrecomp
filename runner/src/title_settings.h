@@ -45,6 +45,9 @@ struct NdsTitleSetting {
 int nds_title_setting_register(const NdsTitleSetting* setting);
 // Any thread.
 int nds_title_setting_value(int id);
+// Changes a setting from the title, and has the frontend save the settings.
+// False (and no change) when the value is out of range. Any thread.
+bool nds_title_setting_keep(int id, int value);
 
 // How tall the frontend shows the main DS screen, in window points (logical
 // pixels, so a HiDPI display counts like a standard one), for settings that
@@ -383,3 +386,5 @@ const NdsTitleSetting* nds_title_setting_at(int id);
 int nds_title_setting_find(const char* key);
 // False (and no change) when the value is out of range or not a choice.
 bool nds_title_setting_set(int id, int value);
+// Whether nds_title_setting_keep changed one since the last call.
+bool nds_title_setting_take_save();

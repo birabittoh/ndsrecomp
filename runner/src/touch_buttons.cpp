@@ -592,26 +592,37 @@ bool nds_touch_button_is_sprite(int id) {
 
 void nds_touch_button_set_place(int id, int value) {
     if (id < 0 || id >= kNdsTouchButtonMax) return;
-    if (value > 0) {
-        g_place_x[id].store(float((value - 1) / kPlaceSpan - kPlaceBias),
-                            std::memory_order_relaxed);
-        g_place_y[id].store(float((value - 1) % kPlaceSpan - kPlaceBias),
-                            std::memory_order_relaxed);
+    double x = 0, y = 0;
+    const bool placed = nds_touch_button_unpack_place(value, &x, &y);
+    if (placed) {
+        g_place_x[id].store(float(x), std::memory_order_relaxed);
+        g_place_y[id].store(float(y), std::memory_order_relaxed);
     }
-    g_placed[id].store(value > 0, std::memory_order_release);
+    g_placed[id].store(placed, std::memory_order_release);
 }
 
 int nds_touch_button_place(int id) {
     if (id < 0 || id >= kNdsTouchButtonMax ||
         !g_placed[id].load(std::memory_order_acquire))
         return 0;
-    auto part = [](float v) {
+    return nds_touch_button_pack_place(
+        g_place_x[id].load(std::memory_order_relaxed),
+        g_place_y[id].load(std::memory_order_relaxed));
+}
+
+int nds_touch_button_pack_place(double x, double y) {
+    auto part = [](double v) {
         return std::clamp(static_cast<int>(std::lround(v)) + kPlaceBias, 0,
                           kPlaceSpan - 1);
     };
-    return 1 +
-           part(g_place_x[id].load(std::memory_order_relaxed)) * kPlaceSpan +
-           part(g_place_y[id].load(std::memory_order_relaxed));
+    return 1 + part(x) * kPlaceSpan + part(y);
+}
+
+bool nds_touch_button_unpack_place(int value, double* x, double* y) {
+    if (value <= 0) return false;
+    *x = (value - 1) / kPlaceSpan - kPlaceBias;
+    *y = (value - 1) % kPlaceSpan - kPlaceBias;
+    return true;
 }
 
 void nds_touch_buttons_set_sprite_scale(double (*scale)()) {
