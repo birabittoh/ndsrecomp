@@ -1087,8 +1087,10 @@ bool touch_ui_unscale(float* x, float* y) {
     const float ay = g_touch_ui_anchor_y.load(std::memory_order_relaxed);
     // Something the title draws at its native place (DQ9's Menu button) is
     // hit where it is shown, unless the shrunken UI is shown there too.
+    // Not while a tap beside the UI counts as one outside it.
     int rx0, ry0, rx1, ry1;
-    if (nds_title_unscaled_touch_rect(&rx0, &ry0, &rx1, &ry1) &&
+    if (!nds_title_touch_outside() &&
+        nds_title_unscaled_touch_rect(&rx0, &ry0, &rx1, &ry1) &&
         *x >= float(rx0) && *x < float(rx1) &&
         *y >= float(ry0) && *y < float(ry1)) {
         const float inside_x0 = ax * (1.0f - s);
@@ -1102,6 +1104,18 @@ bool touch_ui_unscale(float* x, float* y) {
     *y = ay + (*y - ay) / s;
     return *x >= 0.0f && *x < kScreenWidth && *y >= 0.0f &&
            *y < kScreenHeight;
+}
+
+// Where the guest's pen goes for a press outside the title's UI
+// (nds_title_touch_outside). Not 0: DQ9 takes a pen at x or y 0 for none.
+constexpr uint16_t kTouchOutsideX = 1, kTouchOutsideY = 1;
+
+// Whether (x, y), the touchscreen's native DS pixels as displayed, is outside
+// the title's UI: beyond the native screen, or beside the shrunken UI on it.
+bool touch_outside_ui(float x, float y) {
+    if (!nds_title_touch_outside()) return false;
+    return x < 0.0f || x >= kScreenWidth || y < 0.0f || y >= kScreenHeight ||
+           !touch_ui_unscale(&x, &y);
 }
 
 // The touchscreen point (DS pixels) under a pointer in the renderer's
@@ -5482,9 +5496,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     // pressed, where the guest's press is (carried inside the screen), and
     // the guest's pen, kept while the pointer is off the view.
     bool touch_stick = false;
-    // Or a tap beyond the native screen (nds_title_touch_outside), held at
-    // its nearest edge point.
-    bool touch_edge = false;
+    // Or a press outside the title's UI (nds_title_touch_outside), held at
+    // kTouchOutsideX/Y.
+    bool touch_outside = false;
     float touch_stick_press_x = 0.0f, touch_stick_press_y = 0.0f;
     float touch_stick_guest_x = 0.0f, touch_stick_guest_y = 0.0f;
     float touch_stick_x = 0.0f, touch_stick_y = 0.0f;
@@ -5525,6 +5539,8 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     float virtual_stylus_ds_x = 128.0f, virtual_stylus_ds_y = 96.0f;
     int virtual_stylus_press_screen = -1;
     bool virtual_stylus_touching = false;
+    // The tap held started outside the title's UI (touch_outside_ui).
+    bool virtual_stylus_outside = false;
     bool virtual_stylus_was_active = false;
     float virtual_stylus_move_x = 0.0f, virtual_stylus_move_y = 0.0f;
     bool virtual_stylus_pad_trigger_left_held = false;
@@ -5779,13 +5795,17 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
         nds_title_set_top_pointer(0, 0, false);
         float ux = static_cast<float>(cx), uy = static_cast<float>(cy);
+        if (press) virtual_stylus_outside = touch_outside_ui(ux, uy);
         const bool mapped = touch_ui_unscale(&ux, &uy);
         const uint16_t tx = static_cast<uint16_t>(
             std::clamp<int>(static_cast<int>(ux), 0, kScreenWidth - 1));
         const uint16_t ty = static_cast<uint16_t>(
             std::clamp<int>(static_cast<int>(uy), 0, kScreenHeight - 1));
-        const bool touching = virtual_stylus_press_screen == 1 && mapped;
-        if (touching)
+        const bool touching = virtual_stylus_press_screen == 1 &&
+                              (mapped || virtual_stylus_outside);
+        if (touching && !mapped)
+            nds_set_touch(kTouchOutsideX, kTouchOutsideY, true);
+        else if (touching)
             nds_set_touch(tx, ty, true);
         else if (virtual_stylus_touching)
             nds_set_touch(0, 0, false);
@@ -5991,6 +6011,16 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint32_t audio_max_queue = 0;
     uint64_t host_key_presses = 0;
     uint64_t host_touch_presses = 0;
+    // touch_outside_ui for the last converted mouse event, at (x, y).
+    const auto pointer_outside_ui = [&](float x, float y) {
+        if (g_wide_touch_hit.valid)
+            return touch_outside_ui(g_wide_touch_hit.x, g_wide_touch_hit.y);
+        const bool own_origin =
+            options.screen_layout == NdsScreenLayout::Separate ||
+            options.screen_layout == NdsScreenLayout::Single;
+        return touch_outside_ui(x - bottom_content_left,
+                                own_origin ? y : y - kScreenHeight);
+    };
     int last_touch_event_x = -1;
     int last_touch_event_y = -1;
     bool selftest_key_down = false;
@@ -7789,30 +7819,15 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     static_cast<int>(std::floor(touch_stick_press_y)),
                     static_cast<int>(std::floor(touch_stick_press_x)),
                     static_cast<int>(std::floor(touch_stick_press_y)));
-                // Beyond the native screen with no stick: a tap at its nearest
-                // edge point, in the guest's own (unscaled) coordinates.
-                touch_edge = !touch_stick && !g_touch_press_on_ui &&
-                             g_wide_touch_hit.valid &&
-                             nds_title_touch_outside() &&
-                             (g_wide_touch_hit.x < 0.0f ||
-                              g_wide_touch_hit.x >= kScreenWidth ||
-                              g_wide_touch_hit.y < 0.0f ||
-                              g_wide_touch_hit.y >= kScreenHeight);
-                if (touch_edge) {
-                    touch_stick_x = std::clamp(g_wide_touch_hit.x, 0.0f,
-                                               kScreenWidth - 1.0f);
-                    touch_stick_y = std::clamp(g_wide_touch_hit.y, 0.0f,
-                                               kScreenHeight - 1.0f);
-                    event.button.x = bottom_content_left + touch_stick_x;
-                    event.button.y = touch_stick_y;
-                }
+                touch_outside = !touch_stick && !g_touch_press_on_ui &&
+                                pointer_outside_ui(event.button.x,
+                                                   event.button.y);
                 last_touch_event_x = event.button.x;
                 last_touch_event_y = event.button.y;
                 touch_release_pending = false;
                 touch_frames_held = 0;
-                if (touch_edge)
-                    nds_set_touch(static_cast<uint16_t>(touch_stick_x),
-                                  static_cast<uint16_t>(touch_stick_y), true);
+                if (touch_outside)
+                    nds_set_touch(kTouchOutsideX, kTouchOutsideY, true);
                 else
                     set_touch_from_mouse(event.button.x, event.button.y, true,
                                          options.screen_layout,
@@ -7825,7 +7840,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                 mouse_down) {
                 mouse_down = false;
                 touch_stick = false;
-                touch_edge = false;
+                touch_outside = false;
                 g_touch_press_on_ui = false;
                 if (touch_button_latched >= 0 && touch_button_latch_frames < 0)
                     touch_button_latch_frames = 6;
@@ -7879,22 +7894,12 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     set_touch_from_mouse(
                         bottom_content_left + touch_stick_x, touch_stick_y,
                         true, options.screen_layout, bottom_logical_width);
-                } else if (touch_edge && g_wide_touch_hit.valid &&
-                           (g_wide_touch_hit.x < 0.0f ||
-                            g_wide_touch_hit.x >= kScreenWidth ||
-                            g_wide_touch_hit.y < 0.0f ||
-                            g_wide_touch_hit.y >= kScreenHeight)) {
-                    // Still beyond the screen: the pen slides along its edge.
-                    touch_stick_x = std::clamp(g_wide_touch_hit.x, 0.0f,
-                                               kScreenWidth - 1.0f);
-                    touch_stick_y = std::clamp(g_wide_touch_hit.y, 0.0f,
-                                               kScreenHeight - 1.0f);
-                    last_touch_event_x = bottom_content_left + touch_stick_x;
-                    last_touch_event_y = touch_stick_y;
-                    nds_set_touch(static_cast<uint16_t>(touch_stick_x),
-                                  static_cast<uint16_t>(touch_stick_y), true);
+                } else if (touch_outside &&
+                           pointer_outside_ui(event.motion.x,
+                                              event.motion.y)) {
+                    // Still outside the UI: the pen stays where it is.
                 } else {
-                    touch_edge = false;
+                    touch_outside = false;
                     set_touch_from_mouse(event.motion.x, event.motion.y, true,
                                          options.screen_layout,
                                          bottom_logical_width);

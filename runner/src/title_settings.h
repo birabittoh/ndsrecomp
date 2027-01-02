@@ -137,11 +137,12 @@ bool nds_title_touch_ui_hit();
 // it, the frontend reads it.
 void nds_title_set_touch_stick(bool stick);
 bool nds_title_touch_stick();
-// While set (and no stick), a press on the widened touchscreen view beyond
-// the native 256 x 192 is a tap at the nearest point of that screen's edge,
-// and the pen follows it there while held: a title's "tap outside the window
-// to close it" works over the whole view. Off by default. The title thread
-// sets it, the frontend reads it.
+// While set (and no stick), a press outside the title's UI, beyond the native
+// 256 x 192 of a widened touchscreen view or beside the scaled-down UI on it,
+// is a tap at the screen's top left corner, (1, 1), held there while the
+// pointer stays outside: a title's "tap outside the window to close it" works
+// over the whole view. nds_title_set_unscaled_touch_rect is not used
+// meanwhile. Off by default. The title thread sets it, the frontend reads it.
 void nds_title_set_touch_outside(bool outside);
 bool nds_title_touch_outside();
 // The stick held on a widened view, where the pointer really is (native DS
