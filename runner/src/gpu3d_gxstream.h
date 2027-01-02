@@ -84,6 +84,25 @@ struct NdsGxUnit {
     uint32_t first_matrix = 0, matrices = 0;  // in NdsGxStreamIndex::matrices
     uint64_t signature = 0;
     bool moving = false;          // has a blended command outside texture mode
+    bool located = false;         // `at` is known
+    float at[3] = {};             // where its matrix is, from the object's root
+};
+
+// One object drawn: from a position matrix loaded anew to the next one. What
+// hangs from it (its place in the world, its bones, its meshes) is in the
+// units between. A load inside an object, while matrices the object stored
+// are still to be used (a skinned joint), starts none.
+struct NdsGxObject {
+    uint32_t first_unit = 0, end_unit = 0;
+    uint64_t signature = 0;       // of all its units
+    int32_t load = -1;            // the command that loads its root, if one does
+    int32_t projection = -1;      // the projection's, likewise
+    bool camera = false;          // `load` is the camera, as for most objects
+    // Its first matrix in use: rows of three, the translation last. From the
+    // camera's load when `camera`, so a still object stays where it is
+    // whatever the camera does.
+    float place[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    float reach = -1;             // how far away it is, if in perspective
 };
 
 // What blending works out about one stream alone. An image is blended twice,
@@ -95,7 +114,11 @@ struct NdsGxStreamIndex {
     // The commands whose parameters are matrix entries, and their poses.
     std::vector<uint32_t> matrices;
     std::vector<NdsGxPose> poses;
-    std::vector<std::pair<uint64_t, uint32_t>> moving;  // by signature, unit
+    std::vector<NdsGxObject> objects;
+    std::vector<std::pair<uint64_t, uint32_t>> by_signature;  // objects
+    int32_t camera = -1;         // a command that loads the camera
+    int32_t projection = -1;     // and the projection used with it
+    uint32_t start_slots = 0;    // position slots used as the last image left them
 };
 
 struct NdsGxStream {
@@ -174,26 +197,32 @@ struct NdsGxLerpStats {
 };
 
 // The stream between `a` (t = 0) and `b` (t = 1): b's commands, with the
-// matrix parameters of the units both images share blended, and the start
-// state's matrices blended too. A unit is a run of matrix commands and what
-// is drawn with it; it is the same in both images when every command other
-// than a matrix one is identical (same vertices, texcoords, normals, stack
-// slots), and among look-alikes (two copies of one model) the one whose
-// matrices moved least is taken. False when too little of `b` is in `a`.
+// matrix parameters blended towards a's, and the start state's matrices too.
+//
+// What is matched is whole objects, never single matrices: every object sends
+// the same few commands for its place, and two copies of a model the same
+// bones, so matching those one by one mixes up objects when one appears or
+// leaves. Two objects are the same when all but their matrices is identical
+// and each is the other's nearest in the world, no further than something
+// moves in one image; failing that (an object just past the edge of the view
+// sends its place only) when they are in the same place. An object without a
+// match stays as in `b`, seen from the halfway camera.
+//
+// False when the images are too different (a cut, a menu).
 // How each unit of `b` was treated, for diagnostics.
 enum class NdsGxUnitStatus : uint8_t {
     Still,        // sets no blended matrix
     Blended,      // matched in `a`
-    NoSignature,  // nothing in `a` draws the same
-    Implausible,  // same signature, but a matrix entry jumped too far
-    Taken,        // its look-alikes in `a` went to cheaper matches
+    NoObject,     // its object is not in `a`
+    Implausible,  // matched, but a matrix entry jumped too far
+    NoUnit,       // its object is in `a`, without this unit
 };
 
 struct NdsGxUnitMatch {
     uint32_t begin = 0, end = 0;  // command range in `b`
     int32_t a_begin = -1;         // its partner's first command in `a`
     NdsGxUnitStatus status = NdsGxUnitStatus::Still;
-    int64_t cost = -1;
+    int32_t object = -1;
 };
 
 bool nds_gx_lerp_streams(const NdsGxStream& a, const NdsGxStream& b, float t,

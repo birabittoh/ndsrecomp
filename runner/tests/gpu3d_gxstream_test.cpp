@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -390,6 +391,85 @@ void test_hires_z() {
     check(flat && flat->HiresZ[0] == flat->FinalZ[0], "no perspective: HiresZ is FinalZ");
 }
 
+// A scene as NNS G3D sends one: each object loads the projection and the
+// camera, then its place as a unit of its own, then a mesh on two bones.
+struct Crowd {
+    struct One { int32_t x; int16_t size; int32_t swing; };
+    static Builder image(const std::vector<One>& all, int32_t camera_x) {
+        Builder b;
+        b.mode(0);
+        b.identity();
+        b.mode(2);
+        b.cmd(0x60, {0xBFFF0000u});
+        const uint32_t one = uint32_t(kOne);
+        for (const One& o : all) {
+            b.mode(0);
+            b.cmd(0x16, {one, 0, 0, 0, 0, one, 0, 0, 0, 0, uint32_t(-4107), uint32_t(-kOne),
+                         0, 0, uint32_t(-513), 0});
+            b.mode(2);
+            b.cmd(0x17, {one, 0, 0, 0, one, 0, 0, 0, one, uint32_t(camera_x), 0,
+                         uint32_t(-20 * kOne)});
+            b.cmd(0x30, {0});
+            b.cmd(0x19, {one, 0, 0, 0, one, 0, 0, 0, one, uint32_t(o.x), 0, 0});
+            b.cmd(0x1B, {one, one, one});
+            b.cmd(0x2A, {0});
+            b.cmd(0x13, {0});
+            b.translate(0, o.swing, 0);
+            b.cmd(0x13, {1});
+            b.cmd(0x14, {0});
+            b.triangle(o.size);
+            b.cmd(0x14, {1});
+            b.triangle(o.size);
+        }
+        b.swap();
+        return b;
+    }
+    // The halfway image of two crowds has each triangle of `b` within
+    // `slack` of where `expected` gives it, in DS pixels.
+    static void expect(const std::vector<One>& before, const std::vector<One>& after,
+                       int32_t camera_before, int32_t camera_after,
+                       const std::vector<One>& halfway, int32_t camera_halfway,
+                       const char* what) {
+        const auto engine = std::make_unique<Engine>();  // too big for the stack
+        Engine& e = *engine;
+        NdsGxStream a, b, mid, truth;
+        check(e.frame(image(before, camera_before), &a), "crowd a");
+        check(e.frame(image(after, camera_after), &b), "crowd b");
+        check(e.frame(image(halfway, camera_halfway), &truth), "crowd halfway");
+        NdsGxReplayer made(e.nds), real(e.nds);
+        check(nds_gx_lerp_streams(a, b, 0.5f, &mid, nullptr), what);
+        check(made.run(mid) && real.run(truth) && made.count() == real.count() &&
+                  made.count() == 2 * after.size(), what);
+        for (uint32_t i = 0; i < made.count() && i < real.count(); ++i)
+            check(std::abs(centroid_x(*made.polygons()[i]) - centroid_x(*real.polygons()[i])) < 0.3f,
+                  what);
+    }
+};
+
+void test_crowd() {
+    const int32_t u = kOne;
+    // Each walks a little; the camera moves as well.
+    Crowd::expect({{-4 * u, 0x1000, 0}, {3 * u, 0x1000, 200}},
+                  {{-4 * u + 800, 0x1000, 100}, {3 * u - 800, 0x1000, 0}}, 0, 1000,
+                  {{-4 * u + 400, 0x1000, 50}, {3 * u - 400, 0x1000, 100}}, 500,
+                  "two copies blend with themselves");
+    // One comes into view, drawn first.
+    Crowd::expect({{3 * u, 0x1000, 200}},
+                  {{-4 * u, 0x1000, 100}, {3 * u - 800, 0x1000, 0}}, 0, 1000,
+                  {{-4 * u, 0x1000, 100}, {3 * u - 400, 0x1000, 100}}, 500,
+                  "a copy coming into view leaves the other alone");
+    // One comes as another leaves: a row of tiles the camera passes.
+    Crowd::expect({{-6 * u, 0x1000, 0}, {-3 * u, 0x1000, 0}, {0, 0x1000, 0}},
+                  {{-3 * u, 0x1000, 0}, {0, 0x1000, 0}, {3 * u, 0x1000, 0}}, 2 * u, u,
+                  {{-3 * u, 0x1000, 0}, {0, 0x1000, 0}, {3 * u, 0x1000, 0}}, 3 * u / 2,
+                  "a new tile is not the one that left");
+    // The same with another model leaving: their places look alike as well.
+    Crowd::expect({{-6 * u, 0x1200, 0}, {-3 * u, 0x1000, 0}, {0, 0x1400, 0}},
+                  {{-3 * u, 0x1000, 0}, {0, 0x1400, 0}, {3 * u, 0x1100, 0}}, 2 * u, u,
+                  {{-3 * u, 0x1000, 0}, {0, 0x1400, 0}, {3 * u, 0x1100, 0}}, 3 * u / 2,
+                  "a new object does not take another's place");
+}
+
 void test_start_needs_a_swap() {
     melonDS::NDS nds;
     GPU3D& g = nds.GPU.GPU3D;
@@ -419,6 +499,7 @@ int main() {
     test_jump();
     test_fast_turn();
     test_hires_z();
+    test_crowd();
     test_start_needs_a_swap();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

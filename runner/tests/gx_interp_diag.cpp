@@ -200,9 +200,9 @@ const char* status_name(NdsGxUnitStatus s) {
     switch (s) {
         case NdsGxUnitStatus::Still: return "still";
         case NdsGxUnitStatus::Blended: return "blended";
-        case NdsGxUnitStatus::NoSignature: return "no-signature";
+        case NdsGxUnitStatus::NoObject: return "no-object";
         case NdsGxUnitStatus::Implausible: return "implausible";
-        case NdsGxUnitStatus::Taken: return "taken";
+        case NdsGxUnitStatus::NoUnit: return "no-unit";
     }
     return "?";
 }
@@ -606,8 +606,8 @@ int main(int argc, char** argv) {
             std::printf("\npair %u -> %u, units:\n", a.vblank, b.vblank);
             for (size_t u = 0; u < r.units.size(); ++u) {
                 const NdsGxUnitMatch& m = r.units[u];
-                std::printf("  unit %zu [%u,%u) %s cost %lld: %s\n", u, m.begin, m.end,
-                            status_name(m.status), static_cast<long long>(m.cost),
+                std::printf("  object %d unit %zu [%u,%u) %s a %d: %s\n", m.object, u, m.begin, m.end,
+                            status_name(m.status), m.a_begin,
                             describe_unit(b.stream, m).c_str());
             }
             std::vector<int> shown;

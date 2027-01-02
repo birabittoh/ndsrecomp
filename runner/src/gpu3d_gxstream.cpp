@@ -305,7 +305,7 @@ bool blend_command(uint8_t op, const int32_t* a, const int32_t* b, uint32_t n, f
     }
 }
 
-uint64_t mix(uint64_t hash, uint32_t value) {
+uint64_t mix(uint64_t hash, uint64_t value) {
     hash ^= value;
     hash *= 1099511628211ull;
     return hash ^ (hash >> 31);
@@ -324,16 +324,27 @@ void matrix_modes(const NdsGxStream& s, std::vector<uint8_t>* modes) {
     }
 }
 
+bool is_load(uint8_t op) { return op == 0x16 || op == 0x17; }
+bool is_position(uint8_t mode) { return mode == 1 || mode == 2; }
+
 void split_units(const NdsGxStream& s, const std::vector<uint8_t>& modes,
                  std::vector<Unit>* units, std::vector<uint32_t>* matrices) {
     units->clear();
     matrices->clear();
+    // A matrix set anew (with the mode command before it) also starts a unit:
+    // what is left of the last object's matrix commands depends on that object.
+    const auto sets = [&](size_t i) {
+        return (is_load(s.ops[i]) && modes[i] != 3) ||
+               (s.ops[i] == 0x15 && is_position(modes[i]));
+    };
     for (size_t i = 0; i < s.size(); ++i) {
         const uint8_t op = s.ops[i];
         // The swap stands alone, so the last model's unit looks the same
         // whether or not anything follows it.
         if (i == 0 || op == 0x50 || s.ops[i - 1] == 0x50 ||
-            (is_matrix(op) && !is_matrix(s.ops[i - 1]))) {
+            (is_matrix(op) && !is_matrix(s.ops[i - 1])) ||
+            (op == 0x10 && i + 1 < s.size() && sets(i + 1)) ||
+            (s.ops[i - 1] != 0x10 && sets(i))) {
             if (!units->empty()) units->back().end = uint32_t(i);
             Unit unit;
             unit.begin = uint32_t(i);
@@ -342,21 +353,262 @@ void split_units(const NdsGxStream& s, const std::vector<uint8_t>& modes,
             units->push_back(unit);
         }
         Unit& unit = units->back();
-        unit.signature = mix(unit.signature, op);
-        const uint32_t* p = &s.params[s.first[i]];
         const uint32_t n = s.count(i);
+        // The command and its first parameter in one step: an image has some
+        // 15000 commands, nearly all of one or two parameters.
+        uint64_t word = op | n << 8;
         if (is_blended(op)) {
             if (modes[i] != 3) unit.moving = true;
             matrices->push_back(uint32_t(i));
             ++unit.matrices;
-        } else if (op == 0x29) {
+        } else if (n > 0 && !is_soft(op)) {
+            const uint32_t* p = &s.params[s.first[i]];
             // Polygon alpha fades; the rest says what is drawn.
-            unit.signature = mix(unit.signature, p[0] & ~0x001F0000u);
-        } else if (!is_soft(op)) {
-            for (uint32_t k = 0; k < n; ++k) unit.signature = mix(unit.signature, p[k]);
+            word |= uint64_t(op == 0x29 ? p[0] & ~0x001F0000u : p[0]) << 32;
+            for (uint32_t k = 1; k < n; ++k) word = mix(word, p[k]);
         }
+        unit.signature = mix(unit.signature, word);
     }
     if (!units->empty()) units->back().end = uint32_t(s.size());
+}
+
+const int32_t* params_of(const NdsGxStream& s, uint32_t i) {
+    return reinterpret_cast<const int32_t*>(s.params.data() + s.first[i]);
+}
+
+// Whether commands `i` of `a` and `j` of `b` are the same, parameters too.
+bool same_command(const NdsGxStream& a, uint32_t i, const NdsGxStream& b, uint32_t j) {
+    const uint32_t n = b.count(j);
+    return a.ops[i] == b.ops[j] && a.count(i) == n &&
+           std::memcmp(params_of(a, i), params_of(b, j), n * 4) == 0;
+}
+
+// A position matrix without its last column: rows of three, the translation
+// last. Enough to tell where things are; nothing is drawn with it.
+struct Affine {
+    float m[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    bool known = true;
+};
+
+constexpr float kUnit = 1.f / 4096;
+
+Affine affine_of(uint8_t op, const int32_t* p) {
+    Affine out;
+    const int stride = op == 0x16 || op == 0x18 ? 4 : 3;
+    const int rows = op == 0x1A ? 3 : 4;
+    for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < 3; ++c) out.m[r * 3 + c] = float(p[r * stride + c]) * kUnit;
+    return out;
+}
+
+// p, then c: the DS multiplies row vectors.
+Affine combine(const Affine& p, const Affine& c) {
+    Affine out;
+    out.known = p.known && c.known;
+    for (int r = 0; r < 4; ++r)
+        for (int k = 0; k < 3; ++k)
+            out.m[r * 3 + k] = p.m[r * 3] * c.m[k] + p.m[r * 3 + 1] * c.m[3 + k] +
+                               p.m[r * 3 + 2] * c.m[6 + k] + (r == 3 ? c.m[9 + k] : 0.f);
+    return out;
+}
+
+void apply_position(uint8_t op, const int32_t* p, Affine* m) {
+    if (op == 0x1B) {
+        for (int i = 0; i < 9; ++i) m->m[i] *= float(p[i / 3]) * kUnit;
+    } else if (op == 0x1C) {
+        for (int k = 0; k < 3; ++k)
+            m->m[9 + k] += (float(p[0]) * m->m[k] + float(p[1]) * m->m[3 + k] +
+                            float(p[2]) * m->m[6 + k]) * kUnit;
+    } else {
+        *m = combine(affine_of(op, p), *m);
+    }
+}
+
+// Follows the position matrix stack: call one of the two for each command, or
+// read() after a written() that gave -1.
+struct Walk {
+    int sp;
+    explicit Walk(const NdsGxStream& s) : sp(s.start.pos_sp) {}
+    // The slot command `i` writes or reads, or -1.
+    int written(const NdsGxStream& s, uint32_t i, uint8_t mode) {
+        if (!is_position(mode)) return -1;
+        if (s.ops[i] == 0x13) return int(s.params[s.first[i]] & 31u);
+        if (s.ops[i] != 0x11) return -1;
+        const int slot = sp & 31;
+        sp = (sp + 1) & 63;
+        return slot;
+    }
+    int read(const NdsGxStream& s, uint32_t i, uint8_t mode) {
+        if (!is_position(mode)) return -1;
+        if (s.ops[i] == 0x14) return int(s.params[s.first[i]] & 31u);
+        if (s.ops[i] != 0x12) return -1;
+        sp = (sp - (int32_t(s.params[s.first[i]] << 26) >> 26)) & 63;
+        return sp & 31;
+    }
+};
+
+using Object = NdsGxObject;
+
+// Cuts the stream into objects and works out where each one is.
+void find_objects(const NdsGxStream& s, NdsGxStreamIndex* index) {
+    const std::vector<uint8_t>& modes = index->modes;
+    std::vector<Unit>& units = index->units;
+    std::vector<Object>& objects = index->objects;
+    objects.clear();
+    index->start_slots = 0;
+
+    // Until which command each store is used.
+    static thread_local std::vector<uint32_t> used_until;
+    used_until.assign(s.size(), 0);
+    {
+        Walk walk(s);
+        int32_t store[32];
+        std::fill_n(store, 32, -1);
+        for (const Unit& unit : units) {
+            // A unit's matrix commands come first.
+            for (uint32_t i = unit.begin; i < unit.end && is_matrix(s.ops[i]); ++i) {
+                if (const int w = walk.written(s, i, modes[i]); w >= 0) store[w] = int32_t(i);
+                else if (const int r = walk.read(s, i, modes[i]); r >= 0) {
+                    if (store[r] >= 0) used_until[size_t(store[r])] = i;
+                    else index->start_slots |= 1u << r;
+                }
+            }
+        }
+    }
+
+    Walk walk(s);
+    Affine at, root, slots[32];
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 3; ++c) at.m[r * 3 + c] = float(s.start.pos[r * 4 + c]) * kUnit;
+    for (Affine& slot : slots) slot.known = false;
+    const int32_t* projection = s.start.proj;
+    int32_t projection_load = -1;
+    bool plain_projection = true;
+    uint32_t live = 0;   // the last use of anything this object stored
+    bool placed = false;
+
+    const auto place = [&] {
+        if (placed) return;
+        placed = true;
+        Object& o = objects.back();
+        std::copy_n(at.m, 12, o.place);
+        o.projection = projection_load;
+        if (!plain_projection || !projection || projection[11] == 0) return;
+        const Affine seen = combine(at, root);
+        float reach = 0;
+        for (int c = 0; c < 4; ++c) {
+            if (c == 2) continue;
+            const float v = (seen.m[9] * float(projection[c]) + seen.m[10] * float(projection[4 + c]) +
+                             seen.m[11] * float(projection[8 + c]) + float(projection[12 + c])) * kUnit;
+            reach = std::max(reach, std::fabs(v));
+        }
+        o.reach = reach;
+    };
+    for (uint32_t u = 0; u < units.size(); ++u) {
+        Unit& unit = units[u];
+        if (u == 0) objects.emplace_back();
+        for (uint32_t i = unit.begin; i < unit.end; ++i) {
+            const uint8_t op = s.ops[i], mode = modes[i];
+            if (!is_matrix(op)) {
+                if (placed) break;  // nor do any follow
+                if ((op >= 0x23 && op <= 0x28) || op == 0x70) place();
+                continue;
+            }
+            const int32_t* p = params_of(s, i);
+            if (mode == 0) {
+                if (is_load(op)) {
+                    plain_projection = op == 0x16;
+                    projection = p;
+                    projection_load = int32_t(i);
+                } else if (op != 0x10 && op != 0x11 && op != 0x13) {
+                    // A skinned joint clears it for a while; `place` has run
+                    // by then. Anything else is not worked out.
+                    plain_projection = false;
+                }
+                continue;
+            }
+            if (!is_position(mode) || op == 0x10) continue;
+            if (is_load(op) || op == 0x15) {
+                if (live > i) {
+                    place();
+                    at.known = false;
+                    continue;
+                }
+                // The next object, with the projection sent just before it.
+                uint32_t first = u;
+                if (u > objects.back().first_unit + 1 && projection_load >= 0 &&
+                    uint32_t(projection_load) >= units[u - 1].begin &&
+                    uint32_t(projection_load) < units[u - 1].end)
+                    first = u - 1;
+                place();
+                if (first > objects.back().first_unit) {
+                    objects.back().end_unit = first;
+                    objects.emplace_back();
+                    objects.back().first_unit = first;
+                }
+                objects.back().load = op == 0x15 ? -1 : int32_t(i);
+                placed = false;
+                live = 0;
+                at = Affine{};
+                root = op == 0x15 ? Affine{} : affine_of(op, p);
+                continue;
+            }
+            if (const int w = walk.written(s, i, mode); w >= 0) {
+                place();
+                slots[w] = at;
+                live = std::max(live, used_until[i]);
+            } else if (const int r = walk.read(s, i, mode); r >= 0) {
+                at = slots[r];
+            } else if (is_blended(op)) {
+                apply_position(op, p, &at);
+            }
+        }
+        unit.located = at.known;
+        std::copy_n(at.m + 9, 3, unit.at);
+    }
+    if (objects.empty()) return;
+    place();
+    objects.back().end_unit = uint32_t(units.size());
+    for (Object& o : objects) {
+        o.signature = 1469598103934665603ull;
+        for (uint32_t u = o.first_unit; u < o.end_unit; ++u) {
+            o.signature = mix(o.signature, uint32_t(units[u].signature));
+            o.signature = mix(o.signature, uint32_t(units[u].signature >> 32));
+        }
+    }
+
+    // The camera: what most objects in perspective load. When each loads
+    // another one, the camera is part of their places and is not known.
+    index->camera = index->projection = -1;
+    uint32_t most = 0;
+    struct Seen { int32_t load; uint32_t count; int32_t projection; };
+    static thread_local std::vector<Seen> seen;
+    seen.clear();
+    for (const Object& o : objects) {
+        if (o.load < 0 || o.reach < 0) continue;
+        auto it = std::find_if(seen.begin(), seen.end(), [&](const Seen& x) {
+            return same_command(s, uint32_t(x.load), s, uint32_t(o.load));
+        });
+        if (it == seen.end()) {
+            if (seen.size() == 16) continue;
+            it = seen.insert(seen.end(), {o.load, 0, o.projection});
+        }
+        if (++it->count > most) {
+            most = it->count;
+            index->camera = it->load;
+            index->projection = it->projection;
+        }
+    }
+    if (most == 1 && seen.size() > 1) index->camera = index->projection = -1;
+    for (Object& o : objects) {
+        if (o.load < 0) continue;
+        const uint32_t load = uint32_t(o.load);
+        o.camera = index->camera >= 0 && same_command(s, uint32_t(index->camera), s, load);
+        if (o.camera) continue;
+        Affine local;
+        std::copy_n(o.place, 12, local.m);
+        std::copy_n(combine(local, affine_of(s.ops[load], params_of(s, load))).m, 12, o.place);
+    }
 }
 
 NdsGxStreamIndex& index_of(const NdsGxStream& s) {
@@ -365,38 +617,217 @@ NdsGxStreamIndex& index_of(const NdsGxStream& s) {
     matrix_modes(s, &index.modes);
     split_units(s, index.modes, &index.units, &index.matrices);
     index.poses.assign(index.matrices.size(), Pose{});
-    index.moving.clear();
-    for (uint32_t i = 0; i < index.units.size(); ++i)
-        if (index.units[i].moving) index.moving.emplace_back(index.units[i].signature, i);
-    std::sort(index.moving.begin(), index.moving.end());
+    find_objects(s, &index);
+    index.by_signature.clear();
+    for (uint32_t i = 0; i < index.objects.size(); ++i)
+        index.by_signature.emplace_back(index.objects[i].signature, i);
+    std::sort(index.by_signature.begin(), index.by_signature.end());
     index.valid = true;
     return index;
 }
 
-// The summed movement of the blended entries of two units with the same
-// signature, or -1 when they are not the same thing (or the signature hash
-// collided).
-int64_t unit_cost(const NdsGxStream& a, const Unit& ua, const NdsGxStream& b, const Unit& ub) {
-    // The same commands, and so as many parameters to each.
-    if (ua.end - ua.begin != ub.end - ub.begin ||
-        std::memcmp(&a.ops[ua.begin], &b.ops[ub.begin], ub.end - ub.begin) != 0)
-        return -1;
-    int64_t cost = 0;
-    for (uint32_t k = 0; k < ub.matrices; ++k) {
-        const uint32_t ma = ua.first_matrix + k, mb = ub.first_matrix + k;
-        const uint32_t i = a.index.matrices[ma], j = b.index.matrices[mb];
-        if (a.index.modes[i] == 3) continue;
-        const auto* pa = reinterpret_cast<const int32_t*>(&a.params[a.first[i]]);
-        const auto* pb = reinterpret_cast<const int32_t*>(&b.params[b.first[j]]);
-        const uint32_t n = b.count(j);
-        if (a.count(i) != n || !blend_command(b.ops[j], pa, pb, n, 0.5f, nullptr,
-                                              &a.index.poses[ma], &b.index.poses[mb]))
-            return -1;
-        for (uint32_t e = 0; e < n; ++e)
-            cost += std::llabs(int64_t(pb[e]) - int64_t(pa[e]));
-    }
-    return cost;
+// How far apart two objects are: the way between them, and their turn as if
+// at a twentieth of their distance from the eye.
+float distance(const Object& a, const Object& b) {
+    float way = 0, turn = 0;
+    for (int i = 9; i < 12; ++i) way += (a.place[i] - b.place[i]) * (a.place[i] - b.place[i]);
+    for (int i = 0; i < 9; ++i) turn += (a.place[i] - b.place[i]) * (a.place[i] - b.place[i]);
+    const float arm = 0.05f * std::max(1.f, b.reach);
+    return std::sqrt(way + turn * arm * arm);
 }
+
+// The most one thing moves in one image, as a part of its distance from the
+// eye. In Dragon Quest IX's field the fastest move by 0.018 of it, and the
+// tiles a grotto is made of are 0.1 apart: taking a neighbour for the same
+// tile throws it across the view.
+constexpr float kMaxWay = 0.05f;
+// For two objects whose commands differ.
+constexpr float kMaxWayAltered = 0.025f;
+
+float limit_of(const Object& a, const Object& b, float part) {
+    // With no perspective, or no camera to tell its movement from theirs, the
+    // entries decide (plausible()).
+    if (a.reach < 0 || b.reach < 0 || !a.camera || !b.camera) return 1e30f;
+    return part * std::max(a.reach, b.reach);
+}
+
+// Pairs the objects of `of_a` and `of_b` that are each other's nearest, or as
+// near as it. Both lists in drawing order, which decides between equals.
+void pair_nearest(const std::vector<Object>& a, const std::vector<uint32_t>& of_a,
+                  const std::vector<Object>& b, const std::vector<uint32_t>& of_b, float part,
+                  std::vector<int32_t>* b_to_a, std::vector<uint8_t>* a_used) {
+    // Most things stand still: no search for those.
+    size_t left = 0;
+    for (size_t j = 0, i = 0; j < of_b.size(); ++j) {
+        const Object& ob = b[of_b[j]];
+        if ((*b_to_a)[of_b[j]] >= 0) continue;
+        bool found = false;
+        for (size_t n = 0; n < of_a.size() && !found; ++n) {
+            const size_t k = (i + n) % of_a.size();
+            const Object& oa = a[of_a[k]];
+            if ((*a_used)[of_a[k]] || oa.camera != ob.camera ||
+                std::memcmp(oa.place, ob.place, sizeof oa.place) != 0)
+                continue;
+            (*b_to_a)[of_b[j]] = int32_t(of_a[k]);
+            (*a_used)[of_a[k]] = 1;
+            i = k + 1;
+            found = true;
+        }
+        left += !found;
+    }
+    if (left == 0) return;
+    struct Candidate {
+        float way;
+        uint32_t b, a;
+    };
+    static thread_local std::vector<Candidate> candidates;
+    static thread_local std::vector<float> nearest_to_a;
+    candidates.clear();
+    // The nearest of all, matched ones too: what is nearest to a thing that
+    // stood still is another one.
+    nearest_to_a.assign(of_a.size(), 1e30f);
+    for (size_t k = 0; k < of_a.size(); ++k) {
+        if ((*a_used)[of_a[k]]) continue;
+        for (const uint32_t j : of_b)
+            if (a[of_a[k]].camera == b[j].camera)
+                nearest_to_a[k] = std::min(nearest_to_a[k], distance(a[of_a[k]], b[j]));
+    }
+    const auto as_near = [](float way, float nearest) { return way <= nearest * 1.01f + 0.002f; };
+    for (const uint32_t j : of_b) {
+        if ((*b_to_a)[j] >= 0) continue;
+        float nearest = 1e30f;
+        for (const uint32_t i : of_a)
+            if (a[i].camera == b[j].camera) nearest = std::min(nearest, distance(a[i], b[j]));
+        for (size_t k = 0; k < of_a.size(); ++k) {
+            const uint32_t i = of_a[k];
+            if ((*a_used)[i] || a[i].camera != b[j].camera) continue;
+            const float way = distance(a[i], b[j]);
+            if (as_near(way, nearest) && as_near(way, nearest_to_a[k]) &&
+                way <= limit_of(a[i], b[j], part))
+                candidates.push_back({way, j, i});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& l, const Candidate& r) {
+        return l.way != r.way ? l.way < r.way : (l.b != r.b ? l.b < r.b : l.a < r.a);
+    });
+    for (const Candidate& c : candidates) {
+        if ((*b_to_a)[c.b] >= 0 || (*a_used)[c.a]) continue;
+        (*b_to_a)[c.b] = int32_t(c.a);
+        (*a_used)[c.a] = 1;
+    }
+}
+
+// Which object of `a` each of b's is, or -1.
+void match_objects(const NdsGxStreamIndex& a, const NdsGxStreamIndex& b,
+                   std::vector<int32_t>* b_to_a) {
+    static thread_local std::vector<uint8_t> a_used;
+    static thread_local std::vector<uint32_t> of_a, of_b;
+    b_to_a->assign(b.objects.size(), -1);
+    a_used.assign(a.objects.size(), 0);
+    size_t i = 0;
+    for (size_t j = 0; j < b.by_signature.size();) {
+        const uint64_t signature = b.by_signature[j].first;
+        of_a.clear();
+        of_b.clear();
+        for (; j < b.by_signature.size() && b.by_signature[j].first == signature; ++j)
+            of_b.push_back(b.by_signature[j].second);
+        while (i < a.by_signature.size() && a.by_signature[i].first < signature) ++i;
+        for (; i < a.by_signature.size() && a.by_signature[i].first == signature; ++i)
+            of_a.push_back(a.by_signature[i].second);
+        if (!of_a.empty())
+            pair_nearest(a.objects, of_a, b.objects, of_b, kMaxWay, b_to_a, &a_used);
+    }
+    of_a.clear();
+    of_b.clear();
+    for (uint32_t k = 0; k < a.objects.size(); ++k)
+        if (!a_used[k]) of_a.push_back(k);
+    for (uint32_t k = 0; k < b.objects.size(); ++k)
+        if ((*b_to_a)[k] < 0) of_b.push_back(k);
+    if (!of_a.empty() && !of_b.empty())
+        pair_nearest(a.objects, of_a, b.objects, of_b, kMaxWayAltered, b_to_a, &a_used);
+}
+
+bool same_shape(const NdsGxStream& a, const Unit& ua, const NdsGxStream& b, const Unit& ub) {
+    return ua.signature == ub.signature && ua.end - ua.begin == ub.end - ub.begin &&
+           ua.matrices == ub.matrices &&
+           std::memcmp(&a.ops[ua.begin], &b.ops[ub.begin], ub.end - ub.begin) == 0;
+}
+
+// The units of two matched objects that are the same, in order.
+void match_units(const NdsGxStream& a, const Object& oa, const NdsGxStream& b, const Object& ob,
+                 std::vector<int32_t>* b_to_a) {
+    const bool identical = oa.signature == ob.signature;
+    const float limit = limit_of(oa, ob, kMaxWay);
+    uint32_t next = oa.first_unit;
+    for (uint32_t u = ob.first_unit; u < ob.end_unit && next < oa.end_unit; ++u) {
+        const Unit& ub = b.index.units[u];
+        const uint32_t last = identical ? next + 1 : std::min(oa.end_unit, next + 16);
+        for (uint32_t v = next; v < last; ++v) {
+            const Unit& ua = a.index.units[v];
+            if (!same_shape(a, ua, b, ub)) continue;
+            if (!identical && ua.located && ub.located) {
+                float way = 0;
+                for (int k = 0; k < 3; ++k)
+                    way = std::max(way, std::fabs(ua.at[k] - ub.at[k]));
+                if (way > limit) continue;
+            }
+            (*b_to_a)[u] = int32_t(v);
+            next = v + 1;
+            break;
+        }
+        if (identical && (*b_to_a)[u] < 0) ++next;
+    }
+}
+
+// Brings what `b` shows through its camera to where a's camera saw it:
+// the inverse of b's camera, then a's.
+struct ViewBack {
+    bool valid = false;
+    double m[12] = {};
+
+    ViewBack(const NdsGxStream& a, const NdsGxStream& b) {
+        const uint32_t i = uint32_t(a.index.camera), j = uint32_t(b.index.camera);
+        double ca[12], cb[12], inverse[12];
+        const auto read = [](const NdsGxStream& s, uint32_t c, double* out) {
+            const int stride = s.ops[c] == 0x16 ? 4 : 3;
+            for (int k = 0; k < 12; ++k)
+                out[k] = params_of(s, c)[k / 3 * stride + k % 3] / 4096.0;
+        };
+        read(a, i, ca);
+        read(b, j, cb);
+        double det = 0;
+        for (int k = 0; k < 3; ++k)
+            det += cb[k] * (cb[3 + (k + 1) % 3] * cb[6 + (k + 2) % 3] -
+                            cb[3 + (k + 2) % 3] * cb[6 + (k + 1) % 3]);
+        if (std::fabs(det) < 1e-6) return;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) {
+                const int r1 = (c + 1) % 3 * 3, r2 = (c + 2) % 3 * 3;
+                const int c1 = (r + 1) % 3, c2 = (r + 2) % 3;
+                inverse[r * 3 + c] = (cb[r1 + c1] * cb[r2 + c2] - cb[r1 + c2] * cb[r2 + c1]) / det;
+            }
+        for (int c = 0; c < 3; ++c)
+            inverse[9 + c] = -(cb[9] * inverse[c] + cb[10] * inverse[3 + c] + cb[11] * inverse[6 + c]);
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c)
+                m[r * 3 + c] = inverse[r * 3] * ca[c] + inverse[r * 3 + 1] * ca[3 + c] +
+                               inverse[r * 3 + 2] * ca[6 + c] + (r == 3 ? ca[9 + c] : 0);
+        valid = true;
+    }
+
+    // A load's parameters.
+    void apply(uint8_t op, const int32_t* p, int32_t* out) const {
+        const int stride = op == 0x16 ? 4 : 3;
+        std::copy_n(p, op == 0x16 ? 16 : 12, out);
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 3; ++c) {
+                const int32_t* row = p + r * stride;
+                out[r * stride + c] = int32_t(std::llround(
+                    row[0] * m[c] + row[1] * m[3 + c] + row[2] * m[6 + c] +
+                    (r == 3 ? m[9 + c] * 4096 : 0)));
+            }
+    }
+};
 
 // A 4x4 matrix halfway, or b's own when the two are not one thing moving.
 void blend_matrix(const int32_t* a, const int32_t* b, float t, int32_t* out) {
@@ -410,13 +841,15 @@ void blend_matrix(const int32_t* a, const int32_t* b, float t, int32_t* out) {
 }
 
 void blend_state(const NdsGxGeometryState& a, const NdsGxGeometryState& b, float t,
-                 NdsGxGeometryState* out) {
+                 uint32_t slots, NdsGxGeometryState* out) {
     *out = b;
     blend_matrix(a.proj, b.proj, t, out->proj);
     blend_matrix(a.pos, b.pos, t, out->pos);
     blend_matrix(a.vec, b.vec, t, out->vec);
     blend_matrix(a.proj_stack, b.proj_stack, t, out->proj_stack);
     for (int i = 0; i < 32; ++i) {
+        // The others are written before they are read.
+        if (!(slots >> i & 1u)) continue;
         blend_matrix(a.pos_stack[i], b.pos_stack[i], t, out->pos_stack[i]);
         blend_matrix(a.vec_stack[i], b.vec_stack[i], t, out->vec_stack[i]);
     }
@@ -606,85 +1039,111 @@ bool nds_gx_lerp_streams(const NdsGxStream& a, const NdsGxStream& b, float t,
 
     NdsGxStreamIndex& index_a = index_of(a);
     NdsGxStreamIndex& index_b = index_of(b);
-    const std::vector<Unit>& units_a = index_a.units;
-    const std::vector<Unit>& units_b = index_b.units;
-    st.units = units_b.size();
+    st.units = index_b.units.size();
     st.commands = b.size();
 
-    struct Candidate {
-        int64_t cost;
-        uint32_t b, a;
+    static thread_local std::vector<int32_t> objects, units;
+    match_objects(index_a, index_b, &objects);
+    units.assign(index_b.units.size(), -1);
+    for (uint32_t o = 0; o < objects.size(); ++o)
+        if (objects[o] >= 0)
+            match_units(a, index_a.objects[size_t(objects[o])], b, index_b.objects[o], &units);
+
+    // The camera and its projection, sent again for every object: blended once.
+    struct Shared {
+        int32_t a = -1, b = -1;
+        bool moves = false;
+        int32_t mid[16] = {};
     };
-    static thread_local std::vector<Candidate> candidates;
-    candidates.clear();
-    if (report) {
-        report->assign(units_b.size(), NdsGxUnitMatch{});
-        for (uint32_t j = 0; j < units_b.size(); ++j) {
-            (*report)[j].begin = units_b[j].begin;
-            (*report)[j].end = units_b[j].end;
-        }
-    }
-    for (uint32_t j = 0; j < units_b.size(); ++j) {
-        if (!units_b[j].moving) continue;
-        ++st.moving_units;
-        const uint64_t signature = units_b[j].signature;
-        auto found = std::lower_bound(index_a.moving.begin(), index_a.moving.end(),
-                                      std::make_pair(signature, 0u));
-        if (report) (*report)[j].status = NdsGxUnitStatus::NoSignature;
-        if (found == index_a.moving.end() || found->first != signature) continue;
-        bool any = false;
-        for (; found != index_a.moving.end() && found->first == signature; ++found) {
-            const uint32_t i = found->second;
-            const int64_t cost = unit_cost(a, units_a[i], b, units_b[j]);
-            if (cost >= 0) candidates.push_back({cost, j, i});
-            any |= cost >= 0;
-        }
-        if (report)
-            (*report)[j].status = any ? NdsGxUnitStatus::Taken : NdsGxUnitStatus::Implausible;
-    }
-    // Look-alikes: each copy takes the one that moved least.
-    std::sort(candidates.begin(), candidates.end(), [](const Candidate& l, const Candidate& r) {
-        return l.cost != r.cost ? l.cost < r.cost : (l.b != r.b ? l.b < r.b : l.a < r.a);
-    });
-    static thread_local std::vector<int32_t> b_to_a;
-    static thread_local std::vector<uint8_t> a_used;
-    b_to_a.assign(units_b.size(), -1);
-    a_used.assign(units_a.size(), 0);
-    for (const Candidate& c : candidates) {
-        if (b_to_a[c.b] >= 0 || a_used[c.a]) continue;
-        b_to_a[c.b] = int32_t(c.a);
-        a_used[c.a] = 1;
-        ++st.blended_units;
-        if (report) {
-            (*report)[c.b].status = NdsGxUnitStatus::Blended;
-            (*report)[c.b].a_begin = int32_t(units_a[c.a].begin);
-            (*report)[c.b].cost = c.cost;
-        }
-    }
-    // Below half, the two images are different scenes (a cut, a menu).
-    if (st.moving_units > 0 && st.blended_units * 2 < st.moving_units) return false;
+    const auto share = [&](int32_t i, int32_t j) {
+        Shared s;
+        if (i < 0 || j < 0 || a.ops[size_t(i)] != b.ops[size_t(j)]) return s;
+        Pose pose_a, pose_b;
+        s.moves = blend_command(b.ops[size_t(j)], params_of(a, uint32_t(i)),
+                                params_of(b, uint32_t(j)), b.count(size_t(j)), t, s.mid, &pose_a,
+                                &pose_b);
+        s.a = i;
+        s.b = j;
+        return s;
+    };
+    const Shared camera = share(index_a.camera, index_b.camera);
+    const Shared projection = share(index_a.projection, index_b.projection);
+    // A cut: the camera is elsewhere.
+    if (camera.b >= 0 && !camera.moves) return false;
 
     out->index.valid = false;
     out->ops = b.ops;
     out->first = b.first;
     out->params = b.params;
     out->complete = true;
-    blend_state(a.start, b.start, t, &out->start);
-    for (uint32_t u = 0; u < units_b.size(); ++u) {
-        if (b_to_a[u] < 0) continue;
-        const Unit& ua = units_a[size_t(b_to_a[u])];
-        const Unit& ub = units_b[u];
-        for (uint32_t k = 0; k < ub.matrices; ++k) {
-            const uint32_t ma = ua.first_matrix + k, mb = ub.first_matrix + k;
-            const uint32_t i = index_a.matrices[ma], j = index_b.matrices[mb];
-            if (index_b.modes[j] == 3) continue;
-            const auto* pa = reinterpret_cast<const int32_t*>(&a.params[a.first[i]]);
-            auto* po = reinterpret_cast<int32_t*>(&out->params[b.first[j]]);
-            // Checked by unit_cost; b's own values stay if it still refuses.
-            blend_command(b.ops[j], pa, po, b.count(j), t, po, &index_a.poses[ma],
-                          &index_b.poses[mb]);
+
+    std::unique_ptr<ViewBack> back;  // rarely needed
+    if (report) report->assign(index_b.units.size(), NdsGxUnitMatch{});
+    size_t moving_objects = 0, found_objects = 0;
+    for (uint32_t o = 0; o < objects.size(); ++o) {
+        const Object& object = index_b.objects[o];
+        bool moving = false;
+        for (uint32_t u = object.first_unit; u < object.end_unit; ++u) {
+            const Unit& ub = index_b.units[u];
+            const Unit* ua = units[u] >= 0 ? &index_a.units[size_t(units[u])] : nullptr;
+            bool whole = ua != nullptr;
+            for (uint32_t k = 0; ub.moving && k < ub.matrices; ++k) {
+                const uint32_t mb = ub.first_matrix + k, j = index_b.matrices[mb];
+                const uint8_t mode = index_b.modes[j];
+                if (mode == 3) continue;
+                const int32_t* pb = params_of(b, j);
+                auto* po = reinterpret_cast<int32_t*>(&out->params[b.first[j]]);
+                const uint32_t ma = ua ? ua->first_matrix + k : 0;
+                const uint32_t i = ua ? index_a.matrices[ma] : 0;
+                const Shared& shared = mode == 0 ? projection : camera;
+                if (shared.moves && is_load(b.ops[j]) &&
+                    same_command(b, uint32_t(shared.b), b, j) &&
+                    (!ua || same_command(a, uint32_t(shared.a), a, i))) {
+                    std::copy_n(shared.mid, b.count(j), po);
+                    continue;
+                }
+                if (ua && a.count(i) == b.count(j) &&
+                    blend_command(b.ops[j], params_of(a, i), pb, b.count(j), t, po,
+                                  &index_a.poses[ma], &index_b.poses[mb]))
+                    continue;
+                // b's own. A skinned joint comes with b's camera in it, which
+                // is taken out as if the joint had stood still.
+                whole = false;
+                if (mode == 0 || !is_load(b.ops[j]) || !object.camera || camera.b < 0) continue;
+                if (!back) back = std::make_unique<ViewBack>(a, b);
+                if (!back->valid) continue;
+                int32_t before[16];
+                Pose pose_a, pose_b;
+                back->apply(b.ops[j], pb, before);
+                blend_command(b.ops[j], before, pb, b.count(j), t, po, &pose_a, &pose_b);
+            }
+            if (ub.moving) {
+                moving = true;
+                ++st.moving_units;
+                st.blended_units += whole;
+            }
+            if (report) {
+                NdsGxUnitMatch& r = (*report)[u];
+                r.begin = ub.begin;
+                r.end = ub.end;
+                r.object = int32_t(o);
+                r.a_begin = ua ? int32_t(ua->begin) : -1;
+                r.status = !ub.moving         ? NdsGxUnitStatus::Still
+                           : whole            ? NdsGxUnitStatus::Blended
+                           : ua               ? NdsGxUnitStatus::Implausible
+                           : objects[o] >= 0  ? NdsGxUnitStatus::NoUnit
+                                              : NdsGxUnitStatus::NoObject;
+            }
         }
+        moving_objects += moving;
+        found_objects += moving && objects[o] >= 0;
     }
+    // Different scenes. With the camera known to have moved on, whatever is new
+    // is in its place, and a quarter of the objects is enough.
+    if (camera.b >= 0 ? found_objects * 4 < moving_objects
+                      : st.blended_units * 2 < st.moving_units)
+        return false;
+    blend_state(a.start, b.start, t, index_b.start_slots, &out->start);
     return true;
 }
 
