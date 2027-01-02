@@ -2810,6 +2810,10 @@ TopLogicalHit g_wide_touch_hit;
 // The same, but also over an inset drawn on the widened touchscreen: a stick
 // already held follows the pointer there, though a press there is no touch.
 TopLogicalHit g_wide_touch_drag_hit;
+// Single layout with the touchscreen as the main screen: the point in its
+// native DS pixels wherever it is in the window, over the inset and the bars
+// too, for the on-screen buttons.
+TopLogicalHit g_main_touch_hit;
 // A left drag that started on the top screen is under way
 // (nds_title_top_drag).
 bool g_top_dragging = false;
@@ -2818,6 +2822,7 @@ void convert_mouse_event_to_logical_coordinates(
     SDL_Event& event, const FrontendPresentation& presentation) {
     g_wide_touch_hit = {};
     g_wide_touch_drag_hit = {};
+    g_main_touch_hit = {};
     auto screen_for_window = [&](uint32_t window_id) -> int {
         // The second display's touches come converted already.
         if (presentation.dual && window_id == kSecondDisplayWindowId)
@@ -2872,6 +2877,13 @@ void convert_mouse_event_to_logical_coordinates(
             (content_w > kScreenWidth || content_h > kScreenHeight) &&
             cx >= 0.0f && cx < content_w && cy >= 0.0f && cy < content_h)
             g_wide_touch_drag_hit = {
+                true,
+                cx - static_cast<float>(
+                         std::max(content_w - kScreenWidth, 0) / 2),
+                cy - static_cast<float>(
+                         std::max(content_h - kScreenHeight, 0) / 2)};
+        if (presentation.single && presentation.shown_screen == 1)
+            g_main_touch_hit = {
                 true,
                 cx - static_cast<float>(
                          std::max(content_w - kScreenWidth, 0) / 2),
@@ -3465,6 +3477,9 @@ NdsTouchButtonFrame touch_button_frame(const FrontendPresentation& presentation,
     frame.left = std::min(
         0, -static_cast<int>(std::floor(std::max(main.x, 0) / kx)) -
                std::max(content_w - ds_width, 0) / 2);
+    frame.right = static_cast<int>(std::floor(
+                      std::max(drawable_w - main.x - main.w, 0) / kx)) +
+                  std::max(content_w - ds_width, 0) / 2;
     if (!bottom_free) return frame;
     // Where the inset lies on the screen (only what sits over it can be hit).
     const int xoff = std::max(content_w - ds_width, 0) / 2;
@@ -3499,6 +3514,9 @@ NdsTouchButtonFrame touch_button_frame(const FrontendPresentation& presentation,
         frame.inset_y = static_cast<int>(std::floor(y0));
         frame.inset_w = static_cast<int>(std::ceil(x1)) - frame.inset_x;
         frame.inset_h = static_cast<int>(std::ceil(y1)) - frame.inset_y;
+        frame.inset_beside =
+            presentation.stacked ||
+            nds_inset_overlay_flag().load(std::memory_order_relaxed) <= 0;
     }
     return frame;
 }
@@ -3509,10 +3527,19 @@ void draw_touch_buttons(const DsTarget& target,
     static std::vector<NdsTouchButtonRect> rects;
     rects.clear();
     nds_touch_buttons_layout(target.canvas.width, frame, &rects);
-    if (rects.empty()) return;
+    static NdsTouchButtonSprites sprites;
+    nds_touch_buttons_sprites(target.canvas.width, frame, &sprites);
+    if (rects.empty() && sprites.rects.empty()) return;
     DsTarget t = target;
     if (t.renderer) SDL_SetRenderDrawBlendMode(t.renderer, SDL_BLENDMODE_BLEND);
     for (const NdsTouchButtonRect& r : rects) {
+        t.set_argb(r.argb);
+        t.fill(r.x, r.y, r.w, r.h);
+    }
+    // The sprites on their own, finer canvas.
+    t.canvas.width = sprites.width;
+    t.canvas.height = sprites.height;
+    for (const NdsTouchButtonRect& r : sprites.rects) {
         t.set_argb(r.argb);
         t.fill(r.x, r.y, r.w, r.h);
     }
@@ -3621,17 +3648,19 @@ void draw_companion_qr(const DsTarget& target) {
 
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
 // The presenter's overlay for one screen of `ds_width`: screen pixels, or
-// the chat's finer pixels while the chat shows and the presenter takes them.
+// the chat's finer pixels while the chat shows and the presenter takes them,
+// or the sprite buttons' while one shows.
 // Returns the target to draw into (canvas in DS pixels); empty pixels =
 // nothing to show. `want` says whether something besides the chat shows.
 // `frame` is the buttons' (touch_button_frame): its top and bottom grow the
 // buffer by rows above and below the screen's, to what fits, and come back as
 // what they got; those rows show only while a button or the close prompt does,
-// and keep the chat at the screen's own pixels. The screenshot's flash has them too, but not
+// and keep the chat at the screen's own pixels where its finer ones would not
+// fit with them. The screenshot's flash has them too, but not
 // while the chat shows, whose text would change for its moment. The FPS
 // counter (`fps`: it shows) alone has the rows above only, and leaves the chat
-// its finer pixels. Its left grows the buffer by columns the same way, for the
-// status icon and the counter only.
+// its finer pixels. Its left and right grow the buffer by columns the same way,
+// for the status icon, the counter and the sprite buttons out there only.
 constexpr int kOverlayMaxColumns = 448;  // at one overlay pixel per DS pixel
 DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
                         bool* want_chat, std::vector<uint32_t>* buffer,
@@ -3647,12 +3676,29 @@ DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
         if (!fps_rows) frame->top = 0;
         frame->bottom = kScreenHeight;
     }
+    const unsigned max_scale = nds_compute_host_overlay_max_scale();
+    // How many overlay pixels a line may take, with the rows (and a spare one
+    // at each end) in the buffer too.
+    const double finest = double(max_scale) * kScreenHeight /
+        (grown ? frame->bottom - frame->top + 2 : kScreenHeight);
     *want_chat = chat_overlay_rects(
-        ds_width, nds_compute_host_overlay_max_scale() > 1 && !grown, chat);
+        ds_width,
+        max_scale > 1 &&
+            (!grown || 1.0 / nds_chat_overlay_scale() <= finest),
+        chat);
     DsTarget target{};
     if (!want && !*want_chat) return target;
-    const int w = *want_chat ? chat->width : ds_width;
-    const int h = *want_chat ? chat->height : kScreenHeight;
+    int w = *want_chat ? chat->width : ds_width;
+    int h = *want_chat ? chat->height : kScreenHeight;
+    if (nds_touch_buttons_sprites_any()) {
+        const double finer = std::max(
+            std::min(1.0 / nds_touch_buttons_sprite_scale(), finest), 1.0);
+        const int lines = static_cast<int>(std::lround(kScreenHeight * finer));
+        if (lines > h) {
+            w = static_cast<int>(std::lround(ds_width * finer));
+            h = lines;
+        }
+    }
     int up = (-frame->top * h + kScreenHeight - 1) / kScreenHeight;
     int down = ((frame->bottom - kScreenHeight) * h + kScreenHeight - 1) /
                kScreenHeight;
@@ -3670,29 +3716,38 @@ DsTarget overlay_target(int ds_width, bool want, ChatFrame* chat,
     frame->top = -std::max(up * kScreenHeight / h - spare, 0);
     frame->bottom =
         kScreenHeight + std::max(down * kScreenHeight / h - spare, 0);
-    int left = 0;
-    if (frame->left < 0 && (nds_status_icon_shown() || fps)) {
-        const int most =
-            int(nds_compute_host_overlay_max_scale()) * kOverlayMaxColumns;
-        left = std::clamp((-frame->left * w + ds_width - 1) / ds_width, 0,
-                          std::max(most - w, 0));
-    }
+    // Columns beside the screen: as many as the sprite buttons dragged out
+    // there reach, and all on the left for the status icon and the counter.
+    int reach_left = 0, reach_right = 0;
+    nds_touch_buttons_sprites_reach(ds_width, *frame, &reach_left,
+                                    &reach_right);
+    if (nds_status_icon_shown() || fps) reach_left = -frame->left;
+    const int most = std::max(int(max_scale) * kOverlayMaxColumns - w, 0);
+    const int left =
+        std::clamp((reach_left * w + ds_width - 1) / ds_width, 0, most);
+    const int right = std::clamp((reach_right * w + ds_width - 1) / ds_width, 0,
+                                 most - left);
     frame->left = -(left * ds_width / w);
-    buffer->assign(size_t(left + w) * (up + h + down), 0u);
+    frame->right = right * ds_width / w;
+    buffer->assign(size_t(left + w + right) * (up + h + down), 0u);
     target.pixels = buffer->data();
-    target.pixels_width = left + w;
+    target.pixels_width = left + w + right;
     target.pixels_height = up + h + down;
     target.canvas = {SDL_Rect{left, up, w, h}, ds_width, kScreenHeight};
     return target;
 }
 
 // The rows of an overlay_target buffer above and below the screen's, and the
-// columns left of it.
+// columns left and right of it.
 unsigned overlay_margin_up(const DsTarget& target) {
     return static_cast<unsigned>(target.canvas.dest.y);
 }
 unsigned overlay_margin_left(const DsTarget& target) {
     return static_cast<unsigned>(target.canvas.dest.x);
+}
+unsigned overlay_margin_right(const DsTarget& target) {
+    return static_cast<unsigned>(target.pixels_width - target.canvas.dest.x -
+                                 target.canvas.dest.w);
 }
 unsigned overlay_margin_down(const DsTarget& target) {
     return static_cast<unsigned>(target.pixels_height - target.canvas.dest.y -
@@ -4395,7 +4450,7 @@ PresentationTicks present_single_screen(FrontendPresentation& presentation,
             static_cast<unsigned>(target.pixels_width),
             static_cast<unsigned>(target.pixels_height),
             overlay_margin_up(target), overlay_margin_down(target),
-            overlay_margin_left(target));
+            overlay_margin_left(target), overlay_margin_right(target));
         NdsComputePresentTicks gl_ticks{};
         gl_ticks.diagnostic =
             nds_frontend_latency::enabled.load(std::memory_order_relaxed);
@@ -4724,7 +4779,8 @@ PresentationTicks present_screens(FrontendPresentation& presentation,
             static_cast<unsigned>(top_target.pixels_width),
             static_cast<unsigned>(top_target.pixels_height),
             overlay_margin_up(top_target), overlay_margin_down(top_target),
-            overlay_margin_left(top_target));
+            overlay_margin_left(top_target),
+            overlay_margin_right(top_target));
         const bool top_ok = nds_compute_host_present_top(
                 top_pixels, static_cast<uint16_t>(top_width),
                 direct ? &direct_frame : nullptr, &gl_ticks,
@@ -5311,6 +5367,14 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
     uint16_t touch_button_pressed = 0;
     // Whether the press is a mouse right click (NdsTouchButtonSpec::right_keys).
     bool touch_button_right = false;
+    // A sprite button (nds_touch_button_set_sprite) acts when let go, unless
+    // the pointer left it meanwhile, which drags it from then on: whether it
+    // does, where the pointer is (the canvas's DS pixels), when it last moved,
+    // and whether a place is yet to be saved.
+    bool touch_button_dragging = false;
+    float touch_button_drag_x = 0.0f, touch_button_drag_y = 0.0f;
+    uint64_t touch_button_drag_at = 0;
+    bool touch_button_place_unsaved = false;
     // A latch button's (NdsTouchButtonSpec::latch) keys, held from its tap
     // until the next touchscreen press ends, -1 / 0 for none; the frames
     // left before they go, once that press has ended (the guest sees the
@@ -5350,7 +5414,17 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         touch_button_latch_frames = -1;
         publish_keys();
     };
+    // Keeps where a dragged button was let go.
+    auto end_touch_button_drag = [&]() {
+        if (!touch_button_dragging) return;
+        touch_button_dragging = false;
+        if (nds_title_setting_set(
+                nds_touch_button_place_setting(touch_button_held),
+                nds_touch_button_place(touch_button_held)))
+            touch_button_place_unsaved = true;
+    };
     auto release_touch_button = [&]() {
+        end_touch_button_drag();
         touch_button_held = -1;
         touch_button_pressed = 0;
         touch_button_right = false;
@@ -5464,6 +5538,9 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             std::fprintf(stderr, "[title] ignoring %s = %d (out of range)\n",
                          key.c_str(), value);
     }
+    for (int id = 0; id < kNdsTouchButtonMax; ++id)
+        if (const int place = nds_touch_button_place_setting(id); place >= 0)
+            nds_touch_button_set_place(id, nds_title_setting_value(place));
     static std::vector<std::string> title_menu_keys;
     title_menu_keys.clear();
     for (size_t i = 0; i < nds_title_setting_count(); ++i)
@@ -6136,6 +6213,7 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         // underneath and nothing comes back by itself once the chat closes.
         keyboard_pressed = controller_pressed = mouse_pressed = 0;
         stick_pressed = 0;
+        end_touch_button_drag();
         touch_button_held = -1;
         touch_button_pressed = 0;
         touch_button_second = -1;
@@ -6550,6 +6628,40 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         }
     };
 
+    // The width of the canvas the on-screen buttons are on: as wide as the
+    // screen's 3D lines (up to 448), centred in a wider view.
+    auto touch_button_width = [&]() {
+        return presentation
+            .screen_widths[presentation.single && presentation.shown_screen == 1
+                               ? 1 : 0];
+    };
+    // The last converted mouse event's point on it, false when it has none. `drag`: also over
+    // an inset, which a press on a button does not go through.
+    auto touch_button_point = [&](bool drag, float* x, float* y) {
+        const int width = touch_button_width();
+        if (presentation.single && presentation.shown_screen == 1) {
+            // The inset's own points are the top screen's.
+            if (!g_main_touch_hit.valid ||
+                (!drag && presentation.inset_percent > 0 &&
+                 g_top_logical_hit.valid))
+                return false;
+            // The 256 native columns are centred on the canvas.
+            *x = g_main_touch_hit.x + float((width - kScreenWidth) / 2);
+            *y = g_main_touch_hit.y;
+            return true;
+        }
+        if (!g_top_logical_hit.valid && !drag) return false;
+        const int left =
+            presentation.separate || presentation.single ? 0 : top_content_left;
+        // The view's columns, from its own left edge, to the canvas's.
+        const int canvas_left =
+            presentation.single
+                ? std::max(presentation.main_view_width - width, 0) / 2
+                : 0;
+        *x = g_top_logical_hit.x - left - canvas_left;
+        *y = g_top_logical_hit.y;
+        return true;
+    };
     // The on-screen button (touch_buttons.h) a left press (a finger's, a
     // mouse's) lands on, or -1. They are on the top screen, or the shown
     // one in the single layout.
@@ -6567,29 +6679,11 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
             const NdsTouchButtonSpec* spec = nds_touch_button_spec(hit);
             return spec && spec->right_keys ? hit : -1;
         };
-        // The buttons are drawn on a canvas as wide as the screen's 3D lines
-        // (up to 448), centred in a wider view.
-        if (presentation.single && presentation.shown_screen == 1) {
-            // Already the touchscreen's coordinates (-1 on the top inset),
-            // with the 256 native columns centred: back to the canvas's.
-            const int width = presentation.screen_widths[1];
-            return right_ok(nds_touch_buttons_hit(
-                width, touch_button_frame(presentation, width),
-                float(event.button.x) + float((width - kScreenWidth) / 2),
-                float(event.button.y)));
-        }
-        if (!g_top_logical_hit.valid) return -1;
-        const int left =
-            presentation.separate || presentation.single ? 0 : top_content_left;
-        const int width = presentation.screen_widths[0];
-        // The view's columns, from its own left edge, to the canvas's.
-        const int canvas_left =
-            presentation.single
-                ? std::max(presentation.main_view_width - width, 0) / 2
-                : 0;
+        float x = 0.0f, y = 0.0f;
+        if (!touch_button_point(false, &x, &y)) return -1;
+        const int width = touch_button_width();
         return right_ok(nds_touch_buttons_hit(
-            width, touch_button_frame(presentation, width),
-            g_top_logical_hit.x - left - canvas_left, g_top_logical_hit.y));
+            width, touch_button_frame(presentation, width), x, y));
     };
     // Print Screen, L3 and the on-screen button: a file of the player's own, and the companion app
     // when paired. The last one's failure notice leaves the screen first.
@@ -6600,6 +6694,25 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
 #if NDS_COMPANION
         nds_companion_screenshot(0, "manual", "");
 #endif
+    };
+    // A press let go on a button, or begun on one that is no sprite.
+    auto tap_touch_button = [&](int button, bool right) {
+        const NdsTouchButtonSpec* spec = nds_touch_button_spec(button);
+        if (!spec) return;
+        if (button == nds_touch_button_fast_forward()) {
+            turbo_toggled = !turbo_toggled;
+            nds_touch_button_set_active(button, turbo_toggled);
+        } else if (button == nds_touch_button_screenshot()) {
+            take_screenshot();
+        }
+        const bool was_latched = button == touch_button_latched;
+        release_touch_latch();
+        if (!right && spec->latch && !was_latched) {
+            touch_button_latched = button;
+            touch_button_latched_pressed = spec->keys;
+            nds_touch_button_set_active(button, true);
+            publish_keys();
+        }
     };
     auto show_savestate_result = [&](const NdsSavestateSlotResult& result) {
         savestate_notice = result.message;
@@ -7102,6 +7215,18 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
         if (touch_button_second >= 0 &&
             !nds_touch_button_shown(touch_button_second))
             release_touch_second();
+        if (touch_button_dragging) {
+            const uint64_t now = SDL_GetPerformanceCounter();
+            const int width = touch_button_width();
+            nds_touch_button_drag(
+                touch_button_held, width, touch_button_frame(presentation, width),
+                touch_button_drag_x, touch_button_drag_y,
+                double(now - touch_button_drag_at) / double(frequency));
+            touch_button_drag_at = now;
+        } else if (touch_button_place_unsaved) {
+            touch_button_place_unsaved = false;
+            runtime_menu_save(&runtime_menu_state);
+        }
         // The fast-forward toggle goes off with its button.
         if (turbo_toggled &&
             !nds_touch_button_shown(nds_touch_button_fast_forward()))
@@ -7315,21 +7440,14 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                     nds_netplay_chat_game_keyboard_start();
                 } else if (const NdsTouchButtonSpec* spec =
                                nds_touch_button_spec(button)) {
-                    if (button == nds_touch_button_fast_forward()) {
-                        turbo_toggled = !turbo_toggled;
-                        nds_touch_button_set_active(button, turbo_toggled);
-                    } else if (button == nds_touch_button_screenshot()) {
-                        take_screenshot();
-                    }
                     const bool right =
                         event.button.button == SDL_BUTTON_RIGHT;
-                    const bool was_latched = button == touch_button_latched;
-                    release_touch_latch();
-                    if (!right && spec->latch && !was_latched) {
-                        touch_button_latched = button;
-                        touch_button_latched_pressed = spec->keys;
-                        nds_touch_button_set_active(button, true);
-                    }
+                    // A sprite's tap waits for the release.
+                    if (!nds_touch_button_is_sprite(button))
+                        tap_touch_button(button, right);
+                    else if (button != touch_button_latched)
+                        release_touch_latch();
+                    release_touch_button();
                     touch_button_held = button;
                     touch_button_right = right;
                     touch_button_pressed =
@@ -7345,7 +7463,34 @@ int nds_run_interactive_frontend(const NdsFrontendOptions& initial_options) {
                                                : SDL_BUTTON_LEFT)) {
                 // The press on a button ends: so does its keys' hold, and
                 // the release goes nowhere else, like the press.
+                const int button = touch_button_held;
+                const bool right = touch_button_right;
+                const bool tapped = !touch_button_dragging &&
+                                    nds_touch_button_is_sprite(button);
                 release_touch_button();
+                if (tapped) tap_touch_button(button, right);
+                continue;
+            } else if (touch_button_held >= 0 && !touch_button_right &&
+                       event.type == SDL_MOUSEMOTION &&
+                       event.motion.windowID == presentation.window_ids[0] &&
+                       nds_touch_button_is_sprite(touch_button_held)) {
+                // Off the button with the press still down: it is dragged,
+                // and its keys go.
+                float x = 0.0f, y = 0.0f;
+                if (touch_button_point(true, &x, &y)) {
+                    touch_button_drag_x = x;
+                    touch_button_drag_y = y;
+                    const int width = touch_button_width();
+                    if (!touch_button_dragging &&
+                        !nds_touch_button_contains(
+                            touch_button_held, width,
+                            touch_button_frame(presentation, width), x, y)) {
+                        touch_button_dragging = true;
+                        touch_button_drag_at = SDL_GetPerformanceCounter();
+                        touch_button_pressed = 0;
+                        publish_keys();
+                    }
+                }
                 continue;
             }
             if (event.type == SDL_KEYDOWN && !event.key.repeat) {

@@ -13,6 +13,11 @@
 // Sizes are in DS pixels whatever the title's UI size, so the buttons stay
 // big enough for a finger. Like the other overlays, the layout is a list of
 // filled rectangles, the same on every presenter.
+//
+// A title can make a button a sprite (nds_touch_button_set_sprite): shaded,
+// outlined art with no box behind it, at a size of the title's, which the
+// player can drag around. A tap acts when it is let go; keys are held from the
+// press. Leaving the button with the press still down drags it instead.
 
 #pragma once
 
@@ -59,6 +64,10 @@ struct NdsTouchButtonSpec {
     // DS keys held while a mouse right click is held on it, instead of its
     // own (never a latch); 0 for a button that ignores right clicks.
     uint16_t right_keys = 0;
+    // For a sprite button (nds_touch_button_set_sprite): finer art than
+    // `art`, used in its place, rows of DS pixels ('#' lit) up to a null one.
+    // At most kNdsTouchButtonSprite - 2 each way, for the outline.
+    const char* const* sprite_art = nullptr;
 };
 
 constexpr int kNdsTouchButtonMax = 8;
@@ -98,6 +107,29 @@ bool nds_touch_button_shown(int id);
 // For the frontend, once per frame: asks the buttons with a query.
 void nds_touch_buttons_update();
 
+// A sprite button's side, in its own pixels
+// (nds_touch_buttons_set_sprite_scale).
+constexpr int kNdsTouchButtonSprite = 32;
+// Makes a button a sprite. `setting` is the title setting (title_settings.h,
+// a hidden one from 0 to kNdsTouchButtonPlaceMax) that keeps where the player
+// dragged it, which the frontend loads and saves.
+void nds_touch_button_set_sprite(int id, int setting);
+bool nds_touch_button_is_sprite(int id);
+// That setting, -1 for a button that is no sprite.
+int nds_touch_button_place_setting(int id);
+// Where the player put a sprite button, as that setting holds it: 0 for its
+// own NdsTouchButtonPlace.
+constexpr int kNdsTouchButtonPlaceMax = 1 << 24;
+void nds_touch_button_set_place(int id, int value);
+int nds_touch_button_place(int id);
+// How many DS pixels a sprite's pixel takes (1 without one), kept within
+// 0.25 to 1. Called on the frontend thread.
+void nds_touch_buttons_set_sprite_scale(double (*scale)());
+// A rect of the screen the sprite buttons keep off (DS pixels, x 0 the first
+// of the 256 native columns); false for none. Called on the frontend thread.
+void nds_touch_buttons_set_obstacle(bool (*rect)(double* x0, double* y0,
+                                                 double* x1, double* y1));
+
 struct NdsTouchButtonRect {
     int x = 0, y = 0, w = 0, h = 0;  // DS pixels
     uint32_t argb = 0;
@@ -110,13 +142,17 @@ struct NdsTouchButtonRect {
 // window and the bottom-right ones at its bottom; and the rect the title's
 // inset (the map, the other screen) covers, which a bottom button moves up
 // above rather than hide behind (inset_w 0: none). `left` is the window's left
-// edge (0 or less), for the status icon (status_icon.h); the buttons stay on
-// the screen.
+// edge (0 or less), for the status icon (status_icon.h) too, and `right` how
+// far its right edge lies beyond the screen's: a sprite button can be dragged
+// out there, the others stay on the screen. `inset_beside`: the inset lies
+// beside the screen, not over it, and the sprite buttons keep off it.
 struct NdsTouchButtonFrame {
     int left = 0;
+    int right = 0;
     int top = 0;
     int bottom = 192;
     int inset_x = 0, inset_y = 0, inset_w = 0, inset_h = 0;
+    bool inset_beside = false;
 };
 
 // The shown buttons over a `ds_width` x 192 screen, in DS pixels. Appends
@@ -141,3 +177,30 @@ int nds_touch_buttons_extent();
 int nds_touch_buttons_hit(int ds_width, float x, float y);
 int nds_touch_buttons_hit(int ds_width, const NdsTouchButtonFrame& frame,
                           float x, float y);
+
+// The shown sprite buttons, which nds_touch_buttons_layout leaves out: their
+// rects are in pixels of a canvas of `width` x `height` over the same screen.
+struct NdsTouchButtonSprites {
+    int width = 0, height = 0;
+    std::vector<NdsTouchButtonRect> rects;
+};
+void nds_touch_buttons_sprites(int ds_width, const NdsTouchButtonFrame& frame,
+                               NdsTouchButtonSprites* out);
+bool nds_touch_buttons_sprites_any();
+// How many DS pixels the shown sprite buttons reach beyond the screen's left
+// and right edges, 0 for none.
+void nds_touch_buttons_sprites_reach(int ds_width,
+                                     const NdsTouchButtonFrame& frame,
+                                     int* left, int* right);
+// The sprites' scale, as used.
+double nds_touch_buttons_sprite_scale();
+
+// Whether a point is on a given shown button, with the same room around it.
+bool nds_touch_button_contains(int id, int ds_width,
+                               const NdsTouchButtonFrame& frame, float x,
+                               float y);
+// Moves a sprite button towards the pointer that drags it, `seconds` after the
+// last move.
+void nds_touch_button_drag(int id, int ds_width,
+                           const NdsTouchButtonFrame& frame, float x, float y,
+                           double seconds);

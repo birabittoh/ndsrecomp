@@ -275,6 +275,7 @@ unsigned g_overlay_height = 0;
 unsigned g_overlay_margin_up = 0;
 unsigned g_overlay_margin_down = 0;
 unsigned g_overlay_margin_left = 0;
+unsigned g_overlay_margin_right = 0;
 // nds_compute_host_set_layer: the layer (native 256 wide), the image
 // without it (g_layer_width wide), and where the layer goes, as fractions
 // of the main rect's native middle.
@@ -1434,7 +1435,7 @@ bool already_shown(const NdsGpu2dHdFrame& hd, const uint32_t* main_pixels,
     for (int64_t v : {int64_t(fb_width), int64_t(fb_height), int64_t(view_w), int64_t(view_h),
                       g_chain_serial, int64_t(g_scaling), int64_t(g_overlay_width), int64_t(g_overlay_height),
                       int64_t(g_overlay_margin_up), int64_t(g_overlay_margin_down),
-                      int64_t(g_overlay_margin_left), int64_t(width), int64_t(g_inset_width),
+                      int64_t(g_overlay_margin_left), int64_t(g_overlay_margin_right), int64_t(width), int64_t(g_inset_width),
                       int64_t(g_inset_3d.composed), int64_t(g_inset_3d.opacity),
                       int64_t(nds_inset_overlay_flag().load(std::memory_order_relaxed))})
         numbers.push_back(v);
@@ -1561,12 +1562,15 @@ void record_ui_images(FrameSlot& slot, const UiImages& u, int dx, int dy,
             grown.y = band.y - up;
             grown.h = band.h + up + down;
         }
-        const int columns = int(g_overlay_width - g_overlay_margin_left);
-        if (columns > 0 && g_overlay_margin_left) {
+        const int columns = int(g_overlay_width - g_overlay_margin_left -
+                                g_overlay_margin_right);
+        if (columns > 0 && (g_overlay_margin_left || g_overlay_margin_right)) {
             const int left = int((int64_t(g_overlay_margin_left) * band.w +
                                   columns / 2) / columns);
+            const int right = int((int64_t(g_overlay_margin_right) * band.w +
+                                   columns / 2) / columns);
             grown.x = band.x - left;
-            grown.w = band.w + left;
+            grown.w = band.w + left + right;
         }
         // Only the part with something in it, a texel more all around for the
         // filter: blending nothing over the whole window costs as much as text.
@@ -1938,18 +1942,20 @@ bool nds_compute_host_read_presented(std::vector<uint32_t>& pixels,
 void nds_compute_host_set_overlay(const uint32_t* argb, unsigned width,
                                   unsigned height, unsigned margin_up,
                                   unsigned margin_down,
-                                  unsigned margin_left)
+                                  unsigned margin_left,
+                                  unsigned margin_right)
 {
     const bool ok = width > 0 && height > 0 &&
                     width <= kMaxWidth * kOverlayMaxScale &&
                     height <= kHeight * kOverlayMaxScale &&
-                    margin_up + margin_down < height && margin_left < width;
+                    margin_up + margin_down < height && margin_left + margin_right < width;
     g_overlay_pixels = ok ? argb : nullptr;
     g_overlay_width = ok ? width : 0;
     g_overlay_height = ok ? height : 0;
     g_overlay_margin_up = ok ? margin_up : 0;
     g_overlay_margin_down = ok ? margin_down : 0;
     g_overlay_margin_left = ok ? margin_left : 0;
+    g_overlay_margin_right = ok ? margin_right : 0;
 }
 
 unsigned nds_compute_host_overlay_max_scale()
