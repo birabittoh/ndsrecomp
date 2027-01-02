@@ -219,6 +219,28 @@ const NdsHostInfo& nds_host_info() {
     return info;
 }
 
+#if !defined(__SWITCH__)  // switch/platform.cpp
+uint64_t nds_host_available_ram() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX mem{};
+    mem.dwLength = sizeof(mem);
+    if (GlobalMemoryStatusEx(&mem))
+        return mem.ullAvailPhys < mem.ullAvailPageFile ? mem.ullAvailPhys
+                                                       : mem.ullAvailPageFile;
+#elif defined(__linux__)
+    if (std::FILE* const file = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        unsigned long long kib = 0;
+        while (!kib && std::fgets(line, sizeof(line), file))
+            std::sscanf(line, "MemAvailable: %llu kB", &kib);
+        std::fclose(file);
+        if (kib) return uint64_t{kib} * 1024u;
+    }
+#endif
+    return nds_host_info().ram_bytes / 2u;
+}
+#endif
+
 std::string nds_host_gpu_renderer_string() {
 #if defined(NDS_HAVE_COMPUTE_RENDERER)
     const char* renderer = nds_compute_host_gl_renderer();

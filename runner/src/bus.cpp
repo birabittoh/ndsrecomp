@@ -13,10 +13,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -585,6 +588,53 @@ inline uint8_t* title_ram_resolve(uint32_t addr, uint32_t len) {
     return g_title_ram.data() + o;
 }
 
+// nds_bus_map_host_ram: a chunk is allocated, zeroed, by the first access to it,
+// and never freed: other threads read the game's memory too.
+constexpr uint32_t kHostChunkShift = 20u;
+constexpr uint32_t kHostChunkSize = 1u << kHostChunkShift;
+std::atomic<uint8_t*> g_host_ram[kNdsHostRamMax >> kHostChunkShift];
+std::atomic<uint32_t> g_host_ram_size{0};
+
+// The region code's page table entries of a chunk; null data takes them out.
+void host_ram_publish(uint32_t chunk, uint8_t* data);
+
+uint8_t* host_ram_chunk(uint32_t chunk) {
+    uint8_t* bytes = g_host_ram[chunk].load(std::memory_order_acquire);
+    if (bytes) return bytes;
+    uint8_t* const made = new (std::nothrow) uint8_t[kHostChunkSize]();
+    if (!made) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true))
+            std::fprintf(stderr, "[bus] the host has no memory left\n");
+        return nullptr;
+    }
+    if (!g_host_ram[chunk].compare_exchange_strong(bytes, made)) {
+        delete[] made;
+        return bytes;
+    }
+    host_ram_publish(chunk, made);
+    return made;
+}
+
+inline uint8_t* host_ram_resolve(uint32_t addr, uint32_t len) {
+    const uint32_t o = addr - kNdsHostRamBase;
+    const uint32_t at = o & (kHostChunkSize - 1u);
+    if (o >= g_host_ram_size || len > kHostChunkSize - at) return nullptr;
+    uint8_t* const chunk = host_ram_chunk(o >> kHostChunkShift);
+    return chunk ? chunk + at : nullptr;
+}
+
+// All zero again; the chunks past the new size stay for a later one.
+void host_ram_resize(uint32_t size) {
+    for (uint32_t i = 0; i < std::size(g_host_ram); ++i) {
+        uint8_t* const bytes = g_host_ram[i];
+        if (!bytes) continue;
+        std::memset(bytes, 0, kHostChunkSize);
+        host_ram_publish(i, i < size >> kHostChunkShift ? bytes : nullptr);
+    }
+    g_host_ram_size = size;
+}
+
 bool gba_slot_read(uint32_t addr, uint32_t width, uint32_t* value) {
     if (addr < 0x08000000u || addr >= 0x0B000000u) return false;
     if (title_rom_read(addr, width, value)) return true;
@@ -720,6 +770,7 @@ uint8_t* resolve(uint32_t addr, uint32_t len) {
     }
     if (addr >= 0x08000000u && addr < 0x0A000000u)
         return title_ram_resolve(addr, len);
+    if (addr - kNdsHostRamBase < g_host_ram_size) return host_ram_resolve(addr, len);
     return nullptr;
 }
 
@@ -789,6 +840,11 @@ bool nds_bus_map_title_ram(uint32_t base, uint32_t size) {
 }
 
 const uint8_t* nds_bus_title_ram_span(uint32_t addr, uint64_t bytes) {
+    if (const uint32_t o = addr - kNdsHostRamBase; o < g_host_ram_size) {
+        const uint8_t* const chunk = g_host_ram[o >> kHostChunkShift];
+        const uint32_t at = o & (kHostChunkSize - 1u);
+        return chunk && bytes <= kHostChunkSize - at ? chunk + at : nullptr;
+    }
     const uint32_t offset = addr - g_title_ram_base;
     if (offset >= g_title_ram.size() || bytes > g_title_ram.size() - offset)
         return nullptr;
@@ -797,6 +853,17 @@ const uint8_t* nds_bus_title_ram_span(uint32_t addr, uint64_t bytes) {
 
 bool nds_bus_title_ram_contains(uint32_t addr) {
     return !g_title_ram.empty() && addr - g_title_ram_base < g_title_ram.size();
+}
+
+uint32_t nds_bus_map_host_ram(uint64_t size) {
+    size = std::min<uint64_t>(size, kNdsHostRamMax) & ~uint64_t{kHostChunkSize - 1u};
+    host_ram_resize(static_cast<uint32_t>(size));
+    return g_host_ram_size;
+}
+
+bool nds_bus_host_ram_contains(uint32_t addr, uint32_t bytes) {
+    const uint32_t o = addr - kNdsHostRamBase;
+    return o < g_host_ram_size && bytes <= g_host_ram_size - o;
 }
 
 // Per-CPU last code-fetch PC, for the sequential/non-sequential distinction in
@@ -822,6 +889,7 @@ void bus_init() {
     g_arm9_bios.assign(4u * 1024, 0);
     g_arm7_bios.assign(16u * 1024, 0);
     std::fill(g_title_ram.begin(), g_title_ram.end(), uint8_t{0});
+    host_ram_resize(0u);
     g_main_ram_generation.assign(g_main_ram.size() / kExecPageSize, 0u);
     g_itcm_generation.assign(g_itcm.size() / kExecPageSize, 0u);
     g_dtcm_generation.assign(g_dtcm.size() / kExecPageSize, 0u);
@@ -998,9 +1066,26 @@ void region_map_refresh() {
     }
     runtime_region_map_changed();
 }
+
+// Outside g_region_windows: a refresh leaves these entries alone.
+void host_ram_publish(uint32_t chunk, uint8_t* data) {
+    const uint32_t base = kNdsHostRamBase + (chunk << kHostChunkShift);
+    uint8_t* const biased = data
+        ? reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(data) - base)
+        : nullptr;
+    for (uint32_t cpu = 0; cpu < 2u; ++cpu) {
+        std::fill_n(&g_region_rd[cpu][base >> kReadShift],
+                    kHostChunkSize >> kReadShift, biased);
+        std::fill_n(&g_region_wr[cpu][base >> kExecPageShift],
+                    kHostChunkSize >> kExecPageShift, biased);
+    }
+}
 }  // namespace
 #else
 static void region_map_refresh() {}
+namespace {
+void host_ram_publish(uint32_t, uint8_t*) {}
+}  // namespace
 #endif
 
 void bus_fast_refresh() {
@@ -1186,6 +1271,19 @@ bool bus_savestate_export(NdsBusMemorySnapshot* out) {
     out->arm7_wram_generation = g_arm7_wram_generation;
     out->title_ram_base = g_title_ram_base;
     out->title_ram = g_title_ram;
+    out->host_ram_size = g_host_ram_size;
+    out->host_ram_pages.clear();
+    out->host_ram.clear();
+    for (uint32_t i = 0; i < g_host_ram_size >> kHostChunkShift; ++i) {
+        const uint8_t* const chunk = g_host_ram[i];
+        for (uint32_t o = 0; chunk && o < kHostChunkSize; o += kExecPageSize) {
+            const uint8_t* const page = chunk + o;
+            if (page[0] == 0u && std::memcmp(page, page + 1, kExecPageSize - 1u) == 0)
+                continue;
+            out->host_ram_pages.push_back(((i << kHostChunkShift) + o) >> kExecPageShift);
+            out->host_ram.insert(out->host_ram.end(), page, page + kExecPageSize);
+        }
+    }
     return true;
 }
 
@@ -1202,6 +1300,13 @@ bool bus_savestate_import(const NdsBusMemorySnapshot& in, std::string* error) {
         (in.title_ram_base < 0x08000000u ||
          in.title_ram_base > 0x0A000000u - in.title_ram.size()))
         return fail("savestate title RAM out of range");
+    if (in.host_ram_size > kNdsHostRamMax ||
+        (in.host_ram_size & (kHostChunkSize - 1u)) != 0u ||
+        in.host_ram.size() != in.host_ram_pages.size() * size_t{kExecPageSize})
+        return fail("savestate host RAM size mismatch");
+    for (const uint32_t page : in.host_ram_pages)
+        if (page >= in.host_ram_size >> kExecPageShift)
+            return fail("savestate host RAM out of range");
     if (in.main_ram.size() != 4u * 1024u * 1024u ||
         in.itcm.size() != 32u * 1024u ||
         in.dtcm.size() != 16u * 1024u ||
@@ -1249,6 +1354,16 @@ bool bus_savestate_import(const NdsBusMemorySnapshot& in, std::string* error) {
         g_title_ram_base = in.title_ram_base;
     } else {
         std::fill(g_title_ram.begin(), g_title_ram.end(), uint8_t{0});
+    }
+    // The same for host RAM. The game counts on the size it was told, so the
+    // state's stands, whatever this host has.
+    host_ram_resize(in.host_ram_size ? in.host_ram_size : g_host_ram_size.load());
+    for (size_t i = 0; i < in.host_ram_pages.size(); ++i) {
+        const uint32_t o = in.host_ram_pages[i] << kExecPageShift;
+        uint8_t* const chunk = host_ram_chunk(o >> kHostChunkShift);
+        if (!chunk) return fail("no memory for the savestate's host RAM");
+        std::memcpy(chunk + (o & (kHostChunkSize - 1u)),
+                    in.host_ram.data() + i * kExecPageSize, kExecPageSize);
     }
     reset_arm9_code_timing();
     bus_fast_refresh();

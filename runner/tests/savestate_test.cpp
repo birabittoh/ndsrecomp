@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "io.h"
 #include "runtime_arm.h"
 #include "scheduler.h"
 #include "spu.h"
@@ -1422,11 +1423,61 @@ bool async_capture_and_publication() {
     return ok;
 }
 
+// Host RAM: taken a chunk at a time, seen by both CPUs, kept by a state with the
+// size the game was told, gone after a reset.
+bool host_ram_roundtrip() {
+    bool ok = true;
+    reset_test_machine();
+    const uint32_t end = kNdsHostRamBase + 0x300000u;
+    ok &= expect(!nds_bus_host_ram_contains(kNdsHostRamBase, 1u), "host RAM is off");
+    ok &= expect(nds_bus_map_host_ram(0x300FFFu) == 0x300000u,
+                 "host RAM is rounded down to whole chunks");
+    ok &= expect(nds_bus_host_ram_contains(end - 4u, 4u) &&
+                 !nds_bus_host_ram_contains(end - 4u, 5u) &&
+                 !nds_bus_host_ram_contains(end, 1u) &&
+                 !nds_bus_host_ram_contains(kNdsHostRamBase - 1u, 2u),
+                 "host RAM has its bounds");
+    ok &= expect(nds_bus_title_ram_span(kNdsHostRamBase, 4u) == nullptr,
+                 "untouched host RAM has no bytes yet");
+    g_nds_active = NDS_ARM9;
+    ok &= expect(bus_read_u32(end - 4u) == 0u, "host RAM starts as zero");
+    bus_write_u32(kNdsHostRamBase + 0xFFFFCu, 0x11223344u);
+    bus_write_u16(kNdsHostRamBase + 0x100000u, 0x5566u);
+    bus_write_u8(end - 1u, 0x77u);
+    g_nds_active = NDS_ARM7;
+    ok &= expect(bus_read_u32(kNdsHostRamBase + 0xFFFFCu) == 0x11223344u,
+                 "the ARM7 sees host RAM");
+    g_nds_active = NDS_ARM9;
+    ok &= expect(nds_bus_title_ram_span(kNdsHostRamBase + 0xFFFFCu, 4u) != nullptr &&
+                 nds_bus_title_ram_span(kNdsHostRamBase + 0xFFFFCu, 8u) == nullptr,
+                 "a span stays in one chunk");
+
+    NdsBusMemorySnapshot mem{};
+    ok &= expect(bus_savestate_export(&mem) && mem.host_ram_pages.size() == 3u,
+                 "only pages with data are saved");
+    nds_bus_map_host_ram(0x100000u);
+    ok &= expect(bus_savestate_import(mem, nullptr), "import host RAM");
+    ok &= expect(nds_bus_host_ram_contains(end - 1u, 1u) &&
+                 bus_read_u32(kNdsHostRamBase + 0xFFFFCu) == 0x11223344u &&
+                 bus_read_u16(kNdsHostRamBase + 0x100000u) == 0x5566u &&
+                 bus_read_u8(end - 1u) == 0x77u,
+                 "a state brings host RAM back");
+    NdsBusMemorySnapshot bad = mem;
+    bad.host_ram_pages[2] = 0x300u;
+    ok &= expect(!bus_savestate_import(bad, nullptr) &&
+                 bus_read_u8(end - 1u) == 0x77u,
+                 "a page past the end is refused");
+    bus_init();
+    ok &= expect(!nds_bus_host_ram_contains(kNdsHostRamBase, 1u), "a reset unmaps it");
+    return ok;
+}
+
 }  // namespace
 
 int main() {
     bool ok = true;
     ok &= core_roundtrip();
+    ok &= host_ram_roundtrip();
     ok &= async_capture_and_publication();
     ok &= identity_rejects();
     ok &= corrupt_section_rejects();

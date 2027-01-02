@@ -35,6 +35,12 @@ struct NdsBusMemorySnapshot {
     // nds_bus_map_title_ram's block; empty when none is mapped.
     uint32_t title_ram_base = 0;
     std::vector<uint8_t> title_ram;
+
+    // nds_bus_map_host_ram's memory: its size, and its 4 KiB pages that are not
+    // all zero, by number, with their bytes one after the other.
+    uint32_t host_ram_size = 0;
+    std::vector<uint32_t> host_ram_pages;
+    std::vector<uint8_t> host_ram;
 };
 
 struct NdsSchedulerSaveState {

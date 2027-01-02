@@ -28,6 +28,9 @@ struct NdsHostInfo {
 // Cached snapshot; the first call performs the collection.
 const NdsHostInfo& nds_host_info();
 
+// Memory the machine could give this process now, in bytes. Not cached.
+uint64_t nds_host_available_ram();
+
 // The active renderer's GPU identification, as a display string
 // ("<vendor> <renderer> / <gl version>"), or "" when no accelerated context
 // was ever created (software renderer, headless run).

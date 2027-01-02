@@ -393,8 +393,20 @@ bool     nds_bus_map_title_rom(uint32_t base, const uint8_t* data,
 // thread only.
 bool     nds_bus_map_title_ram(uint32_t base, uint32_t size);
 bool     nds_bus_title_ram_contains(uint32_t addr);
-// The block's bytes at [addr, addr + bytes), or null when not all inside it.
+// Its bytes, or host RAM's (below), at [addr, addr + bytes); null when they
+// are not in one piece.
 const uint8_t* nds_bus_title_ram_span(uint32_t addr, uint64_t bytes);
+// The host's own memory for a title whose heaps are to outgrow main RAM: RAM
+// at kNdsHostRamBase, for both CPUs and DMA, of `size` bytes rounded down to
+// 1 MiB, at most kNdsHostRamMax. What was there is gone. Returns the size.
+// Host memory is taken only as the game touches it, 1 MiB at a time. It ends
+// at 0x80000000, so that no address is negative to the game. Resets unmap it;
+// savestates carry the pages with data. Emulation thread only.
+constexpr uint32_t kNdsHostRamBase = 0x10000000u;
+constexpr uint32_t kNdsHostRamMax = 0x70000000u;
+uint32_t nds_bus_map_host_ram(uint64_t size);
+// Whether [addr, addr + bytes) is all in it.
+bool     nds_bus_host_ram_contains(uint32_t addr, uint32_t bytes);
 // Interactive play defaults to a battery-save file derived from the ROM.
 // Serve/batch gates leave this path empty unless explicitly requested.
 // Loading a savestate does not write the file; the next save does, and the

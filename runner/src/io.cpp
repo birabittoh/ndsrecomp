@@ -828,7 +828,8 @@ DmaTiming dma_timing(int cpu, uint32_t addr, uint32_t width) {
         t = {1u, 1u, DmaRegion::Vram, 16u};
     else if (addr >= 0x07000000u && addr < 0x08000000u)
         t = {1u, 1u, DmaRegion::Oam, 32u};
-    else if (cpu == 0 && nds_bus_title_ram_contains(addr))
+    else if ((cpu == 0 && nds_bus_title_ram_contains(addr)) ||
+             nds_bus_host_ram_contains(addr, 1u))
         t = {8u, 1u, DmaRegion::Main, 16u};
     else if (addr >= 0x08000000u && addr < 0x0A000000u) {
         const bool owner = ((g_exmemcnt[0] & 0x0080u) != 0u) == (cpu == 1);
@@ -3374,7 +3375,7 @@ void nds_dma_trigger(int cpu, uint32_t start_mode) {
 }
 
 namespace {
-// `words` words at `addr`, all in Main RAM or all in the title's RAM; else null.
+// `words` words at `addr`, all in Main RAM or all in RAM a title added; else null.
 const uint8_t* display_list_span(uint32_t addr, uint32_t words) {
     const uint64_t bytes = uint64_t{words} * 4u;
     if (addr < 0x02000000u || addr >= 0x03000000u)

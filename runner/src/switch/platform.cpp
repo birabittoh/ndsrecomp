@@ -467,6 +467,18 @@ unsigned clock_mhz(PcvModuleId id, PcvModule module) {
     return hz / 1000000u;
 }
 
+}  // namespace
+
+// Half of what is left: the renderer takes its own later.
+uint64_t nds_host_available_ram() {
+    u64 total = 0, used = 0;
+    svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+    svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+    return total > used ? (total - used) / 2u : 0u;
+}
+
+namespace {
+
 // For reading a log: the clocks say how fast the game can run, and an applet
 // launch has too little memory.
 void log_system() {
